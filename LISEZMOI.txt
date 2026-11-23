@@ -1,0 +1,26 @@
+========================================================================
+LOGICIEL DE DESSIN - GUIDE DE DÉVELOPPEMENT SANS RUST INSTALLÉ
+========================================================================
+
+Ce pack contient l'intégralité du code source du projet ET de ses dépendances.
+Vous pouvez explorer, analyser et modifier n'importe quel fichier sans avoir Rust installé !
+
+1. STRUCTURE DU PROJET :
+   - src/        : Code source de l'application (moteur de dessin, calques, GPU, pinceaux, sélection).
+   - vendor/     : Code source COMPLET de toutes les dépendances officielles :
+                   * vendor/wgpu-*   : Moteur graphique WebGPU
+                   * vendor/egui-*   : Interface utilisateur
+                   * vendor/image-*  : Traitement d'images / PNG
+                   * vendor/winit-*  : Gestion de la fenêtre et des événements
+   - tests/      : Suites de tests de régression et validation GPU.
+   - logiciel-dessin.exe : L'exécutable compilé actuel pour tester immédiatement.
+
+2. COMMENT TESTER L'APPLICATION :
+   - Double-cliquez simplement sur `logiciel-dessin.exe`. Aucun prérequis n'est nécessaire.
+
+3. COMMENT AJOUTER DES FONCTIONNALITÉS OU CORRIGER DES BUGS :
+   - Ouvrez ce dossier dans votre éditeur favori (VS Code, Sublime Text, Notepad++, etc.).
+   - Vous pouvez modifier les fichiers dans `src/` ou dans `vendor/` directement.
+   - Une fois vos modifications effectuées, renvoyez simplement les fichiers modifiés (ou le dossier).
+   - Votre ami lancera la compilation (`cargo build --release`) et vous renverra le nouvel exécutable mis à jour !
+========================================================================

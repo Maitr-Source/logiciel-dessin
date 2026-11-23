@@ -1,0 +1,27 @@
+# Fichiers de compilation générés
+/target/
+
+# Dossier des binaires et archives de distribution
+/dist/
+
+# Dépendances vendorisées et configuration locale optionnelle
+/vendor/
+/.cargo/
+
+# Fichiers de débogage et symboles Windows
+*.pdb
+*.ilk
+*.obj
+*.exp
+*.lib
+
+# Fichiers temporaires des éditeurs / IDE
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# Fichiers système Windows / macOS
+Thumbs.db
+Desktop.ini
+.DS_Store

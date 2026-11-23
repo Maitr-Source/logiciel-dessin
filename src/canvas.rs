@@ -1,0 +1,3170 @@
+use std::borrow::Cow;
+use wgpu::util::DeviceExt;
+use crate::brush::DabInstance;
+use crate::layer::{Layer, LayerUniform, BlendMode};
+use crate::project;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CanvasUniform {
+    pub canvas_size: [f32; 2],
+    pub has_selection: u32,
+    pub _pad: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[allow(dead_code)]
+impl DirtyRect {
+    pub fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self { x, y, width, height }
+    }
+
+    /// Calcule la bounding box minimale englobant l'ensemble des dabs avec une marge de 2 pixels,
+    /// clampée strictement aux dimensions de la toile [0, canvas_w] x [0, canvas_h].
+    /// Retourne None si la tranche est vide, les dimensions de la toile sont 0,
+    /// ou si le tracé est entièrement hors toile / dégénéré.
+    pub fn from_dabs(dabs: &[DabInstance], canvas_w: u32, canvas_h: u32) -> Option<Self> {
+        Self::from_dabs_with_margin(dabs, canvas_w, canvas_h, 2.0)
+    }
+
+    pub fn from_dabs_exact(dabs: &[DabInstance], canvas_w: u32, canvas_h: u32) -> Option<Self> {
+        Self::from_dabs_with_margin(dabs, canvas_w, canvas_h, 0.0)
+    }
+
+    pub fn from_dabs_with_margin(
+        dabs: &[DabInstance],
+        canvas_w: u32,
+        canvas_h: u32,
+        margin: f32,
+    ) -> Option<Self> {
+        if dabs.is_empty() || canvas_w == 0 || canvas_h == 0 {
+            return None;
+        }
+
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for dab in dabs {
+            let r = dab.radius.max(0.01) + margin;
+            min_x = min_x.min(dab.position[0] - r);
+            min_y = min_y.min(dab.position[1] - r);
+            max_x = max_x.max(dab.position[0] + r);
+            max_y = max_y.max(dab.position[1] + r);
+        }
+
+        if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+            return None;
+        }
+
+        // Rejeter les tracés entièrement hors des limites du canvas
+        if max_x < 0.0 || max_y < 0.0 || min_x >= canvas_w as f32 || min_y >= canvas_h as f32 {
+            return None;
+        }
+
+        // Clamper aux limites du canvas [0, canvas_w] x [0, canvas_h]
+        let c_min_x = (min_x.floor() as i64).clamp(0, canvas_w as i64) as u32;
+        let c_min_y = (min_y.floor() as i64).clamp(0, canvas_h as i64) as u32;
+        let c_max_x = (max_x.ceil() as i64).clamp(0, canvas_w as i64) as u32;
+        let c_max_y = (max_y.ceil() as i64).clamp(0, canvas_h as i64) as u32;
+
+        let width = c_max_x.saturating_sub(c_min_x);
+        let height = c_max_y.saturating_sub(c_min_y);
+
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        let eff_x = c_min_x.min(canvas_w.saturating_sub(1));
+        let eff_y = c_min_y.min(canvas_h.saturating_sub(1));
+        let eff_w = width.min(canvas_w - eff_x);
+        let eff_h = height.min(canvas_h - eff_y);
+
+        if eff_w == 0 || eff_h == 0 {
+            return None;
+        }
+
+        Some(Self {
+            x: eff_x,
+            y: eff_y,
+            width: eff_w,
+            height: eff_h,
+        })
+    }
+
+    pub fn area(&self) -> u64 {
+        (self.width as u64) * (self.height as u64)
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        self.area() * 4
+    }
+}
+
+pub enum UndoAction {
+    PaintStroke {
+        layer_idx: usize,
+        dirty_rect: DirtyRect,
+        sub_texture: wgpu::Texture,
+    },
+    LayerAdded {
+        layer_idx: usize,
+    },
+    LayerRemoved {
+        layer_idx: usize,
+        saved_layer: Box<Layer>,
+    },
+    LayerOpacityChanged {
+        layer_idx: usize,
+        old_opacity: f32,
+        new_opacity: f32,
+    },
+    LayerOrderChanged {
+        from_idx: usize,
+        to_idx: usize,
+    },
+    LayerBlendModeChanged {
+        layer_idx: usize,
+        old_mode: BlendMode,
+        new_mode: BlendMode,
+    },
+}
+
+#[allow(dead_code)]
+pub struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    pub layers: Vec<Layer>,
+    pub active_layer: usize,
+    pub composite_texture: wgpu::Texture,
+    pub composite_view: wgpu::TextureView,
+    pub ping_pong_texture: wgpu::Texture,
+    pub ping_pong_view: wgpu::TextureView,
+
+    // Pile Annuler / Rétablir (Undo / Redo) polymorphe et bornée sur GPU
+    pub undo_stack: Vec<UndoAction>,
+    pub redo_stack: Vec<UndoAction>,
+
+    // Dabs accumulés pour le calcul du dirty-rect au commit du trait
+    pub accumulated_dabs: Vec<DabInstance>,
+
+    // Texture tampon de tracé en cours (opacité uniforme sans sur-accumulation)
+    pub stroke_texture: wgpu::Texture,
+    pub stroke_view: wgpu::TextureView,
+    pub stroke_bind_group: wgpu::BindGroup,
+    pub is_stroke_active: bool,
+    pub is_stroke_erase: bool,
+
+    // GPU resources
+    canvas_uniform_buffer: wgpu::Buffer,
+    canvas_bind_group: wgpu::BindGroup,
+
+    // Pipeline d'accumulation des dabs du pinceau avec Max
+    brush_stroke_pipeline: wgpu::RenderPipeline,
+
+    // Pipeline pour le dessin direct (gomme / fond blanc)
+    brush_paint_pipeline: wgpu::RenderPipeline,
+    brush_erase_pipeline: wgpu::RenderPipeline,
+
+    // Pipelines de fusion finale du tracé sur le calque actif
+    commit_paint_pipeline: wgpu::RenderPipeline,
+
+    // Pipeline de composition générale
+    layer_blit_pipeline: wgpu::RenderPipeline,
+    pub layer_blit_bind_group_layout: wgpu::BindGroupLayout,
+    pub layer_sampler: wgpu::Sampler,
+
+    // Atlas de textures de brosses (2D Array Texture)
+    pub brush_atlas_texture: wgpu::Texture,
+    pub brush_atlas_view: wgpu::TextureView,
+    pub brush_atlas_sampler: wgpu::Sampler,
+    pub brush_atlas_bind_group_layout: wgpu::BindGroupLayout,
+    pub brush_atlas_bind_group: wgpu::BindGroup,
+
+    dab_instance_buffer: wgpu::Buffer,
+    dab_instance_capacity: usize,
+
+    // Masque de sélection R8Unorm
+    pub selection_mask_texture: wgpu::Texture,
+    pub selection_mask_view: wgpu::TextureView,
+    pub selection_mask_sampler: wgpu::Sampler,
+    pub selection_bind_group_layout: wgpu::BindGroupLayout,
+    pub selection_bind_group: wgpu::BindGroup,
+    pub has_selection: bool,
+    pub selection_cpu_mask: Vec<u8>,
+    pub anim_time: f32,
+
+    // Module de transformation interactive
+    pub transform_renderer: crate::transform::TransformRenderer,
+    pub transform_session: crate::transform::TransformSession,
+
+    pub needs_composite: bool,
+}
+
+impl Canvas {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
+        let layer_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Layer Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let layer_blit_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Layer Blit Bind Group Layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let commit_paint_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Commit Paint Bind Group Layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        // 1. Calque Fond blanc (Arrière-plan)
+        let background_layer = Layer::new(
+            device,
+            queue,
+            width,
+            height,
+            "Arrière-plan (Blanc)".to_string(),
+            &layer_blit_bind_group_layout,
+            &layer_sampler,
+            wgpu::Color::WHITE,
+        );
+
+        // 2. Calque de dessin initial (Calque 1 transparent)
+        let drawing_layer = Layer::new(
+            device,
+            queue,
+            width,
+            height,
+            "Calque 1".to_string(),
+            &layer_blit_bind_group_layout,
+            &layer_sampler,
+            wgpu::Color::TRANSPARENT,
+        );
+
+        let layers = vec![background_layer, drawing_layer];
+        let active_layer = 1;
+
+        let composite_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Canvas Composite Texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let composite_view = composite_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let ping_pong_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Canvas Ping-Pong Texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let ping_pong_view = ping_pong_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let stroke_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Stroke Scratch Texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let stroke_view = stroke_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Nettoyage initial du tampon de tracé
+        let mut stroke_init_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Clear Stroke Scratch Init Encoder"),
+        });
+        {
+            let _pass = stroke_init_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Clear Stroke Init Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &stroke_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(std::iter::once(stroke_init_encoder.finish()));
+
+        let stroke_uniform = LayerUniform {
+            opacity: 1.0,
+            blend_mode: 0,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _extra_pad: [0.0; 4],
+        };
+        let stroke_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Stroke Uniform Buffer"),
+            contents: bytemuck::cast_slice(&[stroke_uniform]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let stroke_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Stroke Bind Group"),
+            layout: &commit_paint_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: stroke_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&stroke_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&layer_sampler),
+                },
+            ],
+        });
+
+        let canvas_uniform = CanvasUniform {
+            canvas_size: [width as f32, height as f32],
+            has_selection: 0,
+            _pad: 0.0,
+        };
+        let canvas_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Canvas Uniform Buffer"),
+            contents: bytemuck::cast_slice(&[canvas_uniform]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let canvas_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Canvas Bind Group Layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
+        let canvas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Canvas Bind Group"),
+            layout: &canvas_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: canvas_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let selection_mask_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Selection Mask Texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let selection_mask_view = selection_mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let selection_mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Selection Mask Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let selection_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Selection Mask Bind Group Layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let selection_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Selection Mask Bind Group"),
+            layout: &selection_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&selection_mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&selection_mask_sampler),
+                },
+            ],
+        });
+
+        let selection_cpu_mask = vec![0u8; (width * height) as usize];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &selection_mask_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &selection_cpu_mask,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let brush_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Brush Shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/brush.wgsl"))),
+        });
+
+        // -----------------------------------------------------------------------
+        // Atlas de textures de brosses (2D Array Texture : 5 masques x 256x256)
+        // -----------------------------------------------------------------------
+        let atlas_data = crate::brush::generate_brush_atlas_data();
+        let brush_atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Brush Atlas 2D Array Texture"),
+            size: wgpu::Extent3d {
+                width: crate::brush::BRUSH_ATLAS_WIDTH,
+                height: crate::brush::BRUSH_ATLAS_HEIGHT,
+                depth_or_array_layers: crate::brush::BRUSH_ATLAS_LAYERS,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &brush_atlas_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(crate::brush::BRUSH_ATLAS_WIDTH),
+                rows_per_image: Some(crate::brush::BRUSH_ATLAS_HEIGHT),
+            },
+            wgpu::Extent3d {
+                width: crate::brush::BRUSH_ATLAS_WIDTH,
+                height: crate::brush::BRUSH_ATLAS_HEIGHT,
+                depth_or_array_layers: crate::brush::BRUSH_ATLAS_LAYERS,
+            },
+        );
+
+        let brush_atlas_view = brush_atlas_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("Brush Atlas 2D Array View"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+
+        let brush_atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Brush Atlas Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let brush_atlas_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Brush Atlas Bind Group Layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let brush_atlas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Brush Atlas Bind Group"),
+            layout: &brush_atlas_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&brush_atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&brush_atlas_sampler),
+                },
+            ],
+        });
+
+        let brush_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Brush Pipeline Layout"),
+                bind_group_layouts: &[
+                    Some(&canvas_bind_group_layout),
+                    Some(&brush_atlas_bind_group_layout),
+                    Some(&selection_bind_group_layout),
+                ],
+                immediate_size: 0,
+            });
+
+        let dab_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<DabInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                // 0: Float32x2 (pos) - offset 0
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                // 1: Float32 (radius) - offset 8
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                // 2: Float32 (hardness) - offset 12
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                // 3: Float32x4 (color) - offset 16
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                // 4: Float32 (angle) - offset 32
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                // 5: Uint32 (type) - offset 36
+                wgpu::VertexAttribute {
+                    offset: 36,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Uint32,
+                },
+                // 6: Float32x2 (tilt) - offset 40
+                wgpu::VertexAttribute {
+                    offset: 40,
+                    shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                // 7: Uint32 (erase) - offset 48
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Uint32,
+                },
+            ],
+        };
+
+        // Pipeline d'accumulation pour le pinceau (Opération Max = ruban d'opacité uniforme)
+        let brush_stroke_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Brush Stroke Max Pipeline"),
+            layout: Some(&brush_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &brush_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(dab_vertex_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &brush_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Max,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Max,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Pipeline direct pour la gomme (effacement direct sur le calque actif sans trou dans le composite)
+        let brush_erase_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Direct Brush Erase Pipeline"),
+            layout: Some(&brush_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &brush_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(dab_vertex_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &brush_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Pipeline direct peinture blanche pour l'arrière-plan
+        let brush_paint_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Direct Brush Paint Pipeline"),
+            layout: Some(&brush_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &brush_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(dab_vertex_layout)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &brush_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let layer_blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Layer Blit Shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/layer_blit.wgsl"))),
+        });
+
+        let layer_blit_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Layer Blit Pipeline Layout"),
+                bind_group_layouts: &[Some(&layer_blit_bind_group_layout)],
+                immediate_size: 0,
+            });
+
+        let layer_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Layer Blit Pipeline"),
+            layout: Some(&layer_blit_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &layer_blit_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &layer_blit_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let commit_stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Commit Stroke Shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(r#"
+struct StrokeUniform {
+    opacity: f32,
+    blend_mode: u32,
+    _pad0: f32,
+    _pad1: f32,
+    _extra_pad: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u_stroke: StrokeUniform;
+@group(0) @binding(1) var t_stroke: texture_2d<f32>;
+@group(0) @binding(2) var s_stroke: sampler;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    var out: VertexOutput;
+    let x = f32(i32(vertex_index << 1u) & 2) * 2.0 - 1.0;
+    let y = f32(i32(vertex_index & 2u) * -2) + 1.0;
+    out.position = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let col = textureSample(t_stroke, s_stroke, in.uv);
+    return col * u_stroke.opacity;
+}
+"#)),
+        });
+
+        let commit_paint_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Commit Paint Pipeline Layout"),
+                bind_group_layouts: &[Some(&commit_paint_bind_group_layout)],
+                immediate_size: 0,
+            });
+
+        let commit_paint_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Commit Paint Pipeline"),
+            layout: Some(&commit_paint_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &commit_stroke_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &commit_stroke_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let dab_instance_capacity = 2048;
+        let dab_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Dab Instance Buffer"),
+            size: (dab_instance_capacity * std::mem::size_of::<DabInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut canvas = Self {
+            width,
+            height,
+            layers,
+            active_layer,
+            composite_texture,
+            composite_view,
+            ping_pong_texture,
+            ping_pong_view,
+            undo_stack: Vec::with_capacity(25),
+            redo_stack: Vec::with_capacity(25),
+            accumulated_dabs: Vec::new(),
+            stroke_texture,
+            stroke_view,
+            stroke_bind_group,
+            is_stroke_active: false,
+            is_stroke_erase: false,
+            canvas_uniform_buffer,
+            canvas_bind_group,
+            brush_stroke_pipeline,
+            brush_paint_pipeline,
+            brush_erase_pipeline,
+            commit_paint_pipeline,
+            layer_blit_pipeline,
+            layer_blit_bind_group_layout,
+            layer_sampler,
+            brush_atlas_texture,
+            brush_atlas_view,
+            brush_atlas_sampler,
+            brush_atlas_bind_group_layout,
+            brush_atlas_bind_group,
+            dab_instance_buffer,
+            dab_instance_capacity,
+            selection_mask_texture,
+            selection_mask_view,
+            selection_mask_sampler,
+            selection_bind_group_layout,
+            selection_bind_group,
+            has_selection: false,
+            selection_cpu_mask,
+            anim_time: 0.0,
+            transform_renderer: crate::transform::TransformRenderer::new(device),
+            transform_session: crate::transform::TransformSession::new(),
+            needs_composite: true,
+        };
+
+        canvas.composite(queue, device);
+        canvas
+    }
+
+    pub fn push_undo_action(&mut self, action: UndoAction) {
+        if self.undo_stack.len() >= 25 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(action);
+        self.redo_stack.clear();
+    }
+
+    pub fn clear_stroke_texture(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Clear Stroke Scratch Pass Encoder"),
+        });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Clear Stroke Scratch Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.stroke_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    pub fn add_layer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, name: String) -> usize {
+        let layer = Layer::new(
+            device,
+            queue,
+            self.width,
+            self.height,
+            name,
+            &self.layer_blit_bind_group_layout,
+            &self.layer_sampler,
+            wgpu::Color::TRANSPARENT,
+        );
+        self.layers.push(layer);
+        let new_idx = self.layers.len() - 1;
+        self.active_layer = new_idx;
+        self.needs_composite = true;
+        new_idx
+    }
+
+    pub fn duplicate_layer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        index: usize,
+    ) -> Option<usize> {
+        if index >= self.layers.len() {
+            return None;
+        }
+
+        let src = &self.layers[index];
+        let new_name = format!("{} (copie)", src.name);
+        let opacity = src.opacity;
+        let blend_mode = src.blend_mode;
+        let visible = src.visible;
+
+        let mut new_layer = Layer::new(
+            device,
+            queue,
+            self.width,
+            self.height,
+            new_name,
+            &self.layer_blit_bind_group_layout,
+            &self.layer_sampler,
+            wgpu::Color::TRANSPARENT,
+        );
+
+        new_layer.visible = visible;
+        new_layer.set_opacity(queue, opacity);
+        new_layer.set_blend_mode(queue, blend_mode);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Duplicate Layer Copy Encoder"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.layers[index].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &new_layer.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let insert_idx = index + 1;
+        self.layers.insert(insert_idx, new_layer);
+        self.active_layer = insert_idx;
+        self.needs_composite = true;
+        Some(insert_idx)
+    }
+
+    pub fn move_layer_up(&mut self, index: usize) -> bool {
+        // Le calque d'arrière-plan (index 0) ne peut pas être déplacé, ni le calque tout en haut
+        if index == 0 || index >= self.layers.len().saturating_sub(1) {
+            return false;
+        }
+
+        self.layers.swap(index, index + 1);
+        if self.active_layer == index {
+            self.active_layer = index + 1;
+        } else if self.active_layer == index + 1 {
+            self.active_layer = index;
+        }
+        self.needs_composite = true;
+        true
+    }
+
+    pub fn move_layer_down(&mut self, index: usize) -> bool {
+        // Le calque 0 ne peut pas être déplacé, et un calque ne peut pas être descendu à ou sous l'index 0
+        if index <= 1 || index >= self.layers.len() {
+            return false;
+        }
+
+        self.layers.swap(index, index - 1);
+        if self.active_layer == index {
+            self.active_layer = index - 1;
+        } else if self.active_layer == index - 1 {
+            self.active_layer = index;
+        }
+        self.needs_composite = true;
+        true
+    }
+
+    pub fn delete_layer_saved(&mut self, index: usize) -> Option<Box<Layer>> {
+        // Le calque 0 (arrière-plan) est strictement protégé contre la suppression
+        if index == 0 || index >= self.layers.len() || self.layers.len() <= 1 {
+            return None;
+        }
+
+        let layer = self.layers.remove(index);
+        if self.active_layer >= self.layers.len() {
+            self.active_layer = self.layers.len().saturating_sub(1);
+        }
+        self.needs_composite = true;
+        Some(Box::new(layer))
+    }
+
+    pub fn delete_layer(&mut self, index: usize) -> bool {
+        self.delete_layer_saved(index).is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_layer(&mut self, index: usize) {
+        let _ = self.delete_layer(index);
+    }
+
+    pub fn draw_dabs(
+        &mut self,
+        queue: &wgpu::Queue,
+        device: &wgpu::Device,
+        dabs: &[DabInstance],
+        is_erase: bool,
+    ) {
+        if dabs.is_empty() || self.active_layer >= self.layers.len() {
+            return;
+        }
+
+        if is_erase {
+            // Mode Gomme : modification directe du calque actif
+            // L'arrière-plan blanc reste intact, aucun damier n'apparait !
+            self.is_stroke_active = false;
+            self.is_stroke_erase = false;
+
+            let actual_dabs: Vec<DabInstance> = if self.active_layer == 0 {
+                // Sur le fond blanc, la gomme restaure du blanc pur
+                dabs.iter()
+                    .map(|d| {
+                        let mut copy = *d;
+                        copy.color = [1.0, 1.0, 1.0, 1.0];
+                        copy.erase = 0;
+                        copy
+                    })
+                    .collect()
+            } else {
+                dabs.to_vec()
+            };
+
+            if actual_dabs.len() > self.dab_instance_capacity {
+                self.dab_instance_capacity = (actual_dabs.len() * 2).max(2048);
+                self.dab_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Resized Dab Instance Buffer"),
+                    size: (self.dab_instance_capacity * std::mem::size_of::<DabInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+
+            queue.write_buffer(
+                &self.dab_instance_buffer,
+                0,
+                bytemuck::cast_slice(&actual_dabs),
+            );
+
+            let active_view = &self.layers[self.active_layer].view;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Direct Erase Encoder"),
+            });
+
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Direct Erase Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: active_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                if self.active_layer == 0 {
+                    pass.set_pipeline(&self.brush_paint_pipeline);
+                } else {
+                    pass.set_pipeline(&self.brush_erase_pipeline);
+                }
+
+                pass.set_bind_group(0, &self.canvas_bind_group, &[]);
+                pass.set_bind_group(1, &self.brush_atlas_bind_group, &[]);
+                pass.set_bind_group(2, &self.selection_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.dab_instance_buffer.slice(..));
+                pass.draw(0..6, 0..actual_dabs.len() as u32);
+            }
+
+            queue.submit(std::iter::once(encoder.finish()));
+            self.needs_composite = true;
+        } else {
+            // Mode Pinceau : rendu sur le tampon de tracé avec l'opération Max (opacité uniforme garantie)
+            self.is_stroke_active = true;
+            self.is_stroke_erase = false;
+            self.accumulated_dabs.extend_from_slice(dabs);
+
+            if dabs.len() > self.dab_instance_capacity {
+                self.dab_instance_capacity = (dabs.len() * 2).max(2048);
+                self.dab_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Resized Dab Instance Buffer"),
+                    size: (self.dab_instance_capacity * std::mem::size_of::<DabInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+
+            queue.write_buffer(
+                &self.dab_instance_buffer,
+                0,
+                bytemuck::cast_slice(dabs),
+            );
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Draw Stroke Dabs Encoder"),
+            });
+
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Draw Stroke Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.stroke_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                pass.set_pipeline(&self.brush_stroke_pipeline);
+                pass.set_bind_group(0, &self.canvas_bind_group, &[]);
+                pass.set_bind_group(1, &self.brush_atlas_bind_group, &[]);
+                pass.set_bind_group(2, &self.selection_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.dab_instance_buffer.slice(..));
+                pass.draw(0..6, 0..dabs.len() as u32);
+            }
+
+            queue.submit(std::iter::once(encoder.finish()));
+            self.needs_composite = true;
+        }
+    }
+
+    pub fn commit_stroke(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
+        if !self.is_stroke_active || self.active_layer >= self.layers.len() {
+            self.accumulated_dabs.clear();
+            self.is_stroke_active = false;
+            return;
+        }
+
+        let dirty_rect = DirtyRect::from_dabs(&self.accumulated_dabs, self.width, self.height);
+        self.accumulated_dabs.clear();
+
+        let dirty = match dirty_rect {
+            Some(d) => d,
+            None => {
+                // Tracé vide ou hors cadre : nettoyer le scratch texture et terminer
+                self.clear_stroke_texture(queue, device);
+                self.is_stroke_active = false;
+                return;
+            }
+        };
+
+        // Allouer la sous-texture pour la sauvegarde de la région dirty-rect
+        let sub_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("DirtyRect Undo Sub-Texture"),
+            size: wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Commit Stroke DirtyRect Encoder"),
+        });
+
+        // 1. Sauvegarder la sous-région du calque actif avant application du trait
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.layers[self.active_layer].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: dirty.x,
+                    y: dirty.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &sub_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // 2. Fusionner stroke_texture sur le calque actif
+        {
+            let active_view = &self.layers[self.active_layer].view;
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Commit Stroke Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: active_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_pipeline(&self.commit_paint_pipeline);
+            pass.set_bind_group(0, &self.stroke_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 3. Réinitialiser la texture tampon de tracé
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Clear Stroke Scratch Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.stroke_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        // 4. Enregistrer l'action PaintStroke dans undo_stack et vider redo_stack
+        self.push_undo_action(UndoAction::PaintStroke {
+            layer_idx: self.active_layer,
+            dirty_rect: dirty,
+            sub_texture,
+        });
+
+        self.is_stroke_active = false;
+        self.needs_composite = true;
+    }
+
+    pub fn composite(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
+        let visible_indices: Vec<usize> = self.layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.visible && l.opacity > 0.0)
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Canvas Composite Encoder"),
+        });
+
+        if visible_indices.is_empty() {
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Clear Composite Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.composite_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            queue.submit(std::iter::once(encoder.finish()));
+            self.needs_composite = false;
+            return;
+        }
+
+        // Nettoyage préalable de la texture auxiliaire ping-pong
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Clear Ping-Pong Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.ping_pong_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+
+        // Alternance de cibles ping-pong : 0 = composite_view, 1 = ping_pong_view
+        let mut current_target = 0;
+
+        for (step, &layer_idx) in visible_indices.iter().enumerate() {
+            let (dst_view, render_view, next_target) = if step == 0 {
+                // Le premier calque (arrière-plan) se dessine sur composite_view en lisant ping_pong_view transparent
+                (&self.ping_pong_view, &self.composite_view, 0)
+            } else if current_target == 0 {
+                // Étape impaire : lit de composite_view vers ping_pong_view
+                (&self.composite_view, &self.ping_pong_view, 1)
+            } else {
+                // Étape paire : lit de ping_pong_view vers composite_view
+                (&self.ping_pong_view, &self.composite_view, 0)
+            };
+
+            let layer = &self.layers[layer_idx];
+
+            let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("Blit Pass Bind Group Step {}", step)),
+                layout: &self.layer_blit_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: layer.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(dst_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&layer.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
+                    },
+                ],
+            });
+
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(&format!("Composite Step Pass {}", step)),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: render_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                pass.set_pipeline(&self.layer_blit_pipeline);
+                pass.set_bind_group(0, &blit_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+
+                // Incrustation du tracé en cours au-dessus du calque actif pour le pinceau
+                if self.is_stroke_active && layer_idx == self.active_layer {
+                    pass.set_pipeline(&self.commit_paint_pipeline);
+                    pass.set_bind_group(0, &self.stroke_bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+
+            if self.transform_session.is_active && layer_idx == self.transform_session.source_layer_idx {
+                if let Some(floating_view) = &self.transform_session.floating_view {
+                    let tf_uniform = crate::transform::TransformUniform {
+                        canvas_size: [self.width as f32, self.height as f32],
+                        dest_pos: self.transform_session.center,
+                        dest_size: self.transform_session.size,
+                        src_size: [
+                            self.transform_session.origin_rect[2] as f32,
+                            self.transform_session.origin_rect[3] as f32,
+                        ],
+                        angle: self.transform_session.angle,
+                        flip_h: if self.transform_session.flip_h { 1 } else { 0 },
+                        flip_v: if self.transform_session.flip_v { 1 } else { 0 },
+                        opacity: 1.0,
+                    };
+                    self.transform_renderer.render(
+                        &mut encoder,
+                        render_view,
+                        floating_view,
+                        device,
+                        queue,
+                        tf_uniform,
+                    );
+                }
+            }
+
+            current_target = next_target;
+        }
+
+        // Si la dernière passe a écrit dans ping_pong_texture, recopier vers composite_texture
+        // pour que composite_view soit toujours la référence finale unique.
+        if current_target == 1 {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.ping_pong_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.composite_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        queue.submit(std::iter::once(encoder.finish()));
+        self.needs_composite = false;
+    }
+
+    pub fn screen_to_canvas(
+        &self,
+        screen_pos: [f32; 2],
+        screen_size: [f32; 2],
+        pan: [f32; 2],
+        zoom: f32,
+    ) -> [f32; 2] {
+        let center_x = screen_size[0] * 0.5;
+        let center_y = screen_size[1] * 0.5;
+
+        let canvas_x = (screen_pos[0] - center_x - pan[0]) / zoom + self.width as f32 * 0.5;
+        let canvas_y = (screen_pos[1] - center_y - pan[1]) / zoom + self.height as f32 * 0.5;
+
+        [canvas_x, canvas_y]
+    }
+
+    #[allow(dead_code)]
+    pub fn save_undo_state(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue) {
+        // Remplacé par l'enregistrement automatique dirty-rect dans commit_stroke
+    }
+
+    pub fn undo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let action = match self.undo_stack.pop() {
+            Some(a) => a,
+            None => return false,
+        };
+
+        let result = match action {
+            UndoAction::PaintStroke {
+                layer_idx,
+                dirty_rect,
+                sub_texture,
+            } => {
+                if layer_idx >= self.layers.len() {
+                    return false;
+                }
+
+                let redo_sub = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Redo Sub-Texture"),
+                    size: wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Undo PaintStroke Encoder"),
+                });
+
+                // 1. Sauvegarder l'état actuel sur redo_sub pour permettre Redo
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.layers[layer_idx].texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: dirty_rect.x,
+                            y: dirty_rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &redo_sub,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                // 2. Restaurer la sous-texture d'origine sur layer.texture
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &sub_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.layers[layer_idx].texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: dirty_rect.x,
+                            y: dirty_rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                queue.submit(std::iter::once(encoder.finish()));
+
+                if self.redo_stack.len() >= 25 {
+                    self.redo_stack.remove(0);
+                }
+                self.redo_stack.push(UndoAction::PaintStroke {
+                    layer_idx,
+                    dirty_rect,
+                    sub_texture: redo_sub,
+                });
+                true
+            }
+            UndoAction::LayerAdded { layer_idx } => {
+                if layer_idx < self.layers.len() && self.layers.len() > 1 {
+                    let removed = self.layers.remove(layer_idx);
+                    if self.active_layer >= self.layers.len() {
+                        self.active_layer = self.layers.len().saturating_sub(1);
+                    }
+                    if self.redo_stack.len() >= 25 {
+                        self.redo_stack.remove(0);
+                    }
+                    self.redo_stack.push(UndoAction::LayerRemoved {
+                        layer_idx,
+                        saved_layer: Box::new(removed),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayerRemoved {
+                layer_idx,
+                saved_layer,
+            } => {
+                let insert_idx = layer_idx.min(self.layers.len());
+                self.layers.insert(insert_idx, *saved_layer);
+                self.active_layer = insert_idx;
+                if self.redo_stack.len() >= 25 {
+                    self.redo_stack.remove(0);
+                }
+                self.redo_stack.push(UndoAction::LayerAdded {
+                    layer_idx: insert_idx,
+                });
+                true
+            }
+            UndoAction::LayerOpacityChanged {
+                layer_idx,
+                old_opacity,
+                new_opacity,
+            } => {
+                if layer_idx < self.layers.len() {
+                    self.layers[layer_idx].set_opacity(queue, old_opacity);
+                    if self.redo_stack.len() >= 25 {
+                        self.redo_stack.remove(0);
+                    }
+                    self.redo_stack.push(UndoAction::LayerOpacityChanged {
+                        layer_idx,
+                        old_opacity,
+                        new_opacity,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayerOrderChanged { from_idx, to_idx } => {
+                if from_idx < self.layers.len() && to_idx < self.layers.len() {
+                    self.layers.swap(from_idx, to_idx);
+                    if self.active_layer == from_idx {
+                        self.active_layer = to_idx;
+                    } else if self.active_layer == to_idx {
+                        self.active_layer = from_idx;
+                    }
+                    if self.redo_stack.len() >= 25 {
+                        self.redo_stack.remove(0);
+                    }
+                    self.redo_stack.push(UndoAction::LayerOrderChanged {
+                        from_idx,
+                        to_idx,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayerBlendModeChanged {
+                layer_idx,
+                old_mode,
+                new_mode,
+            } => {
+                if layer_idx < self.layers.len() {
+                    self.layers[layer_idx].set_blend_mode(queue, old_mode);
+                    if self.redo_stack.len() >= 25 {
+                        self.redo_stack.remove(0);
+                    }
+                    self.redo_stack.push(UndoAction::LayerBlendModeChanged {
+                        layer_idx,
+                        old_mode,
+                        new_mode,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if result {
+            self.composite(queue, device);
+        }
+        result
+    }
+
+    pub fn redo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let action = match self.redo_stack.pop() {
+            Some(a) => a,
+            None => return false,
+        };
+
+        let result = match action {
+            UndoAction::PaintStroke {
+                layer_idx,
+                dirty_rect,
+                sub_texture,
+            } => {
+                if layer_idx >= self.layers.len() {
+                    return false;
+                }
+
+                let undo_sub = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Undo Sub-Texture from Redo"),
+                    size: wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Redo PaintStroke Encoder"),
+                });
+
+                // 1. Sauvegarder l'état actuel sur undo_sub pour permettre Undo
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.layers[layer_idx].texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: dirty_rect.x,
+                            y: dirty_rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &undo_sub,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                // 2. Restaurer la sous-texture sur layer.texture
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &sub_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.layers[layer_idx].texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: dirty_rect.x,
+                            y: dirty_rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                queue.submit(std::iter::once(encoder.finish()));
+
+                if self.undo_stack.len() >= 25 {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(UndoAction::PaintStroke {
+                    layer_idx,
+                    dirty_rect,
+                    sub_texture: undo_sub,
+                });
+                true
+            }
+            UndoAction::LayerAdded { layer_idx } => {
+                if layer_idx < self.layers.len() && self.layers.len() > 1 {
+                    let removed = self.layers.remove(layer_idx);
+                    if self.active_layer >= self.layers.len() {
+                        self.active_layer = self.layers.len().saturating_sub(1);
+                    }
+                    if self.undo_stack.len() >= 25 {
+                        self.undo_stack.remove(0);
+                    }
+                    self.undo_stack.push(UndoAction::LayerRemoved {
+                        layer_idx,
+                        saved_layer: Box::new(removed),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayerRemoved {
+                layer_idx,
+                saved_layer,
+            } => {
+                let insert_idx = layer_idx.min(self.layers.len());
+                self.layers.insert(insert_idx, *saved_layer);
+                self.active_layer = insert_idx;
+                if self.undo_stack.len() >= 25 {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(UndoAction::LayerAdded {
+                    layer_idx: insert_idx,
+                });
+                true
+            }
+            UndoAction::LayerOpacityChanged {
+                layer_idx,
+                old_opacity,
+                new_opacity,
+            } => {
+                if layer_idx < self.layers.len() {
+                    self.layers[layer_idx].set_opacity(queue, new_opacity);
+                    if self.undo_stack.len() >= 25 {
+                        self.undo_stack.remove(0);
+                    }
+                    self.undo_stack.push(UndoAction::LayerOpacityChanged {
+                        layer_idx,
+                        old_opacity,
+                        new_opacity,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayerOrderChanged { from_idx, to_idx } => {
+                if from_idx < self.layers.len() && to_idx < self.layers.len() {
+                    self.layers.swap(from_idx, to_idx);
+                    if self.active_layer == from_idx {
+                        self.active_layer = to_idx;
+                    } else if self.active_layer == to_idx {
+                        self.active_layer = from_idx;
+                    }
+                    if self.undo_stack.len() >= 25 {
+                        self.undo_stack.remove(0);
+                    }
+                    self.undo_stack.push(UndoAction::LayerOrderChanged {
+                        from_idx,
+                        to_idx,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayerBlendModeChanged {
+                layer_idx,
+                old_mode,
+                new_mode,
+            } => {
+                if layer_idx < self.layers.len() {
+                    self.layers[layer_idx].set_blend_mode(queue, new_mode);
+                    if self.undo_stack.len() >= 25 {
+                        self.undo_stack.remove(0);
+                    }
+                    self.undo_stack.push(UndoAction::LayerBlendModeChanged {
+                        layer_idx,
+                        old_mode,
+                        new_mode,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if result {
+            self.composite(queue, device);
+        }
+        result
+    }
+
+    /// Samples an N x N patch (e.g. 9x9) from composite_texture centered at (cx, cy).
+    /// Center pixel is clamped to canvas bounds [0, width - 1], [0, height - 1].
+    /// Pixels falling outside the canvas are clamped to edge pixels.
+    /// Returns (center_pixel_rgb, patch_pixels_rgba8) with size * size elements in patch.
+    pub fn sample_patch(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cx: f32,
+        cy: f32,
+        size: u32,
+    ) -> Option<([f32; 3], Vec<[u8; 4]>)> {
+        if self.width == 0 || self.height == 0 || size == 0 {
+            return None;
+        }
+
+        let cx_clamped = (cx.round() as i32).clamp(0, self.width as i32 - 1);
+        let cy_clamped = (cy.round() as i32).clamp(0, self.height as i32 - 1);
+
+        let r = (size / 2) as i32;
+        let origin_x = cx_clamped - r;
+        let origin_y = cy_clamped - r;
+
+        let rect_x0 = origin_x.clamp(0, self.width as i32) as u32;
+        let rect_x1 = (origin_x + size as i32).clamp(0, self.width as i32) as u32;
+        let rect_y0 = origin_y.clamp(0, self.height as i32) as u32;
+        let rect_y1 = (origin_y + size as i32).clamp(0, self.height as i32) as u32;
+
+        let copy_w = rect_x1.saturating_sub(rect_x0);
+        let copy_h = rect_y1.saturating_sub(rect_y0);
+
+        if copy_w == 0 || copy_h == 0 {
+            return None;
+        }
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256
+        let unpadded_bytes = copy_w * 4;
+        let padded_bytes_per_row = ((unpadded_bytes + align - 1) / align) * align;
+        let buffer_size = (padded_bytes_per_row * copy_h) as u64;
+
+        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Patch Sample Staging Buffer"),
+            size: buffer_size.max(align as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Sample Patch Encoder"),
+        });
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.composite_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: rect_x0,
+                    y: rect_y0,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(copy_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: copy_w,
+                height: copy_h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        if rx.recv().ok()?.is_ok() {
+            if let Ok(data) = slice.get_mapped_range() {
+                let mut patch_pixels = Vec::with_capacity((size * size) as usize);
+
+                for py in 0..size {
+                    let canvas_y = (origin_y + py as i32).clamp(0, self.height as i32 - 1) as u32;
+                    let buf_y = canvas_y - rect_y0;
+
+                    for px in 0..size {
+                        let canvas_x = (origin_x + px as i32).clamp(0, self.width as i32 - 1) as u32;
+                        let buf_x = canvas_x - rect_x0;
+
+                        let byte_offset = (buf_y * padded_bytes_per_row + buf_x * 4) as usize;
+                        let rgba = [
+                            data[byte_offset],
+                            data[byte_offset + 1],
+                            data[byte_offset + 2],
+                            data[byte_offset + 3],
+                        ];
+                        patch_pixels.push(rgba);
+                    }
+                }
+
+                let center_buf_x = (cx_clamped as u32) - rect_x0;
+                let center_buf_y = (cy_clamped as u32) - rect_y0;
+                let center_offset = (center_buf_y * padded_bytes_per_row + center_buf_x * 4) as usize;
+                let center_rgb = [
+                    data[center_offset] as f32 / 255.0,
+                    data[center_offset + 1] as f32 / 255.0,
+                    data[center_offset + 2] as f32 / 255.0,
+                ];
+
+                drop(data);
+                staging_buffer.unmap();
+                return Some((center_rgb, patch_pixels));
+            }
+        }
+        staging_buffer.unmap();
+        None
+    }
+
+    pub fn sample_composite_pixel(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        canvas_x: f32,
+        canvas_y: f32,
+    ) -> Option<[f32; 3]> {
+        if canvas_x < 0.0 || canvas_y < 0.0 || canvas_x >= self.width as f32 || canvas_y >= self.height as f32 {
+            return None;
+        }
+
+        let px = (canvas_x as u32).min(self.width.saturating_sub(1));
+        let py = (canvas_y as u32).min(self.height.saturating_sub(1));
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256
+        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Pixel Sample Buffer"),
+            size: align as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Sample Pixel Encoder"),
+        });
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.composite_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: px, y: py, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(align),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        if rx.recv().ok()?.is_ok() {
+            if let Ok(data) = slice.get_mapped_range() {
+                let r = data[0] as f32 / 255.0;
+                let g = data[1] as f32 / 255.0;
+                let b = data[2] as f32 / 255.0;
+                drop(data);
+                staging_buffer.unmap();
+                return Some([r, g, b]);
+            }
+        }
+        staging_buffer.unmap();
+        None
+    }
+
+    pub fn export_png(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, String> {
+        let unpadded_bytes_per_row = self.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = ((unpadded_bytes_per_row + align - 1) / align) * align;
+        let buffer_size = (padded_bytes_per_row * self.height) as u64;
+
+        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PNG Export Staging Buffer"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("PNG Export Encoder"),
+        });
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.composite_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{:?}", e))?;
+
+        let data = slice.get_mapped_range().map_err(|e| format!("{:?}", e))?;
+        let mut img_bytes = Vec::with_capacity((self.width * self.height * 4) as usize);
+        for row in 0..self.height {
+            let start = (row * padded_bytes_per_row) as usize;
+            let end = start + unpadded_bytes_per_row as usize;
+            img_bytes.extend_from_slice(&data[start..end]);
+        }
+        drop(data);
+        staging_buffer.unmap();
+
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let filename = format!("dessin_{}.png", timestamp);
+
+        image::save_buffer(
+            &filename,
+            &img_bytes,
+            self.width,
+            self.height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(filename)
+    }
+
+    pub fn save_agd(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        let unpadded_bytes_per_row = self.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = ((unpadded_bytes_per_row + align - 1) / align) * align;
+        let buffer_size = (padded_bytes_per_row * self.height) as u64;
+
+        let mut agd_layers = Vec::with_capacity(self.layers.len());
+
+        for layer in &self.layers {
+            let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Layer Save Staging Buffer"),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Save Layer Encoder"),
+            });
+
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &layer.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging_buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bytes_per_row),
+                        rows_per_image: Some(self.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            queue.submit(std::iter::once(encoder.finish()));
+
+            let slice = staging_buffer.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+            rx.recv()
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("{:?}", e))?;
+
+            let data = slice.get_mapped_range().map_err(|e| format!("{:?}", e))?;
+            let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
+            for row in 0..self.height {
+                let start = (row * padded_bytes_per_row) as usize;
+                let end = start + unpadded_bytes_per_row as usize;
+                pixels.extend_from_slice(&data[start..end]);
+            }
+            drop(data);
+            staging_buffer.unmap();
+
+            agd_layers.push(project::AgdLayer {
+                name: layer.name.clone(),
+                visible: layer.visible,
+                opacity: layer.opacity,
+                blend_mode: layer.blend_mode as u32,
+                pixels,
+            });
+        }
+
+        let project = project::AgdProject {
+            width: self.width,
+            height: self.height,
+            layers: agd_layers,
+        };
+
+        project::save_to_path(&project, path)
+    }
+
+    pub fn load_agd(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        let project = project::load_from_path(path)?;
+
+        // Si les dimensions changent, réallouer les textures système du Canvas
+        if project.width != self.width || project.height != self.height {
+            self.reallocate_system_textures(device, queue, project.width, project.height);
+        }
+
+        // Création des nouveaux calques
+        let mut new_layers = Vec::with_capacity(project.layers.len());
+        for agd_layer in project.layers {
+            let mut layer = Layer::new(
+                device,
+                queue,
+                self.width,
+                self.height,
+                agd_layer.name,
+                &self.layer_blit_bind_group_layout,
+                &self.layer_sampler,
+                wgpu::Color::TRANSPARENT,
+            );
+
+            // Téléverser les pixels RGBA décompressés sur la texture GPU du calque
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &layer.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &agd_layer.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.width * 4),
+                    rows_per_image: Some(self.height),
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            layer.set_opacity(queue, agd_layer.opacity);
+            layer.set_blend_mode(queue, BlendMode::from_u32(agd_layer.blend_mode));
+            layer.visible = agd_layer.visible;
+
+            new_layers.push(layer);
+        }
+
+        self.layers = new_layers;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.accumulated_dabs.clear();
+        self.active_layer = if self.layers.len() > 1 { 1 } else { 0 };
+
+        self.composite(queue, device);
+        Ok(())
+    }
+
+    /// Réalloue les textures système du Canvas lorsque les dimensions changent (chargement .agd, redimensionnement, etc.)
+    pub fn reallocate_system_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        new_width: u32,
+        new_height: u32,
+    ) {
+        self.transform_session = crate::transform::TransformSession::new();
+        self.width = new_width;
+        self.height = new_height;
+
+        self.composite_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Canvas Composite Texture"),
+            size: wgpu::Extent3d {
+                width: new_width,
+                height: new_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.composite_view = self.composite_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.ping_pong_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Canvas Ping-Pong Texture"),
+            size: wgpu::Extent3d {
+                width: new_width,
+                height: new_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.ping_pong_view = self.ping_pong_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.stroke_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Stroke Scratch Texture"),
+            size: wgpu::Extent3d {
+                width: new_width,
+                height: new_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        self.stroke_view = self.stroke_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut stroke_clear_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Clear Stroke Scratch Reinit Encoder"),
+        });
+        {
+            let _pass = stroke_clear_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Clear Stroke Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.stroke_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(std::iter::once(stroke_clear_encoder.finish()));
+
+        let commit_layout = self.commit_paint_pipeline.get_bind_group_layout(0);
+        let stroke_uniform = LayerUniform {
+            opacity: 1.0,
+            blend_mode: 0,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _extra_pad: [0.0; 4],
+        };
+        let stroke_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Stroke Uniform Buffer"),
+            contents: bytemuck::cast_slice(&[stroke_uniform]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        self.stroke_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Stroke Bind Group"),
+            layout: &commit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: stroke_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.stroke_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
+                },
+            ],
+        });
+
+        self.selection_mask_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Selection Mask Texture"),
+            size: wgpu::Extent3d {
+                width: new_width,
+                height: new_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.selection_mask_view = self.selection_mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.selection_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Selection Mask Bind Group"),
+            layout: &self.selection_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.selection_mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.selection_mask_sampler),
+                },
+            ],
+        });
+
+        self.selection_cpu_mask = vec![0u8; (new_width * new_height) as usize];
+        self.has_selection = false;
+
+        let canvas_uniform = CanvasUniform {
+            canvas_size: [new_width as f32, new_height as f32],
+            has_selection: 0,
+            _pad: 0.0,
+        };
+        queue.write_buffer(&self.canvas_uniform_buffer, 0, bytemuck::cast_slice(&[canvas_uniform]));
+    }
+
+    /// Crée un nouveau projet vierge avec les dimensions spécifiées
+    pub fn new_project(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+        self.transform_session = crate::transform::TransformSession::new();
+        self.reallocate_system_textures(device, queue, width, height);
+        self.layers.clear();
+
+        let background_layer = Layer::new(
+            device,
+            queue,
+            width,
+            height,
+            "Calque 0 (Fond)".to_string(),
+            &self.layer_blit_bind_group_layout,
+            &self.layer_sampler,
+            wgpu::Color::WHITE,
+        );
+
+        let drawing_layer = Layer::new(
+            device,
+            queue,
+            width,
+            height,
+            "Calque 1".to_string(),
+            &self.layer_blit_bind_group_layout,
+            &self.layer_sampler,
+            wgpu::Color::TRANSPARENT,
+        );
+
+        self.layers = vec![background_layer, drawing_layer];
+        self.active_layer = 1;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.accumulated_dabs.clear();
+        self.has_selection = false;
+
+        self.composite(queue, device);
+    }
+
+    /// Redimensionne la toile en conservant le contenu des calques existants ancré en haut à gauche
+    pub fn resize_canvas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, new_width: u32, new_height: u32) {
+        if new_width == self.width && new_height == self.height {
+            return;
+        }
+        if new_width == 0 || new_height == 0 {
+            return;
+        }
+
+        self.transform_session = crate::transform::TransformSession::new();
+
+        let old_w = self.width;
+        let old_h = self.height;
+        let copy_w = old_w.min(new_width);
+        let copy_h = old_h.min(new_height);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Resize Canvas Copy Encoder"),
+        });
+
+        let mut new_layers = Vec::with_capacity(self.layers.len());
+        for (i, old_layer) in self.layers.iter().enumerate() {
+            let mut new_layer = Layer::new(
+                device,
+                queue,
+                new_width,
+                new_height,
+                old_layer.name.clone(),
+                &self.layer_blit_bind_group_layout,
+                &self.layer_sampler,
+                if i == 0 { wgpu::Color::WHITE } else { wgpu::Color::TRANSPARENT },
+            );
+            new_layer.visible = old_layer.visible;
+            new_layer.set_opacity(queue, old_layer.opacity);
+            new_layer.set_blend_mode(queue, old_layer.blend_mode);
+
+            if copy_w > 0 && copy_h > 0 {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &old_layer.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &new_layer.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: copy_w,
+                        height: copy_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            new_layers.push(new_layer);
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+
+        self.reallocate_system_textures(device, queue, new_width, new_height);
+        self.layers = new_layers;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.accumulated_dabs.clear();
+        self.has_selection = false;
+
+        self.composite(queue, device);
+    }
+
+    pub fn update_canvas_uniform(&self, queue: &wgpu::Queue) {
+        let canvas_uniform = CanvasUniform {
+            canvas_size: [self.width as f32, self.height as f32],
+            has_selection: if self.has_selection { 1 } else { 0 },
+            _pad: 0.0,
+        };
+        queue.write_buffer(&self.canvas_uniform_buffer, 0, bytemuck::cast_slice(&[canvas_uniform]));
+    }
+
+    pub fn upload_selection_mask(&self, queue: &wgpu::Queue) {
+        if self.width == 0
+            || self.height == 0
+            || self.selection_cpu_mask.len() != (self.width * self.height) as usize
+        {
+            return;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.selection_mask_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.selection_cpu_mask,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.width),
+                rows_per_image: Some(self.height),
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.update_canvas_uniform(queue);
+    }
+
+    pub fn clear_selection(&mut self, queue: &wgpu::Queue) {
+        self.selection_cpu_mask.fill(0);
+        self.has_selection = false;
+        self.upload_selection_mask(queue);
+        self.needs_composite = true;
+    }
+
+    pub fn select_all(&mut self, queue: &wgpu::Queue) {
+        self.selection_cpu_mask.fill(255);
+        self.has_selection = true;
+        self.upload_selection_mask(queue);
+        self.needs_composite = true;
+    }
+
+    pub fn invert_selection(&mut self, queue: &wgpu::Queue) {
+        self.has_selection = crate::selection::invert_selection_mask(&mut self.selection_cpu_mask);
+        self.upload_selection_mask(queue);
+        self.needs_composite = true;
+    }
+
+    pub fn apply_rect_selection(
+        &mut self,
+        queue: &wgpu::Queue,
+        rect: [f32; 4],
+        mode: crate::selection::SelectionMode,
+    ) {
+        self.has_selection = crate::selection::rasterize_rectangle(
+            self.width,
+            self.height,
+            rect,
+            mode,
+            &mut self.selection_cpu_mask,
+        );
+        self.upload_selection_mask(queue);
+        self.needs_composite = true;
+    }
+
+    pub fn apply_lasso_selection(
+        &mut self,
+        queue: &wgpu::Queue,
+        points: &[[f32; 2]],
+        mode: crate::selection::SelectionMode,
+    ) {
+        self.has_selection = crate::selection::rasterize_lasso(
+            self.width,
+            self.height,
+            points,
+            mode,
+            &mut self.selection_cpu_mask,
+        );
+        self.upload_selection_mask(queue);
+        self.needs_composite = true;
+    }
+
+    pub fn delete_selected_pixels(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) -> bool {
+        if !self.has_selection || self.active_layer >= self.layers.len() {
+            return false;
+        }
+
+        let bounds = match crate::selection::compute_selection_bounds(&self.selection_cpu_mask, self.width, self.height) {
+            Some(b) => b,
+            None => return false,
+        };
+
+        let dirty = DirtyRect {
+            x: bounds[0],
+            y: bounds[1],
+            width: bounds[2],
+            height: bounds[3],
+        };
+
+        let sub_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Delete Selection Undo Sub-Texture"),
+            size: wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Delete Selection Undo Encoder"),
+        });
+
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.layers[self.active_layer].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: dirty.x,
+                    y: dirty.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &sub_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        // Enregistrer l'action dans l'Undo stack
+        self.push_undo_action(UndoAction::PaintStroke {
+            layer_idx: self.active_layer,
+            dirty_rect: dirty,
+            sub_texture,
+        });
+
+        // Appliquer l'effacement GPU avec un dab couvrant toute la toile (filtré par le masque de sélection)
+        let max_dim = (self.width.max(self.height) as f32) * 2.0;
+        let erase_dab = DabInstance {
+            position: [self.width as f32 * 0.5, self.height as f32 * 0.5],
+            radius: max_dim,
+            hardness: 1.0,
+            color: [0.0, 0.0, 0.0, 1.0],
+            angle: 0.0,
+            brush_type: 0,
+            tilt: [0.0, 0.0],
+            erase: 1,
+            _pad: [0; 3],
+        };
+
+        self.draw_dabs(queue, device, &[erase_dab], true);
+        self.needs_composite = true;
+        true
+    }
+
+    pub fn canvas_to_screen(
+        &self,
+        canvas_pos: [f32; 2],
+        screen_size: [f32; 2],
+        pan: [f32; 2],
+        zoom: f32,
+    ) -> [f32; 2] {
+        let center_x = screen_size[0] * 0.5;
+        let center_y = screen_size[1] * 0.5;
+        let screen_x = (canvas_pos[0] - self.width as f32 * 0.5) * zoom + center_x + pan[0];
+        let screen_y = (canvas_pos[1] - self.height as f32 * 0.5) * zoom + center_y + pan[1];
+        [screen_x, screen_y]
+    }
+
+    /// Projette une coordonnée de la toile en points logiques egui avec fidélité sous-pixellique et support DPI
+    pub fn canvas_to_egui_point(
+        &self,
+        canvas_pos: [f32; 2],
+        physical_screen_size: [f32; 2],
+        pan: [f32; 2],
+        zoom: f32,
+        pixels_per_point: f32,
+    ) -> egui::Pos2 {
+        let center_x = physical_screen_size[0] * 0.5;
+        let center_y = physical_screen_size[1] * 0.5;
+        let phys_x = (canvas_pos[0] - self.width as f32 * 0.5) * zoom + center_x + pan[0];
+        let phys_y = (canvas_pos[1] - self.height as f32 * 0.5) * zoom + center_y + pan[1];
+        let ppp = pixels_per_point.max(0.01);
+        egui::pos2(phys_x / ppp, phys_y / ppp)
+    }
+
+    pub fn start_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.active_layer >= self.layers.len() {
+            return false;
+        }
+
+        let bounds = if self.has_selection {
+            crate::selection::compute_selection_bounds(&self.selection_cpu_mask, self.width, self.height)
+        } else {
+            Some([0, 0, self.width, self.height])
+        };
+
+        let [x, y, w, h] = match bounds {
+            Some(b) => b,
+            None => return false,
+        };
+
+        if w == 0 || h == 0 {
+            return false;
+        }
+
+        let floating_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Floating Transform Texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let floating_view = floating_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let snapshot_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Transform Layer Snapshot"),
+            size: wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Extract Floating & Snapshot Encoder"),
+        });
+
+        // Copie du snapshot complet du calque
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.layers[self.active_layer].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &snapshot_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // Extraction de la zone sélectionnée avec application stricte du masque (Lasso / Rectangle)
+        // Les pixels hors de la sélection restent strictement transparents dans floating_texture
+        self.transform_renderer.cutout(
+            &mut encoder,
+            &floating_view,
+            &self.layers[self.active_layer].view,
+            &self.selection_mask_view,
+            device,
+            queue,
+            [x, y],
+            [w, h],
+            self.has_selection,
+        );
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        // Effacer la région d'origine du calque actif sans polluer la pile undo
+        let max_dim = (self.width.max(self.height) as f32) * 2.0;
+        let erase_dab = DabInstance {
+            position: [self.width as f32 * 0.5, self.height as f32 * 0.5],
+            radius: max_dim,
+            hardness: 1.0,
+            color: [0.0, 0.0, 0.0, 1.0],
+            angle: 0.0,
+            brush_type: 0,
+            tilt: [0.0, 0.0],
+            erase: 1,
+            _pad: [0; 3],
+        };
+        self.draw_dabs(queue, device, &[erase_dab], true);
+
+        self.transform_session.is_active = true;
+        self.transform_session.source_layer_idx = self.active_layer;
+        self.transform_session.origin_rect = [x, y, w, h];
+        self.transform_session.center = [x as f32 + w as f32 * 0.5, y as f32 + h as f32 * 0.5];
+        self.transform_session.size = [w as f32, h as f32];
+        self.transform_session.angle = 0.0;
+        self.transform_session.flip_h = false;
+        self.transform_session.flip_v = false;
+        self.transform_session.floating_texture = Some(floating_texture);
+        self.transform_session.floating_view = Some(floating_view);
+        self.transform_session.snapshot_texture = Some(snapshot_texture);
+        self.needs_composite = true;
+        true
+    }
+
+    pub fn commit_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.transform_session.is_active || self.active_layer >= self.layers.len() {
+            return;
+        }
+
+        let tf_uniform = crate::transform::TransformUniform {
+            canvas_size: [self.width as f32, self.height as f32],
+            dest_pos: self.transform_session.center,
+            dest_size: self.transform_session.size,
+            src_size: [
+                self.transform_session.origin_rect[2] as f32,
+                self.transform_session.origin_rect[3] as f32,
+            ],
+            angle: self.transform_session.angle,
+            flip_h: if self.transform_session.flip_h { 1 } else { 0 },
+            flip_v: if self.transform_session.flip_v { 1 } else { 0 },
+            opacity: 1.0,
+        };
+
+        if let Some(ref float_view) = self.transform_session.floating_view {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Commit Transform Encoder"),
+            });
+
+            self.transform_renderer.render(
+                &mut encoder,
+                &self.layers[self.active_layer].view,
+                float_view,
+                device,
+                queue,
+                tf_uniform,
+            );
+
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+
+        if let Some(snapshot) = self.transform_session.snapshot_texture.take() {
+            self.push_undo_action(UndoAction::PaintStroke {
+                layer_idx: self.active_layer,
+                dirty_rect: DirtyRect::new(0, 0, self.width, self.height),
+                sub_texture: snapshot,
+            });
+        }
+
+        self.transform_session.is_active = false;
+        self.transform_session.floating_texture = None;
+        self.transform_session.floating_view = None;
+        self.clear_selection(queue);
+        self.needs_composite = true;
+    }
+
+    pub fn cancel_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.transform_session.is_active || self.active_layer >= self.layers.len() {
+            return;
+        }
+
+        if let Some(snapshot) = self.transform_session.snapshot_texture.take() {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Restore Snapshot Encoder"),
+            });
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &snapshot,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.layers[self.active_layer].texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+
+        self.transform_session.is_active = false;
+        self.transform_session.floating_texture = None;
+        self.transform_session.floating_view = None;
+        self.needs_composite = true;
+    }
+}
