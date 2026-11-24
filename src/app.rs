@@ -8,6 +8,7 @@ use crate::layer::BlendMode;
 pub enum ActiveTool {
     Brush,
     Eraser,
+    BucketFill,
     Pan,
     Pipette,
     RectSelection,
@@ -206,6 +207,9 @@ pub struct DrawingApp {
     // Texture du logo de l'application
     pub logo_texture: Option<egui::TextureHandle>,
 
+    // Paramètres de l'outil pot de peinture (Flood Fill)
+    pub flood_fill_settings: crate::flood_fill::FloodFillSettings,
+
     // Thème visuel personnalisé initialisé
     pub visuals_configured: bool,
 }
@@ -279,6 +283,7 @@ impl DrawingApp {
             show_rulers: true,
             show_pixel_grid: true,
             logo_texture: None,
+            flood_fill_settings: crate::flood_fill::FloodFillSettings::default(),
             visuals_configured: false,
         }
     }
@@ -431,6 +436,31 @@ impl DrawingApp {
                     Instant::now(),
                 ));
                 self.active_tool = ActiveTool::Brush;
+            }
+            return;
+        }
+
+        // Outil Pot de peinture (Flood Fill)
+        if self.active_tool == ActiveTool::BucketFill {
+            let fill_color = [
+                self.brush_settings.color[0],
+                self.brush_settings.color[1],
+                self.brush_settings.color[2],
+                self.brush_settings.color[3] * self.flood_fill_settings.opacity,
+            ];
+            let filled = self.canvas.flood_fill(
+                device,
+                queue,
+                canvas_pos[0],
+                canvas_pos[1],
+                fill_color,
+                &self.flood_fill_settings,
+            );
+            if filled {
+                self.status_message = Some((
+                    "Remplissage appliqué".to_string(),
+                    Instant::now(),
+                ));
             }
             return;
         }
@@ -853,6 +883,7 @@ impl DrawingApp {
         } else {
             let b_pressed = root_ui.input(|i| i.key_pressed(egui::Key::B));
             let e_pressed = root_ui.input(|i| i.key_pressed(egui::Key::E));
+            let f_pressed = root_ui.input(|i| i.key_pressed(egui::Key::F));
             let h_pressed = root_ui.input(|i| i.key_pressed(egui::Key::H));
             let i_pressed = root_ui.input(|i| i.key_pressed(egui::Key::I));
             let m_pressed = root_ui.input(|i| i.key_pressed(egui::Key::M));
@@ -868,6 +899,8 @@ impl DrawingApp {
                 self.active_tool = ActiveTool::Brush;
             } else if e_pressed {
                 self.active_tool = ActiveTool::Eraser;
+            } else if f_pressed {
+                self.active_tool = ActiveTool::BucketFill;
             } else if h_pressed {
                 self.active_tool = ActiveTool::Pan;
             } else if i_pressed {
@@ -916,6 +949,7 @@ impl DrawingApp {
                 // Boutons d'outils bien visibles et accessibles
                 let is_brush = self.active_tool == ActiveTool::Brush;
                 let is_eraser = self.active_tool == ActiveTool::Eraser;
+                let is_fill = self.active_tool == ActiveTool::BucketFill;
                 let is_pipette = self.active_tool == ActiveTool::Pipette;
                 let is_pan = self.active_tool == ActiveTool::Pan;
                 let is_rect = self.active_tool == ActiveTool::RectSelection;
@@ -927,6 +961,9 @@ impl DrawingApp {
                 }
                 if ui.selectable_label(is_eraser, "Gomme (E)").clicked() {
                     self.active_tool = ActiveTool::Eraser;
+                }
+                if ui.selectable_label(is_fill, "Remplir (F)").clicked() {
+                    self.active_tool = ActiveTool::BucketFill;
                 }
                 if ui.selectable_label(is_pipette, "Pipette (I)").clicked() {
                     self.active_tool = ActiveTool::Pipette;
@@ -1296,6 +1333,44 @@ impl DrawingApp {
                         ui.add_space(8.0);
                         ui.label("• Cliquez sur n'importe quelle zone de la toile pour prélever sa couleur exacte.");
                         ui.label("• Après prélèvement, le pinceau est automatiquement réactivé.");
+                    }
+                    ActiveTool::BucketFill => {
+                        ui.heading("🪣 Pot de peinture");
+                        ui.separator();
+
+                        ui.label("Tolérance de couleur :");
+                        let mut tol_pct = self.flood_fill_settings.tolerance * 100.0;
+                        if ui.add(egui::Slider::new(&mut tol_pct, 0.0..=100.0).suffix("%")).changed() {
+                            self.flood_fill_settings.tolerance = tol_pct / 100.0;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label("Adoucissement des bords (Feather) :");
+                        let mut feat_pct = self.flood_fill_settings.feather * 100.0;
+                        if ui.add(egui::Slider::new(&mut feat_pct, 0.0..=20.0).suffix("%")).changed() {
+                            self.flood_fill_settings.feather = feat_pct / 100.0;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label("Dilatation sous le trait (Expansion) :");
+                        ui.add(egui::Slider::new(&mut self.flood_fill_settings.expansion, 0..=5).suffix(" px"));
+
+                        ui.add_space(8.0);
+                        ui.label("Opacité du remplissage :");
+                        let mut opac_pct = self.flood_fill_settings.opacity * 100.0;
+                        if ui.add(egui::Slider::new(&mut opac_pct, 1.0..=100.0).suffix("%")).changed() {
+                            self.flood_fill_settings.opacity = opac_pct / 100.0;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut self.flood_fill_settings.sample_all_layers, "Échantillonner tous les calques");
+
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.label("💡 Astuces :");
+                        ui.label("• L'expansion (1-2 px) évite les contours blancs autour du trait.");
+                        ui.label("• L'adoucissement fusionne avec l'anti-aliasing.");
+                        ui.label("• Si une sélection est active, le remplissage reste confiné à celle-ci.");
                     }
                     ActiveTool::RectSelection | ActiveTool::LassoSelection => {
                         let title = if self.active_tool == ActiveTool::RectSelection {
@@ -2275,6 +2350,7 @@ fn render_canvas_hud_pill(
     let tool_name = match active_tool {
         ActiveTool::Brush => "🖌️ Pinceau",
         ActiveTool::Eraser => "🧹 Gomme",
+        ActiveTool::BucketFill => "🪣 Remplir",
         ActiveTool::Pipette => "💧 Pipette",
         ActiveTool::Pan => "✋ Vue",
         ActiveTool::RectSelection => "🔲 Rectangle",

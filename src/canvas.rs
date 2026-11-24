@@ -3167,4 +3167,239 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         self.transform_session.floating_view = None;
         self.needs_composite = true;
     }
+
+    /// Télécharge l'intégralité des pixels RGBA8 d'une texture 2D
+    pub fn read_texture_pixels(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+    ) -> Option<Vec<u8>> {
+        let unpadded_bytes_per_row = self.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = ((unpadded_bytes_per_row + align - 1) / align) * align;
+        let buffer_size = (padded_bytes_per_row * self.height) as u64;
+
+        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Read Texture Staging Buffer"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Read Texture Encoder"),
+        });
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        if rx.recv().ok()?.is_ok() {
+            if let Ok(data) = slice.get_mapped_range() {
+                let mut img_bytes = Vec::with_capacity((self.width * self.height * 4) as usize);
+                for row in 0..self.height {
+                    let start = (row * padded_bytes_per_row) as usize;
+                    let end = start + unpadded_bytes_per_row as usize;
+                    img_bytes.extend_from_slice(&data[start..end]);
+                }
+                drop(data);
+                staging_buffer.unmap();
+                return Some(img_bytes);
+            }
+        }
+        None
+    }
+
+    /// Exécute l'outil pot de peinture (Flood Fill) avec gestion de l'anti-aliasing, tolérance et expansion.
+    pub fn flood_fill(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        canvas_x: f32,
+        canvas_y: f32,
+        color: [f32; 4],
+        settings: &crate::flood_fill::FloodFillSettings,
+    ) -> bool {
+        if self.active_layer >= self.layers.len() {
+            return false;
+        }
+
+        if canvas_x < 0.0 || canvas_y < 0.0 || canvas_x >= self.width as f32 || canvas_y >= self.height as f32 {
+            return false;
+        }
+
+        let start_x = canvas_x as u32;
+        let start_y = canvas_y as u32;
+
+        // Si une sélection est active et que le clic est en dehors de la sélection, ne rien faire
+        if self.has_selection {
+            let idx = (start_y * self.width + start_x) as usize;
+            if idx >= self.selection_cpu_mask.len() || self.selection_cpu_mask[idx] == 0 {
+                return false;
+            }
+        }
+
+        // Échantillonnage source : calque actif ou composition globale
+        let source_pixels = if settings.sample_all_layers {
+            if self.needs_composite {
+                self.composite(queue, device);
+            }
+            match self.read_texture_pixels(device, queue, &self.composite_texture) {
+                Some(p) => p,
+                None => return false,
+            }
+        } else {
+            match self.read_texture_pixels(device, queue, &self.layers[self.active_layer].texture) {
+                Some(p) => p,
+                None => return false,
+            }
+        };
+
+        // Calque cible (calque actif)
+        let mut active_pixels = if !settings.sample_all_layers {
+            source_pixels.clone()
+        } else {
+            match self.read_texture_pixels(device, queue, &self.layers[self.active_layer].texture) {
+                Some(p) => p,
+                None => return false,
+            }
+        };
+
+        let selection_mask = if self.has_selection {
+            Some(self.selection_cpu_mask.as_slice())
+        } else {
+            None
+        };
+
+        let dirty = match crate::flood_fill::execute_flood_fill(
+            self.width,
+            self.height,
+            start_x,
+            start_y,
+            &source_pixels,
+            &mut active_pixels,
+            color,
+            settings,
+            selection_mask,
+        ) {
+            Some(d) => d,
+            None => return false,
+        };
+
+        // 1. Sauvegarder la sous-texture pour l'Undo
+        let sub_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Flood Fill Undo Sub-Texture"),
+            size: wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Flood Fill Undo Encoder"),
+        });
+
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.layers[self.active_layer].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: dirty.x,
+                    y: dirty.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &sub_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        self.push_undo_action(UndoAction::PaintStroke {
+            layer_idx: self.active_layer,
+            dirty_rect: dirty,
+            sub_texture,
+        });
+
+        // 2. Extraire la zone modifiée et la téléverser sur le GPU
+        let mut dirty_slice = Vec::with_capacity((dirty.width * dirty.height * 4) as usize);
+        for row in dirty.y..(dirty.y + dirty.height) {
+            let start = ((row * self.width + dirty.x) * 4) as usize;
+            let end = start + (dirty.width * 4) as usize;
+            dirty_slice.extend_from_slice(&active_pixels[start..end]);
+        }
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.layers[self.active_layer].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: dirty.x,
+                    y: dirty.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &dirty_slice,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(dirty.width * 4),
+                rows_per_image: Some(dirty.height),
+            },
+            wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.needs_composite = true;
+        true
+    }
 }

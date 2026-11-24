@@ -10,6 +10,7 @@ pub mod selection;
 pub mod transform;
 pub mod viewport;
 pub mod logo;
+pub mod flood_fill;
 
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
