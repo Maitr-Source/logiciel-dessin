@@ -1,4 +1,4 @@
-# 🎨 Atelier Dessin Rust — Studio Réactif GPU
+#  Atelier Dessin Rust — Studio Réactif GPU
 
 Application de dessin numérique professionnelle, fluide et réactive développée en **Rust**, propulsée par un moteur de rendu matériel **WebGPU (WGPU)** et une interface réactive **egui 0.37**.
 
@@ -6,7 +6,7 @@ Conçue pour offrir des performances maximales à faible latence (60-144+ FPS), 
 
 ---
 
-## 🚀 Fonctionnalités Principales
+##  Fonctionnalités Principales
 
 - **Moteur Graphique GPU Dédié (`WGPU`)** :
   - Pipeline de rendu accéléré par le matériel avec shaders **WGSL**.
@@ -36,7 +36,7 @@ Conçue pour offrir des performances maximales à faible latence (60-144+ FPS), 
 
 ---
 
-## 📁 Architecture du Code Source
+##  Architecture du Code Source
 
 ```text
 logiciel-dessin/
