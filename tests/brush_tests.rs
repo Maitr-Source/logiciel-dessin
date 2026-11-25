@@ -1,5 +1,4 @@
-#[path = "../src/brush.rs"]
-mod brush;
+use logiciel_dessin::brush;
 
 use brush::*;
 use std::f32::consts::FRAC_PI_2;
@@ -106,8 +105,10 @@ fn test_catmull_rom_tangents() {
 
     // 3. Vitesse quasi-nulle : maintien du dernier angle connu
     let mut interp = StrokeInterpolator::new();
-    let mut settings = BrushSettings::default();
-    settings.stabilization = 0.0;
+    let settings = BrushSettings {
+        stabilization: 0.0,
+        ..Default::default()
+    };
 
     let p_start = StrokePoint::new(0.0, 0.0, 1.0);
     interp.start(p_start, &settings);
@@ -116,8 +117,15 @@ fn test_catmull_rom_tangents() {
     // Micro-mouvement < 0.0001
     let p_micro = StrokePoint::new(0.000001, 0.000001, 1.0);
     let dabs = interp.push_point(p_micro, &settings);
-    assert!(dabs.is_empty(), "Mouvement sous le seuil ne doit générer aucun dab saccadé");
-    assert_eq!(interp.last_angle(), 0.785, "Le dernier angle doit être préservé");
+    assert!(
+        dabs.is_empty(),
+        "Mouvement sous le seuil ne doit générer aucun dab saccadé"
+    );
+    assert_eq!(
+        interp.last_angle(),
+        0.785,
+        "Le dernier angle doit être préservé"
+    );
 }
 
 #[test]
@@ -176,14 +184,20 @@ fn test_stabilization_filter() {
 #[test]
 fn test_dab_spacing_preservation() {
     let mut interp = StrokeInterpolator::new();
-    let mut settings = BrushSettings::default();
-    settings.size = 20.0;
-    settings.spacing = 0.10; // step = 20 * 0.10 = 2.0 px
-    settings.stabilization = 0.0;
+    let settings = BrushSettings {
+        size: 20.0,
+        spacing: 0.10, // step = 20 * 0.10 = 2.0 px
+        stabilization: 0.0,
+        ..Default::default()
+    };
 
     let p0 = StrokePoint::new(0.0, 0.0, 1.0);
     let mut dabs = interp.start(p0, &settings);
-    assert_eq!(dabs.len(), 1, "start() doit émettre exactement 1 dab initial");
+    assert_eq!(
+        dabs.len(),
+        1,
+        "start() doit émettre exactement 1 dab initial"
+    );
 
     let p1 = StrokePoint::new(100.0, 0.0, 1.0);
     let seg_dabs = interp.push_point(p1, &settings);
@@ -260,11 +274,9 @@ fn test_texture_atlas_generation() {
         }
         for x in 0..w {
             assert_eq!(
-                layer_slice[x],
-                0,
+                layer_slice[x], 0,
                 "Couche {} : bord haut non nul à x={}",
-                layer,
-                x
+                layer, x
             );
             assert_eq!(
                 layer_slice[(h - 1) * w + x],
@@ -290,36 +302,62 @@ fn test_stroke_interpolator_non_finite_coordinates_recovery() {
     // 1. Initial push with non-finite points (NaN, +Inf, -Inf) must not panic and produce 0 dabs
     let nan_start = StrokePoint::new(f32::NAN, f32::NAN, 1.0);
     let dabs_nan0 = interp.push_point(nan_start, &settings);
-    assert!(dabs_nan0.is_empty(), "NaN initial point must return empty dabs");
+    assert!(
+        dabs_nan0.is_empty(),
+        "NaN initial point must return empty dabs"
+    );
 
     let inf_start = StrokePoint::new(f32::INFINITY, 0.0, 1.0);
     let dabs_inf0 = interp.push_point(inf_start, &settings);
-    assert!(dabs_inf0.is_empty(), "Infinity initial point must return empty dabs");
+    assert!(
+        dabs_inf0.is_empty(),
+        "Infinity initial point must return empty dabs"
+    );
 
     let neg_inf_start = StrokePoint::new(0.0, f32::NEG_INFINITY, 1.0);
     let dabs_neginf0 = interp.push_point(neg_inf_start, &settings);
-    assert!(dabs_neginf0.is_empty(), "-Infinity initial point must return empty dabs");
+    assert!(
+        dabs_neginf0.is_empty(),
+        "-Infinity initial point must return empty dabs"
+    );
 
     // 2. Recovery: starting a stroke with valid point after non-finite points
     let p0 = StrokePoint::new(0.0, 0.0, 1.0);
     let dabs_start = interp.push_point(p0, &settings);
-    assert_eq!(dabs_start.len(), 1, "First valid point should initialize stroke and emit 1 dab");
+    assert_eq!(
+        dabs_start.len(),
+        1,
+        "First valid point should initialize stroke and emit 1 dab"
+    );
 
     // 3. Interleaving non-finite points mid-stroke must not corrupt state
     let nan_mid = StrokePoint::new(f32::NAN, 50.0, 1.0);
     let dabs_nan_mid = interp.push_point(nan_mid, &settings);
-    assert!(dabs_nan_mid.is_empty(), "Mid-stroke NaN point must return empty dabs without corrupting state");
+    assert!(
+        dabs_nan_mid.is_empty(),
+        "Mid-stroke NaN point must return empty dabs without corrupting state"
+    );
 
     let inf_mid = StrokePoint::new(50.0, f32::INFINITY, 1.0);
     let dabs_inf_mid = interp.push_point(inf_mid, &settings);
-    assert!(dabs_inf_mid.is_empty(), "Mid-stroke Infinity point must return empty dabs without corrupting state");
+    assert!(
+        dabs_inf_mid.is_empty(),
+        "Mid-stroke Infinity point must return empty dabs without corrupting state"
+    );
 
     // 4. Subsequent valid point pushes normally from p0 (0,0) to p1 (100,0)
     let p1 = StrokePoint::new(100.0, 0.0, 1.0);
     let dabs_valid = interp.push_point(p1, &settings);
-    assert!(!dabs_valid.is_empty(), "Subsequent valid point must generate dabs normally");
+    assert!(
+        !dabs_valid.is_empty(),
+        "Subsequent valid point must generate dabs normally"
+    );
     // With step = 2.0 over distance 100.0, expect 50 dabs
-    assert_eq!(dabs_valid.len(), 50, "Expected 50 dabs over 100px with step 2.0");
+    assert_eq!(
+        dabs_valid.len(),
+        50,
+        "Expected 50 dabs over 100px with step 2.0"
+    );
 
     // All dabs should have finite coordinates
     for dab in &dabs_valid {
@@ -358,12 +396,18 @@ fn test_inkpen_make_dab_hardness_range() {
     // Over-clamping test
     settings.hardness = 1.5;
     let dab_over = StrokeInterpolator::make_dab(&pt, &settings, 0.0);
-    assert_eq!(dab_over.hardness, 1.0, "make_dab must clamp hardness <= 1.0");
+    assert_eq!(
+        dab_over.hardness, 1.0,
+        "make_dab must clamp hardness <= 1.0"
+    );
 
     // Under-clamping test
     settings.hardness = -0.5;
     let dab_under = StrokeInterpolator::make_dab(&pt, &settings, 0.0);
-    assert_eq!(dab_under.hardness, 0.0, "make_dab must clamp hardness >= 0.0");
+    assert_eq!(
+        dab_under.hardness, 0.0,
+        "make_dab must clamp hardness >= 0.0"
+    );
 }
 
 #[test]
@@ -401,7 +445,10 @@ fn test_inkpen_mask_binarization() {
     // Center pixel check
     let w = BRUSH_ATLAS_WIDTH as usize;
     let center_val = layer2[128 * w + 128];
-    assert_eq!(center_val, 255, "Center pixel of InkPen mask must be fully opaque (255)");
+    assert_eq!(
+        center_val, 255,
+        "Center pixel of InkPen mask must be fully opaque (255)"
+    );
 }
 
 #[test]
@@ -420,4 +467,3 @@ fn test_atlas_layer2_binarization() {
         );
     }
 }
-

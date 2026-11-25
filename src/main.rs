@@ -1,16 +1,4 @@
-#![windows_subsystem = "windows"]
-
-mod app;
-mod brush;
-pub mod canvas;
-pub mod color;
-mod layer;
-mod project;
-pub mod selection;
-pub mod transform;
-pub mod viewport;
-pub mod logo;
-pub mod flood_fill;
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
@@ -20,8 +8,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::app::DrawingApp;
-use crate::viewport::ViewportRenderer;
+use logiciel_dessin::app::DrawingApp;
+use logiciel_dessin::viewport::{SelectionOverlayRenderer, ViewportRenderer};
 
 struct WgpuContext {
     window: Arc<Window>,
@@ -35,7 +23,7 @@ struct App {
     wgpu_ctx: Option<WgpuContext>,
     app_state: Option<DrawingApp>,
     viewport_renderer: Option<ViewportRenderer>,
-    selection_overlay_renderer: Option<crate::viewport::SelectionOverlayRenderer>,
+    selection_overlay_renderer: Option<SelectionOverlayRenderer>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     egui_renderer: Option<egui_wgpu::Renderer>,
@@ -46,6 +34,9 @@ struct App {
     is_touch_active: bool,
     anim_time: f32,
     last_frame_instant: std::time::Instant,
+    device_lost_reported: bool,
+    device_lost_rx: Option<std::sync::mpsc::Receiver<(wgpu::DeviceLostReason, String)>>,
+    last_animated_redraw: std::time::Instant,
 }
 
 impl App {
@@ -64,6 +55,9 @@ impl App {
             is_touch_active: false,
             anim_time: 0.0,
             last_frame_instant: std::time::Instant::now(),
+            device_lost_reported: false,
+            device_lost_rx: None,
+            last_animated_redraw: std::time::Instant::now(),
         }
     }
 }
@@ -74,7 +68,7 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let logo_bytes = crate::logo::generate_app_logo(32);
+        let logo_bytes = logiciel_dessin::logo::generate_app_logo(32);
         let window_icon = winit::window::Icon::from_rgba(logo_bytes, 32, 32).ok();
 
         let mut win_attr = Window::default_attributes()
@@ -85,45 +79,87 @@ impl ApplicationHandler for App {
             win_attr = win_attr.with_window_icon(Some(icon.clone()));
         }
 
-        let window = Arc::new(event_loop.create_window(win_attr).unwrap());
+        let window = Arc::new(match event_loop.create_window(win_attr) {
+            Ok(window) => window,
+            Err(err) => {
+                eprintln!("Impossible de créer la fenêtre : {}", err);
+                event_loop.exit();
+                return;
+            }
+        });
         if let Some(ref icon) = window_icon {
             window.set_window_icon(Some(icon.clone()));
         }
 
         let instance = wgpu::Instance::default();
-        let surface = instance.create_surface(window.clone()).unwrap();
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!("Impossible de créer la surface GPU : {}", err);
+                event_loop.exit();
+                return;
+            }
+        };
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .expect("Impossible de trouver un adaptateur GPU compatible");
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })) {
+                Ok(adapter) => adapter,
+                Err(err) => {
+                    eprintln!(
+                        "Impossible de trouver un adaptateur GPU compatible : {}",
+                        err
+                    );
+                    event_loop.exit();
+                    return;
+                }
+            };
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("Primary GPU Device"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: Default::default(),
                 experimental_features: Default::default(),
-            },
-        ))
-        .expect("Échec d'initialisation du périphérique GPU");
+            })) {
+                Ok(device) => device,
+                Err(err) => {
+                    eprintln!("Échec d'initialisation du périphérique GPU : {}", err);
+                    event_loop.exit();
+                    return;
+                }
+            };
+
+        let (lost_tx, lost_rx) = std::sync::mpsc::channel();
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = lost_tx.send((reason, message));
+        });
+        self.device_lost_rx = Some(lost_rx);
 
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        let mut surface_config = surface.get_default_config(&adapter, width, height).unwrap();
+        let mut surface_config = match surface.get_default_config(&adapter, width, height) {
+            Some(config) => config,
+            None => {
+                eprintln!("Impossible de configurer la surface : aucun format disponible");
+                event_loop.exit();
+                return;
+            }
+        };
         surface_config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &surface_config);
 
         let viewport_renderer = ViewportRenderer::new(&device, surface_config.format);
         let selection_overlay_renderer =
-            crate::viewport::SelectionOverlayRenderer::new(&device, surface_config.format);
+            SelectionOverlayRenderer::new(&device, surface_config.format);
         let app_state = DrawingApp::new(&device, &queue, 1920, 1080);
 
         let egui_state = egui_winit::State::new(
@@ -157,10 +193,17 @@ impl ApplicationHandler for App {
         window.request_redraw();
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
-        let (Some(wgpu_ctx), Some(app_state), Some(egui_state)) =
-            (&mut self.wgpu_ctx, &mut self.app_state, &mut self.egui_state)
-        else {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let (Some(wgpu_ctx), Some(app_state), Some(egui_state)) = (
+            &mut self.wgpu_ctx,
+            &mut self.app_state,
+            &mut self.egui_state,
+        ) else {
             return;
         };
 
@@ -169,7 +212,8 @@ impl ApplicationHandler for App {
             wgpu_ctx.window.request_redraw();
         }
 
-        let is_over_egui = self.egui_ctx.is_pointer_over_egui() || self.egui_ctx.egui_wants_pointer_input();
+        let is_over_egui =
+            self.egui_ctx.is_pointer_over_egui() || self.egui_ctx.egui_wants_pointer_input();
 
         let screen_size = [
             wgpu_ctx.surface_config.width as f32,
@@ -178,15 +222,23 @@ impl ApplicationHandler for App {
 
         match event {
             WindowEvent::CloseRequested => {
-                event_loop.exit();
+                app_state.request_quit();
+                wgpu_ctx.window.request_redraw();
             }
-            WindowEvent::Resized(new_size) => {
-                if new_size.width > 0 && new_size.height > 0 {
-                    wgpu_ctx.surface_config.width = new_size.width;
-                    wgpu_ctx.surface_config.height = new_size.height;
-                    wgpu_ctx.surface.configure(&wgpu_ctx.device, &wgpu_ctx.surface_config);
-                    wgpu_ctx.window.request_redraw();
-                }
+            WindowEvent::DroppedFile(path)
+                if path.extension().and_then(|e| e.to_str()) == Some("agd") =>
+            {
+                app_state.pending_path = Some(path.clone());
+                app_state.request_open_project(&wgpu_ctx.device, &wgpu_ctx.queue);
+                wgpu_ctx.window.request_redraw();
+            }
+            WindowEvent::Resized(new_size) if new_size.width > 0 && new_size.height > 0 => {
+                wgpu_ctx.surface_config.width = new_size.width;
+                wgpu_ctx.surface_config.height = new_size.height;
+                wgpu_ctx
+                    .surface
+                    .configure(&wgpu_ctx.device, &wgpu_ctx.surface_config);
+                wgpu_ctx.window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = [position.x as f32, position.y as f32];
@@ -214,7 +266,9 @@ impl ApplicationHandler for App {
                     wgpu_ctx.window.request_redraw();
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, .. }
+                if !app_state.are_shortcuts_blocked(&self.egui_ctx) =>
+            {
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Alt) => {
                         let pressed = event.state == ElementState::Pressed;
@@ -223,11 +277,11 @@ impl ApplicationHandler for App {
                             wgpu_ctx.window.request_redraw();
                         }
                     }
-                    Key::Named(NamedKey::Tab) => {
-                        if event.state == ElementState::Pressed && !event.repeat {
-                            app_state.toggle_fullscreen();
-                            wgpu_ctx.window.request_redraw();
-                        }
+                    Key::Named(NamedKey::Tab)
+                        if event.state == ElementState::Pressed && !event.repeat =>
+                    {
+                        app_state.toggle_fullscreen();
+                        wgpu_ctx.window.request_redraw();
                     }
                     _ => {}
                 }
@@ -277,9 +331,11 @@ impl ApplicationHandler for App {
                 let pos = [touch.location.x as f32, touch.location.y as f32];
                 let pressure = match touch.force {
                     Some(winit::event::Force::Normalized(f)) => f as f32,
-                    Some(winit::event::Force::Calibrated { force, max_possible_force, .. }) => {
-                        (force / max_possible_force).clamp(0.0, 1.0) as f32
-                    }
+                    Some(winit::event::Force::Calibrated {
+                        force,
+                        max_possible_force,
+                        ..
+                    }) => (force / max_possible_force).clamp(0.0, 1.0) as f32,
                     None => 1.0,
                 };
                 self.cursor_pos = pos;
@@ -304,11 +360,7 @@ impl ApplicationHandler for App {
                     TouchPhase::Moved => {
                         self.is_touch_active = true;
                         if self.is_left_pressed {
-                            app_state.handle_pointer_move(
-                                pos,
-                                screen_size,
-                                pressure,
-                            );
+                            app_state.handle_pointer_move(pos, screen_size, pressure);
                             wgpu_ctx.window.request_redraw();
                         }
                     }
@@ -320,17 +372,28 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                if !is_over_egui {
-                    let y_delta = match delta {
-                        winit::event::MouseScrollDelta::LineDelta(_, y) => y,
-                        winit::event::MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
-                    };
-                    app_state.handle_zoom(y_delta, self.cursor_pos, screen_size);
-                    wgpu_ctx.window.request_redraw();
-                }
+            WindowEvent::MouseWheel { delta, .. } if !is_over_egui => {
+                let y_delta = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
+                };
+                app_state.handle_zoom(y_delta, self.cursor_pos, screen_size);
+                wgpu_ctx.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                if !self.device_lost_reported
+                    && let Some(Ok((reason, _message))) =
+                        self.device_lost_rx.as_ref().map(|rx| rx.try_recv())
+                {
+                    app_state.report_device_lost(reason);
+                    self.device_lost_reported = true;
+                    wgpu_ctx.window.request_redraw();
+                    return;
+                }
+                if self.device_lost_reported {
+                    return;
+                }
+
                 // 1. Soumettre tous les dabs accumulés en une SEULE passe GPU fluide
                 if !app_state.pending_dabs.is_empty() {
                     let is_erase = app_state.pending_erase;
@@ -345,14 +408,18 @@ impl ApplicationHandler for App {
 
                 // 2. Composition unique par trame
                 if app_state.canvas.needs_composite {
-                    app_state.canvas.composite(&wgpu_ctx.queue, &wgpu_ctx.device);
+                    app_state
+                        .canvas
+                        .composite(&wgpu_ctx.queue, &wgpu_ctx.device);
                 }
 
                 let surface_texture = match wgpu_ctx.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
                     wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                        wgpu_ctx.surface.configure(&wgpu_ctx.device, &wgpu_ctx.surface_config);
+                        wgpu_ctx
+                            .surface
+                            .configure(&wgpu_ctx.device, &wgpu_ctx.surface_config);
                         return;
                     }
                     _ => return,
@@ -368,9 +435,11 @@ impl ApplicationHandler for App {
                 self.anim_time += dt;
 
                 let mut encoder =
-                    wgpu_ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("Main Render Encoder"),
-                    });
+                    wgpu_ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Main Render Encoder"),
+                        });
 
                 // 3. Rendu du Canvas
                 if let Some(viewport) = &self.viewport_renderer {
@@ -381,7 +450,10 @@ impl ApplicationHandler for App {
                         &wgpu_ctx.device,
                         &wgpu_ctx.queue,
                         screen_size,
-                        [app_state.canvas.width as f32, app_state.canvas.height as f32],
+                        [
+                            app_state.canvas.width as f32,
+                            app_state.canvas.height as f32,
+                        ],
                         app_state.pan,
                         app_state.zoom,
                     );
@@ -397,14 +469,20 @@ impl ApplicationHandler for App {
                             &wgpu_ctx.device,
                             &wgpu_ctx.queue,
                             screen_size,
-                            [app_state.canvas.width as f32, app_state.canvas.height as f32],
+                            [
+                                app_state.canvas.width as f32,
+                                app_state.canvas.height as f32,
+                            ],
                             app_state.pan,
                             app_state.zoom,
                             self.anim_time,
                             app_state.canvas.has_selection,
                         );
                     }
-                    wgpu_ctx.window.request_redraw();
+                    if self.last_animated_redraw.elapsed() >= std::time::Duration::from_millis(33) {
+                        self.last_animated_redraw = std::time::Instant::now();
+                        wgpu_ctx.window.request_redraw();
+                    }
                 }
 
                 // 4. Rendu de l'UI egui
@@ -422,7 +500,12 @@ impl ApplicationHandler for App {
                 if let Some(egui_renderer) = &mut self.egui_renderer {
                     for (id, deltas) in &egui_output.textures_delta.set {
                         for delta in deltas {
-                            egui_renderer.update_texture(&wgpu_ctx.device, &wgpu_ctx.queue, *id, delta);
+                            egui_renderer.update_texture(
+                                &wgpu_ctx.device,
+                                &wgpu_ctx.queue,
+                                *id,
+                                delta,
+                            );
                         }
                     }
 
@@ -443,22 +526,24 @@ impl ApplicationHandler for App {
                     );
 
                     {
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("egui Render Pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &surface_view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                                depth_slice: None,
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        }).forget_lifetime();
+                        let mut pass = encoder
+                            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("egui Render Pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &surface_view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            })
+                            .forget_lifetime();
 
                         egui_renderer.render(&mut pass, &tris, &screen_desc);
                     }
@@ -471,8 +556,23 @@ impl ApplicationHandler for App {
 
                 wgpu_ctx.queue.submit(std::iter::once(encoder.finish()));
                 wgpu_ctx.queue.present(surface_texture);
+
+                if app_state.loupe_pending_coord.is_some()
+                    && self.last_animated_redraw.elapsed() >= std::time::Duration::from_millis(33)
+                {
+                    self.last_animated_redraw = std::time::Instant::now();
+                    wgpu_ctx.window.request_redraw();
+                }
             }
             _ => {}
+        }
+
+        if self
+            .app_state
+            .as_ref()
+            .is_some_and(|app| app.quit_confirmed)
+        {
+            event_loop.exit();
         }
     }
 
@@ -480,9 +580,17 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
-    let event_loop = EventLoop::new().expect("Échec de création de l'EventLoop");
+    let event_loop = match EventLoop::new() {
+        Ok(event_loop) => event_loop,
+        Err(err) => {
+            eprintln!("Échec de création de l'EventLoop : {}", err);
+            return;
+        }
+    };
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let mut app = App::new();
-    event_loop.run_app(&mut app).expect("Erreur dans la boucle principale");
+    if let Err(err) = event_loop.run_app(&mut app) {
+        eprintln!("Erreur dans la boucle principale : {}", err);
+    }
 }

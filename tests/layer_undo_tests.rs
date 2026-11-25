@@ -3,27 +3,11 @@
 
 #![allow(dead_code, unused_imports)]
 
-#[path = "../src/brush.rs"]
-mod brush;
-
-#[path = "../src/layer.rs"]
-mod layer;
-
-#[path = "../src/project.rs"]
-mod project;
-
-#[path = "../src/selection.rs"]
-pub mod selection;
-
-#[path = "../src/transform.rs"]
-pub mod transform;
-
-#[path = "../src/canvas.rs"]
-mod canvas;
+use logiciel_dessin::{brush, canvas, layer, project, selection, transform};
 
 use brush::DabInstance;
-use layer::{BlendMode, LayerUniform};
 use canvas::{DirtyRect, UndoAction};
+use layer::{BlendMode, LayerUniform};
 
 // =========================================================================
 // 1. Tests d'alignement mémoire et taille de LayerUniform (32 octets)
@@ -143,8 +127,14 @@ fn test_blend_mode_multiply_math() {
     assert_eq!(blend_channel_reference(BlendMode::Multiply, 0.0, 0.75), 0.0);
 
     // Multiplié par du blanc = identité
-    assert_eq!(blend_channel_reference(BlendMode::Multiply, 0.75, 1.0), 0.75);
-    assert_eq!(blend_channel_reference(BlendMode::Multiply, 1.0, 0.75), 0.75);
+    assert_eq!(
+        blend_channel_reference(BlendMode::Multiply, 0.75, 1.0),
+        0.75
+    );
+    assert_eq!(
+        blend_channel_reference(BlendMode::Multiply, 1.0, 0.75),
+        0.75
+    );
 
     // 0.8 * 0.5 = 0.4
     let res = blend_channel_reference(BlendMode::Multiply, 0.8, 0.5);
@@ -370,7 +360,10 @@ fn test_layer_stack_reordering() {
     assert!(canvas.move_layer_up(2));
     assert_eq!(canvas.layers[3].name, "Calque 2");
     assert_eq!(canvas.layers[2].name, "Calque 3");
-    assert_eq!(canvas.active_layer, 3, "Le calque actif doit suivre le déplacement");
+    assert_eq!(
+        canvas.active_layer, 3,
+        "Le calque actif doit suivre le déplacement"
+    );
 
     // Calque 2 redescend à l'index 2
     assert!(canvas.move_layer_down(3));
@@ -415,7 +408,10 @@ fn test_layer_deletion_and_active_index_clamp() {
     // Suppression du calque actif au sommet (2)
     assert!(canvas.delete_layer(2));
     assert_eq!(canvas.layers.len(), 2);
-    assert_eq!(canvas.active_layer, 1, "L'index actif doit être clamper au nouveau sommet");
+    assert_eq!(
+        canvas.active_layer, 1,
+        "L'index actif doit être clamper au nouveau sommet"
+    );
 
     // Suppression de Calque 1 (index 1)
     assert!(canvas.delete_layer(1));
@@ -576,7 +572,8 @@ fn test_dirty_rect_canvas_edge_clamping() {
         _pad: [0, 0, 0],
     }];
     // r + margin = 22. min = -32 (clampé à 0). max = 12. width = 12, height = 12
-    let rect_tl = DirtyRect::from_dabs(&dabs_top_left, 100, 100).expect("Clamping coin haut-gauche");
+    let rect_tl =
+        DirtyRect::from_dabs(&dabs_top_left, 100, 100).expect("Clamping coin haut-gauche");
     assert_eq!(rect_tl.x, 0);
     assert_eq!(rect_tl.y, 0);
     assert_eq!(rect_tl.width, 12);
@@ -595,7 +592,8 @@ fn test_dirty_rect_canvas_edge_clamping() {
         _pad: [0, 0, 0],
     }];
     // r + margin = 22. min = 73. max = 117 (clampé à 100). width = 100 - 73 = 27
-    let rect_br = DirtyRect::from_dabs(&dabs_bottom_right, 100, 100).expect("Clamping coin bas-droite");
+    let rect_br =
+        DirtyRect::from_dabs(&dabs_bottom_right, 100, 100).expect("Clamping coin bas-droite");
     assert_eq!(rect_br.x, 73);
     assert_eq!(rect_br.y, 73);
     assert_eq!(rect_br.width, 27);
@@ -721,7 +719,8 @@ fn test_dirty_rect_bounded_vram_reduction() {
     assert_eq!(stack_25_dirty_vram, 640_000); // 640 Ko (< 1 Mo)
 
     // Économie de VRAM mesurée : (207.36 Mo - 0.64 Mo) / 207.36 Mo = 99.69%
-    let saving_ratio = (stack_25_full_vram - stack_25_dirty_vram) as f64 / (stack_25_full_vram as f64);
+    let saving_ratio =
+        (stack_25_full_vram - stack_25_dirty_vram) as f64 / (stack_25_full_vram as f64);
     assert!(
         saving_ratio > 0.99,
         "Le DirtyRect doit économiser plus de 99% de VRAM sur un trait localisé (actuel: {:.2}%)",
@@ -822,7 +821,10 @@ fn test_undo_stack_truncation_at_25() {
     // Les 5 premières actions (0..4) ont été évincées selon la politique FIFO
     // L'élément le plus ancien restant doit être l'action 5
     if let MockUndoAction::LayerAdded { layer_idx } = engine.undo_stack[0] {
-        assert_eq!(layer_idx, 5, "FIFO: l'action la plus ancienne doit être index 5");
+        assert_eq!(
+            layer_idx, 5,
+            "FIFO: l'action la plus ancienne doit être index 5"
+        );
     } else {
         panic!("Action inattendue");
     }
@@ -850,7 +852,10 @@ fn test_redo_invalidation_on_new_action() {
 
     // Une nouvelle action utilisateur doit invalider et vider immédiatement la pile Redo
     engine.push_action(MockUndoAction::LayerAdded { layer_idx: 4 });
-    assert!(engine.redo_stack.is_empty(), "La pile Redo doit être vidée lors d'une nouvelle action");
+    assert!(
+        engine.redo_stack.is_empty(),
+        "La pile Redo doit être vidée lors d'une nouvelle action"
+    );
     assert_eq!(engine.redo(), None);
 }
 
@@ -918,7 +923,11 @@ fn test_undo_redo_layer_added_symmetry() {
 #[test]
 fn test_undo_redo_layer_removed_symmetry() {
     let mut engine = MockUndoEngine::new(25);
-    let mut layers = vec!["Fond".to_string(), "Calque 1".to_string(), "Calque 2".to_string()];
+    let mut layers = vec![
+        "Fond".to_string(),
+        "Calque 1".to_string(),
+        "Calque 2".to_string(),
+    ];
 
     // Suppression de Calque 1 à l'index 1
     let removed_name = layers.remove(1);
@@ -932,7 +941,12 @@ fn test_undo_redo_layer_removed_symmetry() {
     assert_eq!(layers[1], "Calque 2");
 
     // Undo -> Restauration du calque supprimé
-    if let Some(MockUndoAction::LayerRemoved { layer_idx, saved_name, .. }) = engine.undo() {
+    if let Some(MockUndoAction::LayerRemoved {
+        layer_idx,
+        saved_name,
+        ..
+    }) = engine.undo()
+    {
         layers.insert(layer_idx, saved_name);
     }
     assert_eq!(layers.len(), 3);

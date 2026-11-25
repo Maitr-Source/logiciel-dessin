@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -17,6 +18,7 @@ pub struct ViewportRenderer {
     uniform_bind_group: wgpu::BindGroup,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    texture_bind_group_cache: RefCell<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
 impl ViewportRenderer {
@@ -89,7 +91,10 @@ impl ViewportRenderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Viewport Pipeline Layout"),
-            bind_group_layouts: &[Some(&uniform_bind_group_layout), Some(&texture_bind_group_layout)],
+            bind_group_layouts: &[
+                Some(&uniform_bind_group_layout),
+                Some(&texture_bind_group_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -134,6 +139,7 @@ impl ViewportRenderer {
             uniform_bind_group,
             texture_bind_group_layout,
             sampler,
+            texture_bind_group_cache: RefCell::new(None),
         }
     }
 
@@ -158,20 +164,32 @@ impl ViewportRenderer {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
 
-        let tex_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Viewport Dynamic Texture Bind Group"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(composite_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        let mut cache = self.texture_bind_group_cache.borrow_mut();
+        let needs_rebuild = cache
+            .as_ref()
+            .is_none_or(|(view, _)| view != composite_view);
+        if needs_rebuild {
+            *cache = Some((
+                composite_view.clone(),
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Viewport Dynamic Texture Bind Group"),
+                    layout: &self.texture_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(composite_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                }),
+            ));
+        }
+        let Some((_, tex_bind_group)) = cache.as_ref() else {
+            return;
+        };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Viewport Render Pass"),
@@ -197,7 +215,7 @@ impl ViewportRenderer {
 
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-        pass.set_bind_group(1, &tex_bind_group, &[]);
+        pass.set_bind_group(1, tex_bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -224,13 +242,16 @@ pub struct SelectionOverlayRenderer {
     uniform_bind_group: wgpu::BindGroup,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    texture_bind_group_cache: RefCell<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
 impl SelectionOverlayRenderer {
     pub fn new(device: &wgpu::Device, output_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Selection Overlay Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/selection_overlay.wgsl"))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                "shaders/selection_overlay.wgsl"
+            ))),
         });
 
         let uniform = SelectionOverlayUniform {
@@ -309,7 +330,10 @@ impl SelectionOverlayRenderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Selection Overlay Pipeline Layout"),
-            bind_group_layouts: &[Some(&uniform_bind_group_layout), Some(&texture_bind_group_layout)],
+            bind_group_layouts: &[
+                Some(&uniform_bind_group_layout),
+                Some(&texture_bind_group_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -345,6 +369,7 @@ impl SelectionOverlayRenderer {
             uniform_bind_group,
             texture_bind_group_layout,
             sampler,
+            texture_bind_group_cache: RefCell::new(None),
         }
     }
 
@@ -379,20 +404,32 @@ impl SelectionOverlayRenderer {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
 
-        let tex_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Selection Overlay Dynamic Texture Bind Group"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(selection_mask_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        let mut cache = self.texture_bind_group_cache.borrow_mut();
+        let needs_rebuild = cache
+            .as_ref()
+            .is_none_or(|(view, _)| view != selection_mask_view);
+        if needs_rebuild {
+            *cache = Some((
+                selection_mask_view.clone(),
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Selection Overlay Dynamic Texture Bind Group"),
+                    layout: &self.texture_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(selection_mask_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                }),
+            ));
+        }
+        let Some((_, tex_bind_group)) = cache.as_ref() else {
+            return;
+        };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Selection Overlay Render Pass"),
@@ -413,7 +450,7 @@ impl SelectionOverlayRenderer {
 
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-        pass.set_bind_group(1, &tex_bind_group, &[]);
+        pass.set_bind_group(1, tex_bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }

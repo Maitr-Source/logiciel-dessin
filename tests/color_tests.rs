@@ -4,38 +4,15 @@
 
 #![allow(dead_code, unused_imports)]
 
-#[path = "../src/brush.rs"]
-mod brush;
-
-#[path = "../src/layer.rs"]
-mod layer;
-
-#[path = "../src/project.rs"]
-mod project;
-
-#[path = "../src/color.rs"]
-mod color;
-
-#[path = "../src/selection.rs"]
-pub mod selection;
-
-#[path = "../src/transform.rs"]
-pub mod transform;
-
-#[path = "../src/canvas.rs"]
-mod canvas;
-
-#[path = "../src/app.rs"]
-mod app;
-
-#[path = "../src/logo.rs"]
-pub mod logo;
+use logiciel_dessin::{
+    app, blend, brush, canvas, color, layer, logo, project, selection, transform,
+};
 
 mod common;
 
-use color::*;
+use app::{ActiveTool, DrawingApp};
 use canvas::Canvas;
-use app::{DrawingApp, ActiveTool};
+use color::*;
 
 // =========================================================================
 // 1. Tests HSV <-> RGB Math, Primaries, Secondaries, Achromatic & Boundaries
@@ -67,7 +44,9 @@ fn test_hsv_to_rgb_secondary_colors() {
 
     // Yellow: 60°
     let yellow = hsv_to_rgb(60.0, 1.0, 1.0);
-    assert!((yellow[0] - 1.0).abs() < eps && (yellow[1] - 1.0).abs() < eps && yellow[2].abs() < eps);
+    assert!(
+        (yellow[0] - 1.0).abs() < eps && (yellow[1] - 1.0).abs() < eps && yellow[2].abs() < eps
+    );
 
     // Cyan: 180°
     let cyan = hsv_to_rgb(180.0, 1.0, 1.0);
@@ -75,7 +54,9 @@ fn test_hsv_to_rgb_secondary_colors() {
 
     // Magenta: 300°
     let magenta = hsv_to_rgb(300.0, 1.0, 1.0);
-    assert!((magenta[0] - 1.0).abs() < eps && magenta[1].abs() < eps && (magenta[2] - 1.0).abs() < eps);
+    assert!(
+        (magenta[0] - 1.0).abs() < eps && magenta[1].abs() < eps && (magenta[2] - 1.0).abs() < eps
+    );
 }
 
 #[test]
@@ -91,13 +72,19 @@ fn test_hsv_achromatic_and_extremes() {
     // Pure White (S = 0.0, V = 1.0)
     for hue in [0.0, 60.0, 120.0, 240.0] {
         let white = hsv_to_rgb(hue, 0.0, 1.0);
-        assert!((white[0] - 1.0).abs() < eps && (white[1] - 1.0).abs() < eps && (white[2] - 1.0).abs() < eps);
+        assert!(
+            (white[0] - 1.0).abs() < eps
+                && (white[1] - 1.0).abs() < eps
+                && (white[2] - 1.0).abs() < eps
+        );
     }
 
     // Grayscale values (S = 0.0)
     for v in [0.25, 0.50, 0.75] {
         let gray = hsv_to_rgb(150.0, 0.0, v);
-        assert!((gray[0] - v).abs() < eps && (gray[1] - v).abs() < eps && (gray[2] - v).abs() < eps);
+        assert!(
+            (gray[0] - v).abs() < eps && (gray[1] - v).abs() < eps && (gray[2] - v).abs() < eps
+        );
     }
 
     // Negative Hue wrap-around
@@ -137,12 +124,24 @@ fn test_rgb_to_hsv_and_roundtrip() {
 
     for orig_rgb in test_colors {
         let hsv = rgb_to_hsv(orig_rgb[0], orig_rgb[1], orig_rgb[2]);
-        assert!(hsv[0] >= 0.0 && hsv[0] < 360.0, "Hue must be in [0, 360), got {}", hsv[0]);
-        assert!(hsv[1] >= 0.0 && hsv[1] <= 1.0, "Saturation must be in [0, 1], got {}", hsv[1]);
-        assert!(hsv[2] >= 0.0 && hsv[2] <= 1.0, "Value must be in [0, 1], got {}", hsv[2]);
+        assert!(
+            hsv[0] >= 0.0 && hsv[0] < 360.0,
+            "Hue must be in [0, 360), got {}",
+            hsv[0]
+        );
+        assert!(
+            hsv[1] >= 0.0 && hsv[1] <= 1.0,
+            "Saturation must be in [0, 1], got {}",
+            hsv[1]
+        );
+        assert!(
+            hsv[2] >= 0.0 && hsv[2] <= 1.0,
+            "Value must be in [0, 1], got {}",
+            hsv[2]
+        );
 
         let recovered_rgb = hsv_to_rgb(hsv[0], hsv[1], hsv[2]);
-        let d_e = delta_e_rgb(orig_rgb, recovered_rgb);
+        let d_e = delta_e_cie76(orig_rgb, recovered_rgb);
         assert!(
             d_e < eps,
             "Roundtrip Delta-E ({}) trop élevé pour {:?} -> HSV {:?} -> {:?}",
@@ -159,19 +158,45 @@ fn test_rgb_to_hsv_and_roundtrip() {
 // =========================================================================
 
 #[test]
-fn test_delta_e_rgb_distance() {
+fn test_delta_e_cie76_distance() {
     let c1 = [0.2, 0.4, 0.6];
     let c2 = [0.2, 0.4, 0.6];
-    assert_eq!(delta_e_rgb(c1, c2), 0.0);
+    assert_eq!(delta_e_cie76(c1, c2), 0.0);
 
     let red = [1.0, 0.0, 0.0];
     let black = [0.0, 0.0, 0.0];
-    assert!((delta_e_rgb(red, black) - 1.0).abs() < 1e-5);
+    // CIE76 : Lab(rouge) ~= (53.24, 80.09, 67.20), donc dE ~= 117.33
+    // (et non plus la distance RGB 1.0).
+    assert!((delta_e_cie76(red, black) - 117.3271).abs() < 0.01);
 
-    // Symmetry: d(A, B) == d(B, A)
+    // Symétrie : d(A, B) == d(B, A)
     let c_a = [0.1, 0.8, 0.3];
     let c_b = [0.7, 0.2, 0.9];
-    assert!((delta_e_rgb(c_a, c_b) - delta_e_rgb(c_b, c_a)).abs() < 1e-6);
+    assert!((delta_e_cie76(c_a, c_b) - delta_e_cie76(c_b, c_a)).abs() < 1e-6);
+
+    // L'ancien alias conserve exactement la nouvelle métrique perceptuelle.
+    #[allow(deprecated)]
+    {
+        assert!((delta_e_rgb(c_a, c_b) - delta_e_cie76(c_a, c_b)).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn test_delta_e_cie76_black_white_and_primaries() {
+    let black = [0.0, 0.0, 0.0];
+    let white = [1.0, 1.0, 1.0];
+    assert!((delta_e_cie76(black, white) - 100.0).abs() < 0.01);
+
+    let red = [1.0, 0.0, 0.0];
+    assert_eq!(delta_e_cie76(red, red), 0.0);
+
+    let blue = [0.0, 0.0, 1.0];
+    let yellow = [1.0, 1.0, 0.0];
+    let light_green = [0.5, 1.0, 0.5];
+    assert!(
+        delta_e_cie76(blue, yellow) > delta_e_cie76(red, light_green),
+        "bleu/jaune doit être plus éloigné que rouge/vert clair"
+    );
 }
 
 // =========================================================================
@@ -188,8 +213,13 @@ fn test_dynamic_palette_default_initialization() {
     // Verify all 16 colors are distinct
     for i in 0..palette.len() {
         for j in (i + 1)..palette.len() {
-            let dist = delta_e_rgb(palette.colors[i], palette.colors[j]);
-            assert!(dist > 0.05, "Default palette contains duplicates: index {} and {}", i, j);
+            let dist = delta_e_cie76(palette.colors[i], palette.colors[j]);
+            assert!(
+                dist > 0.05,
+                "Default palette contains duplicates: index {} and {}",
+                i,
+                j
+            );
         }
     }
 }
@@ -202,7 +232,11 @@ fn test_dynamic_palette_capacity_bounding() {
         let v = i as f32 / 30.0;
         let col = [v, 1.0 - v, (v * 2.0) % 1.0];
         palette.insert(col);
-        assert!(palette.len() <= 16, "Capacity exceeded: len={}", palette.len());
+        assert!(
+            palette.len() <= 16,
+            "Capacity exceeded: len={}",
+            palette.len()
+        );
     }
 
     assert_eq!(palette.len(), 16);
@@ -242,8 +276,10 @@ fn test_dynamic_palette_lru_promotion() {
 fn test_dynamic_palette_delta_e_deduplication() {
     let mut palette = DynamicPalette::new(16);
 
-    let base_color = [0.500, 0.500, 0.500];
-    let close_color = [0.505, 0.505, 0.505]; // Delta-E = sqrt(3 * 0.005^2) ≈ 0.00866 < 0.02
+    // En Delta-E76 CIE Lab, 0.005 par canal donne ~0.4 : on resserre à 0.00005
+    // pour rester sous le seuil 0.02 de la palette.
+    let base_color = [0.50000, 0.50000, 0.50000];
+    let close_color = [0.50005, 0.50005, 0.50005];
 
     let inserted_1 = palette.insert(base_color);
     assert!(inserted_1);
@@ -265,7 +301,11 @@ fn test_dynamic_palette_spam_protection() {
         palette.insert(vibrant_red);
     }
 
-    assert_eq!(palette.len(), 1, "50 insertions identiques doivent résulter en 1 seule entrée");
+    assert_eq!(
+        palette.len(),
+        1,
+        "50 insertions identiques doivent résulter en 1 seule entrée"
+    );
     assert_eq!(palette.colors[0], vibrant_red);
 }
 
@@ -280,7 +320,7 @@ fn test_sample_pixel_cpu() {
     let mut canvas_pixels = vec![0u8; (w * h * 4) as usize];
 
     // Write red pixel at (2, 1)
-    let idx = ((1 * w + 2) * 4) as usize;
+    let idx = ((w + 2) * 4) as usize;
     canvas_pixels[idx] = 255;
     canvas_pixels[idx + 1] = 0;
     canvas_pixels[idx + 2] = 0;
@@ -307,15 +347,27 @@ fn test_sample_pixel_adversarial_boundaries() {
     // 1. width > i32::MAX as u32 or height > i32::MAX as u32 must not panic or overflow
     let large_w = u32::MAX;
     let res_large_w = sample_pixel(&dummy_pixels, large_w, 100, 0, 0);
-    assert_eq!(res_large_w, [0.0, 0.0, 0.0], "width > i32::MAX must return black gracefully");
+    assert_eq!(
+        res_large_w,
+        [0.0, 0.0, 0.0],
+        "width > i32::MAX must return black gracefully"
+    );
 
     let large_h = u32::MAX;
     let res_large_h = sample_pixel(&dummy_pixels, 100, large_h, 0, 0);
-    assert_eq!(res_large_h, [0.0, 0.0, 0.0], "height > i32::MAX must return black gracefully");
+    assert_eq!(
+        res_large_h,
+        [0.0, 0.0, 0.0],
+        "height > i32::MAX must return black gracefully"
+    );
 
     let bound_w = (i32::MAX as u32) + 1;
     let res_bound_w = sample_pixel(&dummy_pixels, bound_w, 10, 0, 0);
-    assert_eq!(res_bound_w, [0.0, 0.0, 0.0], "width = i32::MAX + 1 must return black gracefully");
+    assert_eq!(
+        res_bound_w,
+        [0.0, 0.0, 0.0],
+        "width = i32::MAX + 1 must return black gracefully"
+    );
 
     // 2. width == 0 or height == 0
     let res_zero_w = sample_pixel(&dummy_pixels, 0, 100, 0, 0);
@@ -337,7 +389,11 @@ fn test_sample_pixel_adversarial_boundaries() {
 
     // Far corner sampling: coordinates at (39999, 39999), (50000, 50000), i32::MAX
     let res_corner = sample_pixel(&dummy_pixels, hi_w, hi_h, 39_999, 39_999);
-    assert_eq!(res_corner, [0.0, 0.0, 0.0], "Out-of-buffer large index returns black without panic");
+    assert_eq!(
+        res_corner,
+        [0.0, 0.0, 0.0],
+        "Out-of-buffer large index returns black without panic"
+    );
 
     let res_oob_pos = sample_pixel(&dummy_pixels, hi_w, hi_h, 100_000, 200_000);
     assert_eq!(res_oob_pos, [0.0, 0.0, 0.0]);
@@ -355,7 +411,9 @@ fn test_canvas_sample_patch_gpu_headless() {
     let (device, queue) = match common::get_headless_gpu() {
         Some((d, q)) => (d, q),
         None => {
-            eprintln!("Avertissement: Pas de GPU headless disponible pour test_canvas_sample_patch_gpu_headless, test ignoré.");
+            eprintln!(
+                "Avertissement: Pas de GPU headless disponible pour test_canvas_sample_patch_gpu_headless, test ignoré."
+            );
             return;
         }
     };
@@ -363,20 +421,27 @@ fn test_canvas_sample_patch_gpu_headless() {
     let canvas = Canvas::new(device, queue, 64, 64);
 
     // Initial composite texture is white base layer
-    let (center_rgb, patch) = canvas.sample_patch(device, queue, 32.0, 32.0, 9)
+    let (center_rgb, patch) = canvas
+        .sample_patch(device, queue, 32.0, 32.0, 9)
         .expect("sample_patch au centre doit réussir");
 
-    assert_eq!(patch.len(), 81, "Un patch 9x9 doit contenir exactement 81 pixels");
+    assert_eq!(
+        patch.len(),
+        81,
+        "Un patch 9x9 doit contenir exactement 81 pixels"
+    );
     // Background layer in Canvas::new is initialized to white (1.0, 1.0, 1.0)
     assert!(center_rgb[0] > 0.9 && center_rgb[1] > 0.9 && center_rgb[2] > 0.9);
 
     // Test edge clamping: coordinates outside canvas
-    let (edge_rgb, edge_patch) = canvas.sample_patch(device, queue, -10.0, -10.0, 9)
+    let (edge_rgb, edge_patch) = canvas
+        .sample_patch(device, queue, -10.0, -10.0, 9)
         .expect("sample_patch avec coordonnées négatives doit être clampé et réussir");
     assert_eq!(edge_patch.len(), 81);
     assert!(edge_rgb[0] > 0.9);
 
-    let (max_rgb, max_patch) = canvas.sample_patch(device, queue, 100.0, 100.0, 9)
+    let (max_rgb, max_patch) = canvas
+        .sample_patch(device, queue, 100.0, 100.0, 9)
         .expect("sample_patch avec coordonnées supérieures doit être clampé et réussir");
     assert_eq!(max_patch.len(), 81);
     assert!(max_rgb[0] > 0.9);
@@ -387,7 +452,14 @@ fn test_canvas_sample_patch_gpu_headless() {
     // Size 1 returns 1 pixel
     let (p1_rgb, p1_patch) = canvas.sample_patch(device, queue, 10.0, 10.0, 1).unwrap();
     assert_eq!(p1_patch.len(), 1);
-    assert_eq!(p1_rgb, [p1_patch[0][0] as f32 / 255.0, p1_patch[0][1] as f32 / 255.0, p1_patch[0][2] as f32 / 255.0]);
+    assert_eq!(
+        p1_rgb,
+        [
+            p1_patch[0][0] as f32 / 255.0,
+            p1_patch[0][1] as f32 / 255.0,
+            p1_patch[0][2] as f32 / 255.0
+        ]
+    );
 }
 
 // =========================================================================
@@ -441,7 +513,11 @@ fn test_alt_pipette_state_workflow() {
 
     // 2. Cursor hovers over white canvas at (50, 50)
     app.update_cursor_hover([50.0, 50.0], [100.0, 100.0], device, queue);
-    assert!(app.loupe_data.is_some(), "La loupe doit contenir les données échantillonnées");
+    app.wait_for_loupe_result(device);
+    assert!(
+        app.loupe_data.is_some(),
+        "La loupe doit contenir les données échantillonnées"
+    );
 
     let (sampled_rgb, patch) = app.loupe_data.as_ref().unwrap();
     assert_eq!(patch.len(), 81);
@@ -459,4 +535,175 @@ fn test_alt_pipette_state_workflow() {
 
     // Color was inserted at front of dynamic palette
     assert!(app.dynamic_palette.colors[0][0] > 0.9);
+}
+
+// =========================================================================
+// 6. Tests W3C Compositing & Blending Level 1 (référence CPU du shader GPU)
+// =========================================================================
+
+fn assert_close(actual: [f32; 4], expected: [f32; 4], label: &str) {
+    for i in 0..4 {
+        assert!(
+            (actual[i] - expected[i]).abs() < 1e-5,
+            "{} : composante {} attendue {}, obtenue {}",
+            label,
+            i,
+            expected[i],
+            actual[i]
+        );
+    }
+}
+
+#[test]
+fn test_w3c_blend_channel_formulas() {
+    use blend::BlendMode as Mode;
+
+    let cb = 0.2;
+    let cs = 0.7;
+    let cases = [
+        (Mode::Normal, 0.7),
+        (Mode::Multiply, 0.14),
+        (Mode::Screen, 0.76),
+        (Mode::Overlay, 0.28),
+        (Mode::Add, 0.9),
+        (Mode::Darken, 0.2),
+        (Mode::Lighten, 0.7),
+        (Mode::ColorDodge, 2.0 / 3.0),
+        (Mode::ColorBurn, 0.0),
+        (Mode::HardLight, 0.52),
+        (Mode::SoftLight, 0.2992),
+        (Mode::Difference, 0.5),
+        (Mode::Exclusion, 0.62),
+    ];
+    for (mode, expected) in cases {
+        let got = blend::blend_channel(mode, cb, cs);
+        assert!(
+            (got - expected).abs() < 1e-5,
+            "{:?} : attendu {}, obtenu {}",
+            mode,
+            expected,
+            got
+        );
+    }
+
+    // Cas limites des divisions et de l'Overlay sur fond clair.
+    assert_eq!(blend::blend_channel(Mode::ColorDodge, 0.0, 0.5), 0.0);
+    assert_eq!(blend::blend_channel(Mode::ColorDodge, 0.3, 1.0), 1.0);
+    assert_eq!(blend::blend_channel(Mode::ColorBurn, 1.0, 0.5), 1.0);
+    assert_eq!(blend::blend_channel(Mode::ColorBurn, 0.3, 0.0), 0.0);
+    assert!((blend::blend_channel(Mode::SoftLight, 0.5, 0.5) - 0.5).abs() < 1e-6);
+    assert!((blend::blend_channel(Mode::Overlay, 0.8, 0.3) - 0.72).abs() < 1e-6);
+    assert_eq!(blend::blend_channel(Mode::from_u32(99), cb, cs), cs);
+}
+
+#[test]
+fn test_w3c_composite_straight_simple_cases() {
+    use blend::BlendMode as Mode;
+
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let black = [0.0, 0.0, 0.0, 1.0];
+    let white = [1.0, 1.0, 1.0, 1.0];
+
+    assert_close(
+        blend::composite_straight(Mode::Normal, blue, red, 1.0),
+        [1.0, 0.0, 0.0, 1.0],
+        "normal rouge sur bleu",
+    );
+    assert_close(
+        blend::composite_straight(Mode::Multiply, blue, red, 1.0),
+        black,
+        "multiply rouge sur bleu",
+    );
+    assert_close(
+        blend::composite_straight(Mode::Screen, black, white, 1.0),
+        white,
+        "screen blanc sur noir",
+    );
+    assert_close(
+        blend::composite_straight(Mode::Screen, blue, red, 1.0),
+        [1.0, 0.0, 1.0, 1.0],
+        "screen rouge sur bleu",
+    );
+    assert_close(
+        blend::composite_straight(Mode::Difference, blue, red, 1.0),
+        [1.0, 0.0, 1.0, 1.0],
+        "difference rouge sur bleu",
+    );
+    assert_close(
+        blend::composite_straight(Mode::Normal, blue, red, 0.5),
+        [0.5, 0.0, 0.5, 1.0],
+        "opacité 0.5",
+    );
+
+    // As = 0 : la destination est rendue telle quelle.
+    assert_close(
+        blend::composite_straight(Mode::Multiply, blue, [1.0, 1.0, 1.0, 0.0], 1.0),
+        blue,
+        "source alpha 0",
+    );
+
+    // Ab = 0 : source-over simple, Ao = As.
+    let transparent = [0.0, 0.0, 0.0, 0.0];
+    assert_close(
+        blend::composite_straight(Mode::Normal, transparent, [1.0, 0.0, 0.0, 0.5], 1.0),
+        [1.0, 0.0, 0.0, 0.5],
+        "fond transparent",
+    );
+
+    // As = Ab = 0.5 : Ao = 0.75. Le rouge contribue seul (source + B) pour
+    // 0.5 prémultiplié, le bleu pour 0.25 -> straight [2/3, 0, 1/3].
+    let half_blue = [0.0, 0.0, 1.0, 0.5];
+    let half_red = [1.0, 0.0, 0.0, 0.5];
+    assert_close(
+        blend::composite_straight(Mode::Normal, half_blue, half_red, 1.0),
+        [2.0 / 3.0, 0.0, 1.0 / 3.0, 0.75],
+        "alpha partiel des deux côtés",
+    );
+}
+
+#[test]
+fn test_w3c_composite_premultiplied_matches_reference() {
+    // Référence CPU sans matériel GPU : `composite_premultiplied` reproduit le
+    // shader (textures prémultipliées) et doit coïncider avec la formule W3C.
+    use blend::BlendMode as Mode;
+
+    let modes = [
+        Mode::Normal,
+        Mode::Multiply,
+        Mode::Screen,
+        Mode::Overlay,
+        Mode::Add,
+        Mode::Darken,
+        Mode::Lighten,
+        Mode::ColorDodge,
+        Mode::ColorBurn,
+        Mode::HardLight,
+        Mode::SoftLight,
+        Mode::Difference,
+        Mode::Exclusion,
+    ];
+    let dst = [0.2, 0.4, 0.8, 0.6];
+    let src = [0.7, 0.1, 0.3, 0.5];
+    let opacity = 0.8;
+    let dst_pm = [dst[0] * dst[3], dst[1] * dst[3], dst[2] * dst[3], dst[3]];
+    let src_pm = [src[0] * src[3], src[1] * src[3], src[2] * src[3], src[3]];
+
+    for mode in modes {
+        let straight = blend::composite_straight(mode, dst, src, opacity);
+        let premultiplied = blend::composite_premultiplied(mode, dst_pm, src_pm, opacity);
+        for i in 0..3 {
+            assert!(
+                (straight[i] * straight[3] - premultiplied[i]).abs() < 1e-5,
+                "{:?} : divergence RGB en {:?}",
+                mode,
+                i
+            );
+        }
+        assert!(
+            (straight[3] - premultiplied[3]).abs() < 1e-6,
+            "{:?} : divergence d'alpha",
+            mode
+        );
+    }
 }

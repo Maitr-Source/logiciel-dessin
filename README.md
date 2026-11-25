@@ -1,128 +1,128 @@
-#  Atelier Dessin Rust — Studio Réactif GPU
+# Atelier Dessin Rust
 
-Application de dessin numérique professionnelle, fluide et réactive développée en **Rust**, propulsée par un moteur de rendu matériel **WebGPU (WGPU)** et une interface réactive **egui 0.37**.
-
-Conçue pour offrir des performances maximales à faible latence (60-144+ FPS), une prise en charge des stylets sensibles à la pression (S-Pen / Wacom) et une architecture modulaire propre.
+Application de dessin numérique écrite en **Rust**, avec une interface **egui 0.37**, un rendu **wgpu 30** et une fenêtre **winit 0.30**. L'exécutable release cible Windows (sans console) ; la bibliothèque `logiciel_dessin` peut être compilée sur d'autres plateformes prises en charge par wgpu/winit.
 
 ---
 
-##  Fonctionnalités Principales
+## Fonctionnalités
 
-- **Moteur Graphique GPU Dédié (`WGPU`)** :
-  - Pipeline de rendu accéléré par le matériel avec shaders **WGSL**.
-  - Rendu par tampons d'instances (*dabs*) pour un tracé sans saccade.
-  - Composition dynamique multi-calques avec modes de fusion matériels (Normal, Multiply, Screen, Overlay, etc.).
-- **Outils de Dessin & Pinceaux Spécialisés** :
-  - Modèles physiques de pinceaux : Crayon Graphite (avec bruit stochastique multi-octaves simulant le grain du papier), Encre / Plume, Aérographe, Feutre, Pinceau Standard et Gomme.
-  - Interpolation sous-pixel Catmull-Rom pour des courbes parfaitement lissées.
-  - Dynamique du stylet : modulation de la taille, de l'opacité et de la texture selon la pression et l'inclinaison (*tilt*).
-- **Sélection Vectorielle & Découpe GPU** :
-  - Outils Rectangle et Lasso polygonal.
-  - Rasterisation CPU précise (algorithme de lancer de rayon / point-in-polygon) et masque GPU 1 canal `R8Unorm`.
-  - Découpe et transformation matricielle affine (*cutout shader*, rotation, translation, mise à l'échelle, miroirs) isolée à la zone sélectionnée.
-- **Gestionnaire de Calques & Historique Illimité** :
-  - Calques indépendants avec opacité, visibilité et modes de fusion.
-  - Pile Undo/Redo complète prenant en charge l'historique d'actions (tracés, calques, transformations, suppressions).
-- **Interface & Expérience Utilisateur (egui)** :
-  - Thème sombre personnalisé « Studio Réactif » avec micro-arrondis et contrastes calibrés.
-  - Sélecteur de couleurs HSV, nuancier dynamique 16 teintes et loupe circulaire pipette temps réel (maintien de `Alt`).
-  - Règles graduées en pixels auto-adaptatives au niveau de zoom avec empilement vertical anti-débordement.
-  - Grille de pixels semi-transparente pour le travail de précision à fort grossissement, strictement confinée au canevas.
-  - Pilule HUD flottante indiquant les coordonnées pixel, les dimensions, le niveau de zoom et la pression en temps réel.
-- **Formats & Sauvegarde** :
-  - Format natif de projet `.agd` (format binaire compressé avec métadonnées et prévisualisations).
-  - Exportation PNG haute fidélité.
-  - Dialogue de dimensions de canevas avec préréglages (1080p, 4K, Carré 1080, Carré 2K) et validation dynamique des bornes.
+- **Rendu GPU** : shaders WGSL, tracé par instanciation de *dabs*, composition multi-calques avec opacité, visibilité et modes de fusion **Normal, Produit, Écran, Incrustation, Addition**. La référence CPU `blend` et le shader de composition appliquent la spécification W3C *Compositing and Blending Level 1* (13 modes séparables) sur des couleurs non prémultipliées ; l'interface expose les cinq modes historiques.
+- **Couleur** : sélecteur HSV, nuancier LRU dédupliqué par distance perceptuelle **CIE76 (Lab D65)** et échantillonnage GPU asynchrone de la loupe.
+- **Pinceaux** : crayon graphite, encre/plume, aérographe, feutre, pinceau standard et gomme ; interpolation Catmull-Rom des tracés. Les réglages de dynamique de pression existent dans le moteur de pinceaux, mais leur alimentation dépend de l'événement reçu (voir * Limitations *).
+- **Remplissage** : outil « Remplir » (`F`), flood fill par balayage de lignes avec tolérance, adoucissement des bords, expansion et prise en compte du masque de sélection.
+- **Sélection et transformation** : sélections rectangle et lasso (masque CPU), découpe et transformation affine de la zone sélectionnée.
+- **Historique** : annuler/rétablir les tracés et les opérations sur les calques, avec une pile **limitée à 25 actions** et un budget mémoire estimé de **512 MiB** (voir * Limitations *).
+- **Interface** : thème sombre, sélecteur HSV et nuancier, loupe pipette circulaire 9×9 pendant le maintien de `Alt`, règles, grille de pixels et HUD (outil, coordonnées, dimensions, zoom et valeur de pression lorsqu'une valeur est fournie).
+- **Projets** : format natif `.agd` binaire compressé (zlib), projets récents (15 maximum), ouverture par glisser-déposer d'un `.agd`, dialogue de fichiers intégré à egui (sans `rfd`) et export PNG vers le chemin choisi avec confirmation d'écrasement.
+- **Canevas** : préréglages 1080p, 4K, carré 1080 et carré 2K ; dimensions comprises entre 64 et 8192 pixels par côté.
 
 ---
 
-##  Architecture du Code Source
+## Arborescence
 
 ```text
 logiciel-dessin/
-├── Cargo.toml                  # Définition du projet et dépendances
-├── Cargo.lock                  # Verrouillage reproductible des versions
-├── build.rs                    # Liaison Win32 PE des ressources d'icônes
-├── app.ico / app.rc / app.res  # Ressources d'icône Windows multi-résolutions
+├── Cargo.toml                  # Métadonnées, dépendances et profil release
+├── Cargo.lock                  # Versions verrouillées
+├── build.rs                    # Liaison de la ressource Windows app.res
+├── app.ico / app.rc / app.res  # Ressources d'icône Windows
+├── .cargo/config.toml          # Redirection locale vers vendor/ (non versionné)
+├── vendor/                     # Dépendances vendories (non versionnées)
 ├── src/
-│   ├── main.rs                 # Point d'entrée de l'application, boucle winit et surface WGPU
-│   ├── app.rs                  # État global de l'UI (egui), raccourcis, HUD, règles et quadrillage
-│   ├── canvas.rs               # Orchestrateur central de la toile, calques, sessions de transformation
-│   ├── brush.rs                # Moteur de pinceaux, interpolateur Catmull-Rom et paramètres de tracés
-│   ├── layer.rs                # Structure des calques GPU, textures WGPU et modes de fusion
-│   ├── color.rs                # Sélecteur de couleurs HSV, conversions d'espaces et nuancier dynamique
-│   ├── selection.rs            # Rasterisation CPU/GPU des masques de sélection (Rectangle / Lasso)
-│   ├── transform.rs            # Gizmo interactif et pipelines WGPU de transformation
-│   ├── viewport.rs             # Rendu WGPU de la zone de visualisation et surcouche de sélection
-│   ├── project.rs              # Sérialisation / Désérialisation du format .agd et projets récents
-│   ├── logo.rs                 # Générateur procédural analytique du logo et de l'icône multi-résolution
-│   └── shaders/
-│       ├── brush.wgsl          # Shader de dessin GPU des dabs de pinceaux (texture graphite)
-│       ├── composite.wgsl      # Shader de composition multi-calques
-│       ├── layer_blit.wgsl     # Shader de copie et transfert de calques
-│       ├── selection_overlay.wgsl # Shader d'affichage de la surcouche de sélection
-│       ├── transform.wgsl      # Shader de prévisualisation de la transformation
-│       └── transform_cutout.wgsl  # Shader d'extraction et découpe masquée par sélection
+│   ├── main.rs                 # Fenêtre winit, événements et boucle de rendu
+│   ├── lib.rs                  # Bibliothèque logiciel_dessin
+│   ├── app.rs                  # État de l'interface egui, raccourcis et HUD
+│   ├── canvas.rs               # Canevas, calques, historique et export
+│   ├── brush.rs                # Pinceaux, dabs et interpolation Catmull-Rom
+│   ├── flood_fill.rs           # Remplissage par balayage et tests unitaires
+│   ├── file_browser.rs         # Dialogue de fichiers egui (.agd / .png)
+│   ├── layer.rs                # Calques et modes de fusion
+│   ├── color.rs                # Couleurs HSV, Lab D65 et nuancier
+│   ├── blend.rs                # Fusion W3C (référence CPU du shader)
+│   ├── selection.rs            # Masques de sélection rectangle / lasso
+│   ├── transform.rs            # Gizmo et transformations GPU
+│   ├── viewport.rs             # Affichage du canevas et surcouches
+│   ├── project.rs              # Format .agd et projets récents
+│   ├── logo.rs                 # Logo procédural
+│   └── shaders/*.wgsl          # Shaders WGSL (pinceaux, composition, sélection, transformation)
 └── tests/
-    ├── canvas_ui_tests.rs      # Tests d'intégration de l'interface et du canevas
-    ├── color_tests.rs          # Validation des calculs colorimétriques et nuancier
-    ├── brush_tests.rs          # Tests de lissage et génération des dabs de pinceau
-    ├── selection_transform_tests.rs # Validation des découpes de sélection et transformations GPU
-    ├── layer_undo_tests.rs     # Tests de robustesse de la pile Undo/Redo
-    ├── project_agd_tests.rs    # Tests de persistance du format binaire .agd
-    └── common/                 # Initialisation de contexte GPU virtuel pour tests headless
+    ├── common/                  # Aides partagées, dont le contexte GPU headless
+    ├── e2e_suite.rs             # Suite de bout en bout
+    ├── canvas_ui_tests.rs
+    ├── color_tests.rs
+    ├── brush_tests.rs
+    ├── selection_transform_tests.rs
+    ├── layer_undo_tests.rs
+    └── project_agd_tests.rs
 ```
 
 ---
 
-## 🛠️ Compilation & Exécution
+## Compilation et exécution
 
-### Prérequis
-- [Rust](https://www.rust-lang.org/) (édition 2024 ou stable récente `cargo 1.85+`)
-- GPU compatible DirectX 12, Vulkan ou Metal
+Prérequis : Rust stable avec l'édition 2024 (1.85 ou plus récent) et un adaptateur graphique compatible DirectX 12, Vulkan ou Metal.
 
-### 1. Lancer l'application
+Dans cette copie de travail, `.cargo/config.toml` remplace `crates-io` par le dossier `vendor/`. Ces deux éléments sont ignorés par Git : conservez-les ensemble pour travailler **hors ligne**. Sans eux, Cargo résout les dépendances depuis crates.io. N'ajoutez pas de dépendance absente de `vendor/` si le build doit rester hors ligne.
+
 ```bash
+cargo fmt --check
+cargo clippy -j 1 --all-targets -- -D warnings
+cargo test -j 1
+cargo build --release
 cargo run --release
 ```
 
-### 2. Exécuter l'ensemble des suites de tests
-```bash
-cargo test
-```
-
-### 3. Analyse statique du code (Clippy)
-```bash
-cargo clippy
-```
+En release, `src/main.rs` applique `windows_subsystem = "windows"` : la fenêtre Windows n'ouvre pas de console. Les builds de debug conservent la console.
 
 ---
 
-## ⌨️ Raccourcis Clavier Essentiels
+## Raccourcis clavier
 
 | Raccourci | Action |
 | :--- | :--- |
-| **B** | Outil Pinceau |
-| **E** | Outil Gomme |
-| **I** ou **Alt maintenu** | Pipette (avec loupe circulaire 9x9 en temps réel) |
-| **H** | Outil Déplacement / Navigation |
-| **M** | Outil Sélection Rectangle |
-| **L** | Outil Sélection Lasso |
-| **T** | Outil Transformation |
-| **Ctrl + Z** | Annuler |
-| **Ctrl + Y** ou **Ctrl + Shift + Z** | Rétablir |
-| **Ctrl + S** | Enregistrer le projet (`.agd`) |
-| **Ctrl + Shift + S** | Exporter en image PNG |
-| **Ctrl + O** | Ouvrir un projet existant |
-| **Ctrl + N** | Nouveau projet (dialogue de dimensions) |
-| **Ctrl + D** | Désélectionner |
-| **Ctrl + I** | Inverser la sélection active |
-| **Ctrl + R** | Activer / Désactiver les règles |
-| **Ctrl + G** | Activer / Désactiver la grille de pixels |
-| **Ctrl + 0** | Réinitialiser la vue et centrer la toile |
-| **Ctrl + 1** | Zoom 100% (taille réelle) |
-| **Suppr** | Effacer les pixels dans la sélection active |
-| **Entrée** | Valider la transformation en cours |
-| **Échap** | Annuler la transformation ou désélectionner |
-| **Tab** | Masquer / Afficher les panneaux d'interface (mode immersion) |
-| **[ / ]** | Diminuer / Augmenter le diamètre du pinceau |
+| `B` | Pinceau |
+| `E` | Gomme |
+| `F` | Remplissage (pot de peinture) |
+| `I` | Pipette |
+| `Alt` maintenu | Loupe pipette temporaire, couleur appliquée au relâchement |
+| `H` | Déplacement de la vue |
+| `M` / `L` | Sélection rectangle / lasso |
+| `T` | Transformation |
+| `Ctrl + A` / `Ctrl + D` | Tout sélectionner / désélectionner |
+| `Ctrl + I` | Inverser la sélection |
+| `Suppr` | Effacer les pixels dans la sélection |
+| `Entrée` / `Échap` | Valider / annuler la transformation (Échap désélectionne aussi) |
+| `Ctrl + Z` / `Ctrl + Y` ou `Ctrl + Shift + Z` | Annuler / rétablir |
+| `Ctrl + N` | Nouveau projet |
+| `Ctrl + O` / `Ctrl + S` | Ouvrir / enregistrer un `.agd` |
+| `Ctrl + Shift + S` | Exporter en PNG au chemin choisi |
+| `Ctrl + R` / `Ctrl + G` | Règles / grille de pixels |
+| `Ctrl + 0` / `Ctrl + 1` | Vue recentrée à 65 % / zoom 100 % |
+| `[` / `]` | Diamètre du pinceau × 0,8 / × 1,25 (1 à 150) |
+| Molette | Zoom autour du curseur |
+| Clic molette | Déplacement de la vue |
+| `Tab` | Plein écran |
+
+Les raccourcis sont ignorés pendant la saisie de texte et lorsqu'une modale a le focus.
+
+---
+
+## Limitations connues
+
+- **Pression et inclinaison du stylet** : winit 0.30 n'expose ni la pression ni l'inclinaison d'un stylet sous Windows. Pour la souris et le stylet Windows, la pression utilisée reste `1.0` et l'inclinaison `[0, 0]` ; les réglages « Pression → Taille / Opacité » et l'affichage HUD `Pen` ne reflètent donc pas une vraie dynamique de stylet. Une valeur de pression n'est exploitée que depuis les événements tactiles qui fournissent `touch.force`.
+- **Canevas** : 64 à 8192 pixels par côté ; les dimensions supérieures sont refusées à l'ouverture et à la création.
+- **Historique** : 25 actions maximum par pile, avec élagage dès que le budget estimé de 512 MiB de snapshots est dépassé. Ce n'est pas un historique illimité.
+- **Projet `.agd`** : la liste des projets récents stocke des métadonnées (dimensions, date, taille), pas d'aperçu image ; le dialogue de fichiers intégré limite l'affichage à 400 entrées par répertoire.
+- Le build release Windows est sans console : les erreurs d'exécution ne sont pas affichées dans un terminal.
+
+---
+
+## Tests
+
+`cargo test -j 1` exécute les tests unitaires de `src/flood_fill.rs` et les suites d'intégration de `tests/`, notamment `tests/e2e_suite.rs`. Certains tests utilisent un contexte wgpu headless et dépendent d'un adaptateur disponible.
+
+---
+
+## Licence
+
+Distribué sous licence **MIT** uniquement. Voir `LICENSE`. Copyright (c) 2026 logiciel-dessin contributors.

@@ -25,3 +25,6 @@
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Personnalité locale de l'agent (non versionnée)
+/PERSONNALITE.md

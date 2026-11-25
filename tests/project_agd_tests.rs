@@ -3,32 +3,15 @@
 
 #![allow(dead_code, unused_imports)]
 
-#[path = "../src/brush.rs"]
-mod brush;
+use logiciel_dessin::{brush, canvas, layer, project, selection, transform};
 
-#[path = "../src/layer.rs"]
-mod layer;
-
-#[path = "../src/project.rs"]
-mod project;
-
-#[path = "../src/selection.rs"]
-pub mod selection;
-
-#[path = "../src/transform.rs"]
-pub mod transform;
-
-#[path = "../src/canvas.rs"]
-mod canvas;
-
-use project::{
-    load_agd, load_from_path, save_agd, save_to_path, read_project_metadata,
-    AgdLayer, AgdMetadata, AgdProject, RecentProjectsStore, AGD_MAGIC, AGD_VERSION,
-    MAX_RECENT_PROJECTS,
-};
-use layer::BlendMode;
-use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use layer::BlendMode;
+use project::{
+    AGD_MAGIC, AGD_VERSION, AgdLayer, AgdMetadata, AgdProject, MAX_RECENT_PROJECTS,
+    RecentProjectsStore, load_agd, load_from_path, read_project_metadata, save_agd, save_to_path,
+};
 use std::io::Write;
 
 // =========================================================================
@@ -37,7 +20,10 @@ use std::io::Write;
 
 #[test]
 fn test_agd_magic_and_version_constants() {
-    assert_eq!(AGD_MAGIC, b"AGD1", "Le magic doit être exactement b\"AGD1\"");
+    assert_eq!(
+        AGD_MAGIC, b"AGD1",
+        "Le magic doit être exactement b\"AGD1\""
+    );
     assert_eq!(AGD_VERSION, 1, "La version initiale doit être 1");
 }
 
@@ -53,10 +39,10 @@ fn test_agd_roundtrip_single_layer() {
 
     let mut pixels = Vec::with_capacity(pixel_count);
     for i in 0..(width * height) {
-        pixels.push((i % 256) as u8);         // R
-        pixels.push(((i * 2) % 256) as u8);   // G
-        pixels.push(((i * 3) % 256) as u8);   // B
-        pixels.push(255);                     // A
+        pixels.push((i % 256) as u8); // R
+        pixels.push(((i * 2) % 256) as u8); // G
+        pixels.push(((i * 3) % 256) as u8); // B
+        pixels.push(255); // A
     }
 
     let project = AgdProject {
@@ -71,7 +57,7 @@ fn test_agd_roundtrip_single_layer() {
         }],
     };
 
-    let bytes = save_agd(&project);
+    let bytes = save_agd(&project).expect("sérialisation");
     assert!(!bytes.is_empty());
     assert_eq!(&bytes[0..4], AGD_MAGIC);
 
@@ -126,7 +112,7 @@ fn test_agd_roundtrip_multi_layer() {
         ],
     };
 
-    let bytes = save_agd(&project);
+    let bytes = save_agd(&project).expect("sérialisation");
     let loaded = load_agd(&bytes).expect("Désérialisation multi-calques réussie");
 
     assert_eq!(loaded.width, width);
@@ -174,7 +160,7 @@ fn test_agd_zlib_compression_efficiency() {
         }],
     };
 
-    let bytes = save_agd(&project);
+    let bytes = save_agd(&project).expect("sérialisation");
     // 256KB de pixels uniformes compressés avec zlib doivent faire bien moins de 2KB
     assert!(
         bytes.len() < 2500,
@@ -195,7 +181,7 @@ fn test_agd_empty_layers_corner_case() {
         layers: Vec::new(),
     };
 
-    let bytes = save_agd(&project);
+    let bytes = save_agd(&project).expect("sérialisation");
     assert_eq!(bytes.len(), 20, "En-tête seul pour 0 calques = 20 octets");
 
     let loaded = load_agd(&bytes).expect("0 calques est valide");
@@ -212,7 +198,7 @@ fn test_agd_large_canvas_dimensions() {
         layers: Vec::new(),
     };
 
-    let bytes = save_agd(&project);
+    let bytes = save_agd(&project).expect("sérialisation");
     let loaded = load_agd(&bytes).expect("Dimensions 8192x4096 valides");
     assert_eq!(loaded.width, 8192);
     assert_eq!(loaded.height, 4096);
@@ -228,7 +214,11 @@ fn test_corrupted_magic() {
     let mut data = b"AGD2".to_vec();
     data.extend_from_slice(&[0u8; 32]);
     let err = load_agd(&data).expect_err("Magic b'AGD2' doit être rejeté");
-    assert!(err.contains("Signature invalide"), "Message attendu : {}", err);
+    assert!(
+        err.contains("Signature invalide"),
+        "Message attendu : {}",
+        err
+    );
 
     // Magic complètement arbitraire
     let data_png = b"\x89PNG\r\n\x1a\n123456789012";
@@ -245,7 +235,11 @@ fn test_unsupported_version() {
     data.extend_from_slice(&0u32.to_le_bytes());
 
     let err = load_agd(&data).expect_err("Version 2 doit être rejetée");
-    assert!(err.contains("Version non supportée"), "Message attendu : {}", err);
+    assert!(
+        err.contains("Version non supportée"),
+        "Message attendu : {}",
+        err
+    );
 }
 
 #[test]
@@ -302,11 +296,15 @@ fn test_truncated_stream_inside_zlib_payload() {
             pixels: vec![255; 16 * 16 * 4],
         }],
     };
-    let mut bytes = save_agd(&project);
+    let mut bytes = save_agd(&project).expect("sérialisation");
     bytes.truncate(bytes.len() - 15); // Tronquer les derniers octets du payload zlib
 
     let err = load_agd(&bytes).expect_err("Payload zlib tronqué doit échouer");
-    assert!(err.contains("tronqué") || err.contains("zlib"), "Message attendu : {}", err);
+    assert!(
+        err.contains("tronqué") || err.contains("zlib"),
+        "Message attendu : {}",
+        err
+    );
 }
 
 #[test]
@@ -339,7 +337,11 @@ fn test_oom_prevention_huge_layer_count() {
     oom_bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // 4.29 milliards de calques annoncés
 
     let err = load_agd(&oom_bytes).expect_err("Nombre de calques démesuré doit être rejeté");
-    assert!(err.contains("dépasse la capacité du fichier"), "Message attendu : {}", err);
+    assert!(
+        err.contains("dépasse la capacité du fichier"),
+        "Message attendu : {}",
+        err
+    );
 }
 
 #[test]
@@ -349,7 +351,7 @@ fn test_dimension_arithmetic_overflow() {
     data.extend_from_slice(&1u32.to_le_bytes());
     data.extend_from_slice(&u32::MAX.to_le_bytes()); // width astronomique
     data.extend_from_slice(&u32::MAX.to_le_bytes()); // height astronomique
-    data.extend_from_slice(&1u32.to_le_bytes());     // 1 calque
+    data.extend_from_slice(&1u32.to_le_bytes()); // 1 calque
     data.extend_from_slice(&1u32.to_le_bytes());
     data.push(b'A');
     data.push(1);
@@ -362,8 +364,13 @@ fn test_dimension_arithmetic_overflow() {
     data.extend_from_slice(&(comp.len() as u32).to_le_bytes());
     data.extend_from_slice(&comp);
 
-    let err = load_agd(&data).expect_err("Dépassement arithmétique de dimensions doit renvoyer Err");
-    assert!(err.contains("dépassement arithmétique"), "Message attendu : {}", err);
+    let err =
+        load_agd(&data).expect_err("Dépassement arithmétique de dimensions doit renvoyer Err");
+    assert!(
+        err.contains("au-delà de la limite supportée"),
+        "Message attendu : {}",
+        err
+    );
 }
 
 #[test]
@@ -374,7 +381,7 @@ fn test_decompressed_pixel_size_mismatch() {
 
     // Compresser seulement 100 octets
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&vec![0u8; 100]).unwrap();
+    encoder.write_all(&[0u8; 100]).unwrap();
     let comp = encoder.finish().unwrap();
 
     let mut data = Vec::new();
@@ -570,12 +577,16 @@ fn test_gpu_canvas_save_and_load_agd() {
     canvas.layers[1].set_blend_mode(&queue, BlendMode::Multiply);
 
     // Sauvegarder via canvas.save_agd
-    canvas.save_agd(&device, &queue, &test_file).expect("canvas.save_agd réussi");
+    canvas
+        .save_agd(&device, &queue, &test_file)
+        .expect("canvas.save_agd réussi");
     assert!(test_file.exists());
 
     // Créer un nouveau canvas et charger le projet
     let mut reloaded_canvas = canvas::Canvas::new(&device, &queue, 64, 64);
-    reloaded_canvas.load_agd(&device, &queue, &test_file).expect("reloaded_canvas.load_agd réussi");
+    reloaded_canvas
+        .load_agd(&device, &queue, &test_file)
+        .expect("reloaded_canvas.load_agd réussi");
 
     assert_eq!(reloaded_canvas.layers.len(), 2);
     assert_eq!(reloaded_canvas.layers[0].name, "Arrière-plan (Blanc)");
@@ -648,7 +659,8 @@ fn test_read_project_metadata_truncated_header() {
     // Écrire un fichier de moins de 20 octets (12 octets)
     std::fs::write(&test_file, b"AGD1\x01\x00\x00\x00\x10\x00\x00\x00").unwrap();
 
-    let err = read_project_metadata(&test_file).expect_err("En-tête tronqué doit renvoyer une erreur");
+    let err =
+        read_project_metadata(&test_file).expect_err("En-tête tronqué doit renvoyer une erreur");
     assert!(err.contains("trop court"), "Erreur inattendue : {}", err);
 
     let _ = std::fs::remove_file(&test_file);
@@ -662,10 +674,15 @@ fn test_read_project_metadata_corrupted_magic() {
     // 20 octets avec un magic invalide
     let mut header = [0u8; 20];
     header[0..4].copy_from_slice(b"BAD!");
-    std::fs::write(&test_file, &header).unwrap();
+    std::fs::write(&test_file, header).unwrap();
 
-    let err = read_project_metadata(&test_file).expect_err("Magic corrompu doit renvoyer une erreur");
-    assert!(err.contains("Signature invalide"), "Erreur inattendue : {}", err);
+    let err =
+        read_project_metadata(&test_file).expect_err("Magic corrompu doit renvoyer une erreur");
+    assert!(
+        err.contains("Signature invalide"),
+        "Erreur inattendue : {}",
+        err
+    );
 
     let _ = std::fs::remove_file(&test_file);
 }
@@ -673,8 +690,13 @@ fn test_read_project_metadata_corrupted_magic() {
 #[test]
 fn test_read_project_metadata_non_existent_file() {
     let non_existent = std::path::PathBuf::from("unlikely_to_exist_agd_file_987654321.agd");
-    let err = read_project_metadata(&non_existent).expect_err("Fichier inexistant doit renvoyer une erreur");
-    assert!(err.contains("Impossible de lire les métadonnées"), "Erreur inattendue : {}", err);
+    let err = read_project_metadata(&non_existent)
+        .expect_err("Fichier inexistant doit renvoyer une erreur");
+    assert!(
+        err.contains("Impossible de lire les métadonnées"),
+        "Erreur inattendue : {}",
+        err
+    );
 }
 
 #[test]
@@ -688,10 +710,14 @@ fn test_read_project_metadata_unsupported_version() {
     header[8..12].copy_from_slice(&100u32.to_le_bytes());
     header[12..16].copy_from_slice(&100u32.to_le_bytes());
     header[16..20].copy_from_slice(&0u32.to_le_bytes());
-    std::fs::write(&test_file, &header).unwrap();
+    std::fs::write(&test_file, header).unwrap();
 
     let err = read_project_metadata(&test_file).expect_err("Version 2 doit être rejetée");
-    assert!(err.contains("Version non supportée"), "Erreur inattendue : {}", err);
+    assert!(
+        err.contains("Version non supportée"),
+        "Erreur inattendue : {}",
+        err
+    );
 
     let _ = std::fs::remove_file(&test_file);
 }
@@ -707,10 +733,14 @@ fn test_read_project_metadata_zero_dimensions() {
     header[8..12].copy_from_slice(&0u32.to_le_bytes()); // width 0
     header[12..16].copy_from_slice(&100u32.to_le_bytes());
     header[16..20].copy_from_slice(&0u32.to_le_bytes());
-    std::fs::write(&test_file, &header).unwrap();
+    std::fs::write(&test_file, header).unwrap();
 
     let err = read_project_metadata(&test_file).expect_err("Width 0 doit renvoyer une erreur");
-    assert!(err.contains("Dimensions de calque invalides"), "Erreur inattendue : {}", err);
+    assert!(
+        err.contains("Dimensions de calque invalides"),
+        "Erreur inattendue : {}",
+        err
+    );
 
     let _ = std::fs::remove_file(&test_file);
 }
@@ -726,10 +756,15 @@ fn test_read_project_metadata_layer_count_exceeds_capacity() {
     header[8..12].copy_from_slice(&100u32.to_le_bytes());
     header[12..16].copy_from_slice(&100u32.to_le_bytes());
     header[16..20].copy_from_slice(&10_000u32.to_le_bytes()); // 10 000 calques pour 20 octets
-    std::fs::write(&test_file, &header).unwrap();
+    std::fs::write(&test_file, header).unwrap();
 
-    let err = read_project_metadata(&test_file).expect_err("Nombre de calques disproportionné doit échouer");
-    assert!(err.contains("dépasse la capacité du fichier"), "Erreur inattendue : {}", err);
+    let err = read_project_metadata(&test_file)
+        .expect_err("Nombre de calques disproportionné doit échouer");
+    assert!(
+        err.contains("dépasse la capacité du fichier"),
+        "Erreur inattendue : {}",
+        err
+    );
 
     let _ = std::fs::remove_file(&test_file);
 }
@@ -792,9 +827,15 @@ fn test_recent_projects_store_max_capacity_15() {
     assert_eq!(store.projects.len(), 15);
 
     // Le plus récemment ajouté (24) doit être en tête
-    assert_eq!(store.projects[0], std::path::PathBuf::from("project_24.agd"));
+    assert_eq!(
+        store.projects[0],
+        std::path::PathBuf::from("project_24.agd")
+    );
     // Le 15ème plus récent (10) doit être le dernier conservé
-    assert_eq!(store.projects[14], std::path::PathBuf::from("project_10.agd"));
+    assert_eq!(
+        store.projects[14],
+        std::path::PathBuf::from("project_10.agd")
+    );
 
     let _ = std::fs::remove_file(&storage_file);
 }
@@ -810,7 +851,11 @@ fn test_recent_projects_store_save_and_load_roundtrip() {
     let file2 = temp_dir.join(format!("rt_proj2_{}.agd", std::process::id()));
     let file3 = temp_dir.join(format!("rt_proj3_{}.agd", std::process::id()));
 
-    for (f, w, h) in [(&file1, 100u32, 100u32), (&file2, 200u32, 150u32), (&file3, 300u32, 200u32)] {
+    for (f, w, h) in [
+        (&file1, 100u32, 100u32),
+        (&file2, 200u32, 150u32),
+        (&file3, 300u32, 200u32),
+    ] {
         let p = AgdProject {
             width: w,
             height: h,

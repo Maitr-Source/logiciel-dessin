@@ -45,6 +45,11 @@ fn color_distance_norm(c1: [u8; 4], c2: [u8; 4]) -> f32 {
     (dr * dr + dg * dg + db * db + da * da).sqrt() * 0.5
 }
 
+#[inline]
+fn pixel_index(x: u32, y: u32, width: u32) -> usize {
+    (u64::from(y) * u64::from(width) + u64::from(x)) as usize
+}
+
 /// Exécute l'algorithme de remplissage par balayage (Scanline Fill)
 /// Modifie `active_pixels` en place et retourne la zone modifiée (DirtyRect)
 #[allow(clippy::too_many_arguments)]
@@ -63,12 +68,25 @@ pub fn execute_flood_fill(
         return None;
     }
 
-    let total_pixels = (width * height) as usize;
-    if source_pixels.len() < total_pixels * 4 || active_pixels.len() < total_pixels * 4 {
+    if width == 0 || height == 0 || start_x >= width || start_y >= height {
         return None;
     }
 
-    let seed_idx = ((start_y * width + start_x) * 4) as usize;
+    // Calcul en 64 bits puis conversion sûre : `width * height` déborde en u32
+    // dès 65536 x 65536, ce qui doit être rejeté sans paniquer.
+    let pixel_count = u64::from(width) * u64::from(height);
+    let Ok(total_pixels) = usize::try_from(pixel_count) else {
+        return None;
+    };
+    let byte_count = total_pixels.checked_mul(4)?;
+    if source_pixels.len() < byte_count || active_pixels.len() < byte_count {
+        return None;
+    }
+
+    let seed_pixel = u64::from(start_y) * u64::from(width) + u64::from(start_x);
+    let seed_idx = usize::try_from(seed_pixel)
+        .ok()
+        .and_then(|v| v.checked_mul(4))?;
     let target_color = [
         source_pixels[seed_idx],
         source_pixels[seed_idx + 1],
@@ -76,8 +94,9 @@ pub fn execute_flood_fill(
         source_pixels[seed_idx + 3],
     ];
 
-    let mut visited = vec![false; total_pixels];
-    let mut coverage = vec![0.0f32; total_pixels];
+    // Un seul masque d'occupation/couverture remplace les deux tableaux
+    // pleine toile (booléen + f32). La valeur est la couverture quantifiée.
+    let mut mask = vec![0u8; total_pixels];
 
     let mut min_x = start_x;
     let mut max_x = start_x;
@@ -103,15 +122,15 @@ pub fn execute_flood_fill(
         // Étape 1 : expansion vers la gauche
         while x >= 0 {
             let px = x as u32;
-            let p_idx = (uy * width + px) as usize;
+            let p_idx = pixel_index(px, uy, width);
 
-            if visited[p_idx] {
+            if mask[p_idx] != 0 {
                 x -= 1;
                 continue;
             }
 
             // Vérification de la sélection active si présente
-            if selection_mask.is_some_and(|mask| mask[p_idx] == 0) {
+            if selection_mask.is_some_and(|sel| sel[p_idx] == 0) {
                 break;
             }
 
@@ -128,7 +147,6 @@ pub fn execute_flood_fill(
                 break;
             }
 
-            visited[p_idx] = true;
             let cov = if dist <= settings.tolerance {
                 1.0
             } else if settings.feather > 1e-5 {
@@ -138,7 +156,7 @@ pub fn execute_flood_fill(
             };
 
             if cov > 0.0 {
-                coverage[p_idx] = cov;
+                mask[p_idx] = ((cov * 255.0).round() as u8).max(1);
                 filled_any = true;
                 min_x = min_x.min(px);
                 max_x = max_x.max(px);
@@ -155,14 +173,14 @@ pub fn execute_flood_fill(
         // Étape 2 : expansion vers la droite
         while right_bound < width as i32 {
             let px = right_bound as u32;
-            let p_idx = (uy * width + px) as usize;
+            let p_idx = pixel_index(px, uy, width);
 
-            if visited[p_idx] {
+            if mask[p_idx] != 0 {
                 right_bound += 1;
                 continue;
             }
 
-            if selection_mask.is_some_and(|mask| mask[p_idx] == 0) {
+            if selection_mask.is_some_and(|sel| sel[p_idx] == 0) {
                 break;
             }
 
@@ -179,7 +197,6 @@ pub fn execute_flood_fill(
                 break;
             }
 
-            visited[p_idx] = true;
             let cov = if dist <= settings.tolerance {
                 1.0
             } else if settings.feather > 1e-5 {
@@ -189,7 +206,7 @@ pub fn execute_flood_fill(
             };
 
             if cov > 0.0 {
-                coverage[p_idx] = cov;
+                mask[p_idx] = ((cov * 255.0).round() as u8).max(1);
                 filled_any = true;
                 min_x = min_x.min(px);
                 max_x = max_x.max(px);
@@ -220,50 +237,64 @@ pub fn execute_flood_fill(
         return None;
     }
 
-    // Étape 4 : Dilatation morphologique (Expansion) pour combler les bordures sous le trait
-    let final_coverage = if settings.expansion > 0 {
-        let mut expanded = coverage.clone();
-        let exp = settings.expansion as i32;
+    // Étape 4 : dilatation séparable (horizontale puis verticale). Le coût est
+    // O(aire × rayon) au lieu de O(aire × rayon²), avec deux petits tampons
+    // limités à la boîte englobante au lieu d'une copie pleine toile.
+    let expansion = settings.expansion.min(5);
+    if expansion > 0 {
+        let radius = expansion as usize;
+        let src_x0 = min_x;
+        let src_y0 = min_y;
+        let src_x1 = max_x;
+        let src_y1 = max_y;
+        min_x = src_x0.saturating_sub(expansion);
+        max_x = src_x1.saturating_add(expansion).min(width - 1);
+        min_y = src_y0.saturating_sub(expansion);
+        max_y = src_y1.saturating_add(expansion).min(height - 1);
 
-        for y in min_y as i32..=max_y as i32 {
-            for x in min_x as i32..=max_x as i32 {
-                let idx = (y as u32 * width + x as u32) as usize;
-                let c = coverage[idx];
-                if c > 0.05 {
-                    // Dilate vers le voisinage de rayon `exp`
-                    for dy in -exp..=exp {
-                        let ny = y + dy;
-                        if ny < 0 || ny >= height as i32 {
-                            continue;
-                        }
-                        for dx in -exp..=exp {
-                            let nx = x + dx;
-                            if nx < 0 || nx >= width as i32 {
-                                continue;
-                            }
-                            let n_idx = (ny as u32 * width + nx as u32) as usize;
-                            if selection_mask.is_some_and(|mask| mask[n_idx] == 0) {
-                                continue;
-                            }
-                            if c > expanded[n_idx] {
-                                expanded[n_idx] = c;
-                            }
-                        }
-                    }
+        let row_len = (max_x - min_x + 1) as usize;
+        let mut row_buf = vec![0u8; row_len];
+        for y in src_y0..=src_y1 {
+            for x in min_x..=max_x {
+                let x0 = x.saturating_sub(expansion).max(min_x);
+                let x1 = x.saturating_add(expansion).min(max_x);
+                let mut best = 0u8;
+                for nx in x0..=x1 {
+                    best = best.max(mask[pixel_index(nx, y, width)]);
                 }
+                row_buf[(x - min_x) as usize] = best;
+            }
+            for x in min_x..=max_x {
+                let idx = pixel_index(x, y, width);
+                let allowed = selection_mask.is_none_or(|sel| sel[idx] != 0);
+                mask[idx] = if allowed {
+                    row_buf[(x - min_x) as usize]
+                } else {
+                    0
+                };
             }
         }
 
-        // Élargissement de la boîte englobante
-        min_x = min_x.saturating_sub(settings.expansion);
-        max_x = (max_x + settings.expansion).min(width.saturating_sub(1));
-        min_y = min_y.saturating_sub(settings.expansion);
-        max_y = (max_y + settings.expansion).min(height.saturating_sub(1));
-
-        expanded
-    } else {
-        coverage
-    };
+        let col_len = (max_y - min_y + 1) as usize;
+        let mut col_buf = vec![0u8; col_len];
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                col_buf[(y - min_y) as usize] = mask[pixel_index(x, y, width)];
+            }
+            for y in min_y..=max_y {
+                let y0 = y.saturating_sub(expansion).max(min_y);
+                let y1 = y.saturating_add(expansion).min(max_y);
+                let mut best = 0u8;
+                for ny in y0..=y1 {
+                    best = best.max(col_buf[(ny - min_y) as usize]);
+                }
+                let idx = pixel_index(x, y, width);
+                let allowed = selection_mask.is_none_or(|sel| sel[idx] != 0);
+                mask[idx] = if allowed { best } else { 0 };
+            }
+        }
+        debug_assert!(radius <= 5);
+    }
 
     // Étape 5 : Application de la couleur sur `active_pixels` avec composition alpha
     let src_r = fill_color[0];
@@ -273,8 +304,8 @@ pub fn execute_flood_fill(
 
     for y in min_y..=max_y {
         for x in min_x..=max_x {
-            let p_idx = (y * width + x) as usize;
-            let cov = final_coverage[p_idx];
+            let p_idx = pixel_index(x, y, width);
+            let cov = mask[p_idx] as f32 / 255.0;
             if cov <= 0.001 {
                 continue;
             }
@@ -302,7 +333,12 @@ pub fn execute_flood_fill(
         }
     }
 
-    Some(DirtyRect::new(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    Some(DirtyRect::new(
+        min_x,
+        min_y,
+        max_x - min_x + 1,
+        max_y - min_y + 1,
+    ))
 }
 
 #[cfg(test)]
@@ -395,7 +431,7 @@ mod tests {
         assert_eq!(d.width, 4); // Ne doit pas traverser la colonne 4 !
 
         // Vérifie qu'à droite de la bordure (x=5), les pixels sont restés transparents
-        let right_idx = ((1 * w + 5) * 4) as usize;
+        let right_idx = ((w + 5) * 4) as usize;
         assert_eq!(canvas[right_idx + 3], 0);
     }
 
@@ -434,5 +470,39 @@ mod tests {
         );
 
         assert!(dirty.is_some());
+    }
+
+    #[test]
+    fn test_expansion_near_interior_seed_does_not_underflow() {
+        let w = 12u32;
+        let h = 12u32;
+        let mut canvas = vec![255u8; (w * h * 4) as usize];
+        canvas[((6 * w + 6) * 4) as usize] = 0;
+        let source = canvas.clone();
+        let settings = FloodFillSettings {
+            tolerance: 0.05,
+            feather: 0.0,
+            expansion: 3,
+            opacity: 1.0,
+            sample_all_layers: false,
+        };
+
+        let dirty = execute_flood_fill(
+            w,
+            h,
+            6,
+            6,
+            &source,
+            &mut canvas,
+            [1.0, 0.0, 0.0, 1.0],
+            &settings,
+            None,
+        );
+        let dirty = dirty.expect("Remplissage avec expansion valide");
+
+        assert_eq!(dirty.x, 3);
+        assert_eq!(dirty.y, 3);
+        assert_eq!(dirty.width, 7);
+        assert_eq!(dirty.height, 7);
     }
 }

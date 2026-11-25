@@ -61,22 +61,73 @@ pub fn rgb_to_hsv(r: f32, g: f32, b: f32) -> [f32; 3] {
     [h, s, v]
 }
 
-/// Computes Euclidean color distance Delta-E in RGB color space
+/// Décode un canal sRGB normalisé [0, 1] vers la lumière linéaire.
+///
+/// Les couleurs de l'application sont stockées en `Rgba8Unorm` : les niveaux
+/// 8 bits sont traités comme des valeurs sRGB encodées. La fusion GPU
+/// (`crate::blend`) travaille volontairement sur ces valeurs brutes pour
+/// préserver la compatibilité du format `.agd`; une conversion explicite
+/// n'est appliquée ici que pour le calcul perceptuel CIE Lab.
+fn srgb_to_linear(channel: f32) -> f32 {
+    let c = channel.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Convertit un RGB sRGB normalisé en XYZ (illuminant D65).
+fn rgb_to_xyz_d65(rgb: [f32; 3]) -> [f32; 3] {
+    let r = srgb_to_linear(rgb[0]);
+    let g = srgb_to_linear(rgb[1]);
+    let b = srgb_to_linear(rgb[2]);
+    [
+        r * 0.4124564 + g * 0.3575761 + b * 0.1804375,
+        r * 0.2126729 + g * 0.7151522 + b * 0.0721750,
+        r * 0.0193339 + g * 0.119192 + b * 0.9503041,
+    ]
+}
+
+/// Convertit XYZ D65 en CIE Lab (D65 : Xn = 0.95047, Yn = 1, Zn = 1.08883).
+fn xyz_to_lab_d65(xyz: [f32; 3]) -> [f32; 3] {
+    const EPSILON: f32 = 216.0 / 24389.0;
+    const KAPPA: f32 = 24389.0 / 27.0;
+
+    fn lab_f(t: f32) -> f32 {
+        if t > EPSILON {
+            t.powf(1.0 / 3.0)
+        } else {
+            (KAPPA * t + 16.0) / 116.0
+        }
+    }
+
+    let fx = lab_f(xyz[0] / 0.95047);
+    let fy = lab_f(xyz[1]);
+    let fz = lab_f(xyz[2] / 1.08883);
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// Distance perceptuelle CIE76 (Delta-E) entre deux couleurs sRGB normalisées.
+///
+/// Le noir pur et le blanc pur donnent 100, une couleur identique à elle-même donne 0.
+pub fn delta_e_cie76(c1: [f32; 3], c2: [f32; 3]) -> f32 {
+    let lab1 = xyz_to_lab_d65(rgb_to_xyz_d65(c1));
+    let lab2 = xyz_to_lab_d65(rgb_to_xyz_d65(c2));
+    let dl = lab1[0] - lab2[0];
+    let da = lab1[1] - lab2[1];
+    let db = lab1[2] - lab2[2];
+    (dl * dl + da * da + db * db).sqrt()
+}
+
+/// Ancien alias de [`delta_e_cie76`] : la distance euclidienne RGB n'était pas perceptuelle.
+#[deprecated(note = "utiliser delta_e_cie76 (Lab D65, Delta-E76)")]
 pub fn delta_e_rgb(c1: [f32; 3], c2: [f32; 3]) -> f32 {
-    let dr = c1[0] - c2[0];
-    let dg = c1[1] - c2[1];
-    let db = c1[2] - c2[2];
-    (dr * dr + dg * dg + db * db).sqrt()
+    delta_e_cie76(c1, c2)
 }
 
 /// Samples a pixel from RGBA8 canvas byte buffer with boundary clamping
-pub fn sample_pixel(
-    canvas_pixels: &[u8],
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-) -> [f32; 3] {
+pub fn sample_pixel(canvas_pixels: &[u8], width: u32, height: u32, x: i32, y: i32) -> [f32; 3] {
     if canvas_pixels.is_empty()
         || width == 0
         || height == 0
@@ -152,7 +203,7 @@ impl DynamicPalette {
         if let Some(pos) = self
             .colors
             .iter()
-            .position(|&c| delta_e_rgb(c, color) < self.delta_e_threshold)
+            .position(|&c| delta_e_cie76(c, color) < self.delta_e_threshold)
         {
             // Deduplicate: promote existing color to front
             self.colors.remove(pos);
@@ -206,23 +257,24 @@ pub fn hsv_color_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3], size: f32) -> egu
 
     // Inscribed center square half-width
     let square_half = r_inner * 0.65;
-    let square_rect = egui::Rect::from_center_size(center, egui::vec2(square_half * 2.0, square_half * 2.0));
+    let square_rect =
+        egui::Rect::from_center_size(center, egui::vec2(square_half * 2.0, square_half * 2.0));
 
     let drag_id = response.id.with("hsv_drag_mode");
 
     // Handle user interaction
-    if response.drag_started() || (response.clicked() && !response.dragged()) {
-        if let Some(pointer_pos) = response.interact_pointer_pos() {
-            let delta = pointer_pos - center;
-            let dist = delta.length();
+    if (response.drag_started() || (response.clicked() && !response.dragged()))
+        && let Some(pointer_pos) = response.interact_pointer_pos()
+    {
+        let delta = pointer_pos - center;
+        let dist = delta.length();
 
-            let mode = if dist >= r_inner - 3.0 {
-                HsvDragMode::HueRing
-            } else {
-                HsvDragMode::SvSquare
-            };
-            ui.data_mut(|d| d.insert_temp(drag_id, mode));
-        }
+        let mode = if dist >= r_inner - 3.0 {
+            HsvDragMode::HueRing
+        } else {
+            HsvDragMode::SvSquare
+        };
+        ui.data_mut(|d| d.insert_temp(drag_id, mode));
     }
 
     if response.drag_stopped() {
@@ -233,38 +285,39 @@ pub fn hsv_color_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3], size: f32) -> egu
 
     let active_mode: Option<HsvDragMode> = ui.data(|d| d.get_temp(drag_id));
 
-    if response.dragged() || response.clicked() {
-        if let Some(pointer_pos) = response.interact_pointer_pos() {
-            let mode = active_mode.unwrap_or_else(|| {
-                let delta = pointer_pos - center;
-                if delta.length() >= r_inner - 3.0 {
-                    HsvDragMode::HueRing
-                } else {
-                    HsvDragMode::SvSquare
-                }
-            });
+    if (response.dragged() || response.clicked())
+        && let Some(pointer_pos) = response.interact_pointer_pos()
+    {
+        let mode = active_mode.unwrap_or_else(|| {
+            let delta = pointer_pos - center;
+            if delta.length() >= r_inner - 3.0 {
+                HsvDragMode::HueRing
+            } else {
+                HsvDragMode::SvSquare
+            }
+        });
 
-            match mode {
-                HsvDragMode::HueRing => {
-                    let delta = pointer_pos - center;
-                    let mut angle = delta.y.atan2(delta.x);
-                    if angle < 0.0 {
-                        angle += std::f32::consts::TAU;
-                    }
-                    let deg = angle.to_degrees() % 360.0;
-                    if (hsv[0] - deg).abs() > 0.01 {
-                        hsv[0] = deg;
-                        response.mark_changed();
-                    }
+        match mode {
+            HsvDragMode::HueRing => {
+                let delta = pointer_pos - center;
+                let mut angle = delta.y.atan2(delta.x);
+                if angle < 0.0 {
+                    angle += std::f32::consts::TAU;
                 }
-                HsvDragMode::SvSquare => {
-                    let s = ((pointer_pos.x - square_rect.min.x) / square_rect.width()).clamp(0.0, 1.0);
-                    let v = (1.0 - (pointer_pos.y - square_rect.min.y) / square_rect.height()).clamp(0.0, 1.0);
-                    if (hsv[1] - s).abs() > 0.001 || (hsv[2] - v).abs() > 0.001 {
-                        hsv[1] = s;
-                        hsv[2] = v;
-                        response.mark_changed();
-                    }
+                let deg = angle.to_degrees() % 360.0;
+                if (hsv[0] - deg).abs() > 0.01 {
+                    hsv[0] = deg;
+                    response.mark_changed();
+                }
+            }
+            HsvDragMode::SvSquare => {
+                let s = ((pointer_pos.x - square_rect.min.x) / square_rect.width()).clamp(0.0, 1.0);
+                let v = (1.0 - (pointer_pos.y - square_rect.min.y) / square_rect.height())
+                    .clamp(0.0, 1.0);
+                if (hsv[1] - s).abs() > 0.001 || (hsv[2] - v).abs() > 0.001 {
+                    hsv[1] = s;
+                    hsv[2] = v;
+                    response.mark_changed();
                 }
             }
         }
@@ -309,10 +362,26 @@ pub fn hsv_color_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3], size: f32) -> egu
             let p_in1 = center + egui::vec2(cos1 * r_inner, sin1 * r_inner);
 
             let base_idx = ring_mesh.vertices.len() as u32;
-            ring_mesh.vertices.push(egui::epaint::Vertex { pos: p_in0, uv: egui::epaint::WHITE_UV, color: c0 });
-            ring_mesh.vertices.push(egui::epaint::Vertex { pos: p_out0, uv: egui::epaint::WHITE_UV, color: c0 });
-            ring_mesh.vertices.push(egui::epaint::Vertex { pos: p_out1, uv: egui::epaint::WHITE_UV, color: c1 });
-            ring_mesh.vertices.push(egui::epaint::Vertex { pos: p_in1, uv: egui::epaint::WHITE_UV, color: c1 });
+            ring_mesh.vertices.push(egui::epaint::Vertex {
+                pos: p_in0,
+                uv: egui::epaint::WHITE_UV,
+                color: c0,
+            });
+            ring_mesh.vertices.push(egui::epaint::Vertex {
+                pos: p_out0,
+                uv: egui::epaint::WHITE_UV,
+                color: c0,
+            });
+            ring_mesh.vertices.push(egui::epaint::Vertex {
+                pos: p_out1,
+                uv: egui::epaint::WHITE_UV,
+                color: c1,
+            });
+            ring_mesh.vertices.push(egui::epaint::Vertex {
+                pos: p_in1,
+                uv: egui::epaint::WHITE_UV,
+                color: c1,
+            });
 
             ring_mesh.indices.push(base_idx);
             ring_mesh.indices.push(base_idx + 1);
@@ -326,14 +395,27 @@ pub fn hsv_color_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3], size: f32) -> egu
         painter.add(egui::Shape::mesh(ring_mesh));
 
         // Outer and inner borders for crisp separation
-        painter.circle_stroke(center, r_outer, egui::Stroke::new(1.0, egui::Color32::from_gray(60)));
-        painter.circle_stroke(center, r_inner, egui::Stroke::new(1.0, egui::Color32::from_gray(60)));
+        painter.circle_stroke(
+            center,
+            r_outer,
+            egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
+        );
+        painter.circle_stroke(
+            center,
+            r_inner,
+            egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
+        );
 
         // Hue indicator notch on ring
         let cur_hue_rad = hsv[0].to_radians();
-        let hue_indicator_pos = center + egui::vec2(cur_hue_rad.cos() * r_mid, cur_hue_rad.sin() * r_mid);
+        let hue_indicator_pos =
+            center + egui::vec2(cur_hue_rad.cos() * r_mid, cur_hue_rad.sin() * r_mid);
         painter.circle_filled(hue_indicator_pos, 4.5, egui::Color32::WHITE);
-        painter.circle_stroke(hue_indicator_pos, 4.5, egui::Stroke::new(1.5, egui::Color32::BLACK));
+        painter.circle_stroke(
+            hue_indicator_pos,
+            4.5,
+            egui::Stroke::new(1.5, egui::Color32::BLACK),
+        );
 
         // 2. Draw inner Saturation / Value square via bilinear mesh
         let grid_steps = 12;
@@ -357,10 +439,26 @@ pub fn hsv_color_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3], size: f32) -> egu
                 let c_bl = hsv_to_rgb(cur_hue, u0, v_bot);
                 let c_br = hsv_to_rgb(cur_hue, u1, v_bot);
 
-                let col_tl = egui::Color32::from_rgb((c_tl[0] * 255.0) as u8, (c_tl[1] * 255.0) as u8, (c_tl[2] * 255.0) as u8);
-                let col_tr = egui::Color32::from_rgb((c_tr[0] * 255.0) as u8, (c_tr[1] * 255.0) as u8, (c_tr[2] * 255.0) as u8);
-                let col_bl = egui::Color32::from_rgb((c_bl[0] * 255.0) as u8, (c_bl[1] * 255.0) as u8, (c_bl[2] * 255.0) as u8);
-                let col_br = egui::Color32::from_rgb((c_br[0] * 255.0) as u8, (c_br[1] * 255.0) as u8, (c_br[2] * 255.0) as u8);
+                let col_tl = egui::Color32::from_rgb(
+                    (c_tl[0] * 255.0) as u8,
+                    (c_tl[1] * 255.0) as u8,
+                    (c_tl[2] * 255.0) as u8,
+                );
+                let col_tr = egui::Color32::from_rgb(
+                    (c_tr[0] * 255.0) as u8,
+                    (c_tr[1] * 255.0) as u8,
+                    (c_tr[2] * 255.0) as u8,
+                );
+                let col_bl = egui::Color32::from_rgb(
+                    (c_bl[0] * 255.0) as u8,
+                    (c_bl[1] * 255.0) as u8,
+                    (c_bl[2] * 255.0) as u8,
+                );
+                let col_br = egui::Color32::from_rgb(
+                    (c_br[0] * 255.0) as u8,
+                    (c_br[1] * 255.0) as u8,
+                    (c_br[2] * 255.0) as u8,
+                );
 
                 let p_tl = egui::pos2(x_min + u0 * w, y_min + (1.0 - v_top) * h);
                 let p_tr = egui::pos2(x_min + u1 * w, y_min + (1.0 - v_top) * h);
@@ -368,10 +466,26 @@ pub fn hsv_color_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3], size: f32) -> egu
                 let p_br = egui::pos2(x_min + u1 * w, y_min + (1.0 - v_bot) * h);
 
                 let base = square_mesh.vertices.len() as u32;
-                square_mesh.vertices.push(egui::epaint::Vertex { pos: p_tl, uv: egui::epaint::WHITE_UV, color: col_tl });
-                square_mesh.vertices.push(egui::epaint::Vertex { pos: p_tr, uv: egui::epaint::WHITE_UV, color: col_tr });
-                square_mesh.vertices.push(egui::epaint::Vertex { pos: p_br, uv: egui::epaint::WHITE_UV, color: col_br });
-                square_mesh.vertices.push(egui::epaint::Vertex { pos: p_bl, uv: egui::epaint::WHITE_UV, color: col_bl });
+                square_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: p_tl,
+                    uv: egui::epaint::WHITE_UV,
+                    color: col_tl,
+                });
+                square_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: p_tr,
+                    uv: egui::epaint::WHITE_UV,
+                    color: col_tr,
+                });
+                square_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: p_br,
+                    uv: egui::epaint::WHITE_UV,
+                    color: col_br,
+                });
+                square_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: p_bl,
+                    uv: egui::epaint::WHITE_UV,
+                    color: col_bl,
+                });
 
                 square_mesh.indices.push(base);
                 square_mesh.indices.push(base + 1);
@@ -384,7 +498,12 @@ pub fn hsv_color_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3], size: f32) -> egu
         }
 
         painter.add(egui::Shape::mesh(square_mesh));
-        painter.rect_stroke(square_rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)), egui::StrokeKind::Middle);
+        painter.rect_stroke(
+            square_rect,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+            egui::StrokeKind::Middle,
+        );
 
         // SV indicator inside square
         let sv_pos = egui::pos2(

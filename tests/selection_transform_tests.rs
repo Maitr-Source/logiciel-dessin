@@ -4,38 +4,13 @@
 
 #![allow(dead_code, unused_imports)]
 
-#[path = "../src/brush.rs"]
-mod brush;
-
-#[path = "../src/layer.rs"]
-mod layer;
-
-#[path = "../src/project.rs"]
-mod project;
-
-#[path = "../src/color.rs"]
-pub mod color;
-
-#[path = "../src/selection.rs"]
-pub mod selection;
-
-#[path = "../src/transform.rs"]
-pub mod transform;
-
-#[path = "../src/canvas.rs"]
-mod canvas;
-
-#[path = "../src/app.rs"]
-mod app;
-
-#[path = "../src/logo.rs"]
-pub mod logo;
+use logiciel_dessin::{app, brush, canvas, color, layer, logo, project, selection, transform};
 
 mod common;
 
+use canvas::Canvas;
 use selection::*;
 use transform::*;
-use canvas::Canvas;
 
 #[test]
 fn test_rasterize_rectangle_replace_mode() {
@@ -43,7 +18,13 @@ fn test_rasterize_rectangle_replace_mode() {
     let h = 100;
     let mut mask = vec![0u8; w * h];
 
-    let has_sel = rasterize_rectangle(w as u32, h as u32, [10.0, 10.0, 20.0, 20.0], SelectionMode::Replace, &mut mask);
+    let has_sel = rasterize_rectangle(
+        w as u32,
+        h as u32,
+        [10.0, 10.0, 20.0, 20.0],
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(has_sel);
 
     // Pixel (15, 15) must be 255
@@ -64,10 +45,22 @@ fn test_rasterize_rectangle_boolean_modes() {
     let mut mask = vec![0u8; w * h];
 
     // 1. Initial rect: [10, 10, 20, 20] -> covers x in [10..30], y in [10..30]
-    rasterize_rectangle(w as u32, h as u32, [10.0, 10.0, 20.0, 20.0], SelectionMode::Replace, &mut mask);
+    rasterize_rectangle(
+        w as u32,
+        h as u32,
+        [10.0, 10.0, 20.0, 20.0],
+        SelectionMode::Replace,
+        &mut mask,
+    );
 
     // 2. Add rect: [20, 10, 20, 20] -> covers x in [20..40], y in [10..30]
-    rasterize_rectangle(w as u32, h as u32, [20.0, 10.0, 20.0, 20.0], SelectionMode::Add, &mut mask);
+    rasterize_rectangle(
+        w as u32,
+        h as u32,
+        [20.0, 10.0, 20.0, 20.0],
+        SelectionMode::Add,
+        &mut mask,
+    );
 
     let bounds = compute_selection_bounds(&mask, w as u32, h as u32);
     assert_eq!(bounds, Some([10, 10, 30, 20]));
@@ -75,7 +68,13 @@ fn test_rasterize_rectangle_boolean_modes() {
     assert_eq!(mask[15 * w + 35], 255);
 
     // 3. Subtract rect: [10, 10, 10, 20] -> removes x in [10..20]
-    rasterize_rectangle(w as u32, h as u32, [10.0, 10.0, 10.0, 20.0], SelectionMode::Subtract, &mut mask);
+    rasterize_rectangle(
+        w as u32,
+        h as u32,
+        [10.0, 10.0, 10.0, 20.0],
+        SelectionMode::Subtract,
+        &mut mask,
+    );
     let bounds_after = compute_selection_bounds(&mask, w as u32, h as u32);
     assert_eq!(bounds_after, Some([20, 10, 20, 20]));
     assert_eq!(mask[15 * w + 15], 0);
@@ -134,13 +133,16 @@ fn test_transform_session_corners_and_hit_test() {
 
     // Test corners (hw=30, hh=20)
     let corners = session.get_corners();
-    assert_eq!(corners[0], [70.0, 80.0]);   // Top-Left
-    assert_eq!(corners[1], [130.0, 80.0]);  // Top-Right
+    assert_eq!(corners[0], [70.0, 80.0]); // Top-Left
+    assert_eq!(corners[1], [130.0, 80.0]); // Top-Right
     assert_eq!(corners[2], [130.0, 120.0]); // Bottom-Right
-    assert_eq!(corners[3], [70.0, 120.0]);  // Bottom-Left
+    assert_eq!(corners[3], [70.0, 120.0]); // Bottom-Left
 
     // Hit test inside -> Translate
-    assert_eq!(session.hit_test([100.0, 100.0], 8.0), GizmoHandle::Translate);
+    assert_eq!(
+        session.hit_test([100.0, 100.0], 8.0),
+        GizmoHandle::Translate
+    );
 
     // Hit test top-left corner
     assert_eq!(session.hit_test([71.0, 81.0], 8.0), GizmoHandle::TopLeft);
@@ -181,23 +183,50 @@ fn test_lasso_degenerate_point_counts() {
     // 0 points: should return false and clear mask in Replace mode
     let res0 = rasterize_lasso(w as u32, h as u32, &[], SelectionMode::Replace, &mut mask);
     assert!(!res0, "0 points should return false");
-    assert!(mask.iter().all(|&b| b == 0), "0 points in Replace mode must clear mask");
+    assert!(
+        mask.iter().all(|&b| b == 0),
+        "0 points in Replace mode must clear mask"
+    );
 
     // 1 point: should return false and clear mask in Replace mode
     mask.fill(255);
-    let res1 = rasterize_lasso(w as u32, h as u32, &[[25.0, 25.0]], SelectionMode::Replace, &mut mask);
+    let res1 = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &[[25.0, 25.0]],
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(!res1, "1 point should return false");
-    assert!(mask.iter().all(|&b| b == 0), "1 point in Replace mode must clear mask");
+    assert!(
+        mask.iter().all(|&b| b == 0),
+        "1 point in Replace mode must clear mask"
+    );
 
     // 2 points: should return false and clear mask in Replace mode
     mask.fill(255);
-    let res2 = rasterize_lasso(w as u32, h as u32, &[[10.0, 10.0], [40.0, 40.0]], SelectionMode::Replace, &mut mask);
+    let res2 = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &[[10.0, 10.0], [40.0, 40.0]],
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(!res2, "2 points should return false");
-    assert!(mask.iter().all(|&b| b == 0), "2 points in Replace mode must clear mask");
+    assert!(
+        mask.iter().all(|&b| b == 0),
+        "2 points in Replace mode must clear mask"
+    );
 
     // In Add mode with existing mask: degenerate input returns false and does not clear mask
     mask.fill(128);
-    let res_add = rasterize_lasso(w as u32, h as u32, &[[10.0, 10.0]], SelectionMode::Add, &mut mask);
+    let res_add = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &[[10.0, 10.0]],
+        SelectionMode::Add,
+        &mut mask,
+    );
     assert!(!res_add);
     assert_eq!(mask[0], 128);
 }
@@ -210,23 +239,50 @@ fn test_lasso_collinear_zero_area() {
 
     // Horizontal line (0-height / 0-area)
     let h_pts = vec![[10.0, 30.0], [50.0, 30.0], [90.0, 30.0]];
-    let res_h = rasterize_lasso(w as u32, h as u32, &h_pts, SelectionMode::Replace, &mut mask);
+    let res_h = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &h_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(!res_h, "Horizontal collinear points should return false");
-    assert!(mask.iter().all(|&b| b == 0), "Mask must be cleared on horizontal collinear polygon");
+    assert!(
+        mask.iter().all(|&b| b == 0),
+        "Mask must be cleared on horizontal collinear polygon"
+    );
 
     // Vertical line (0-width / 0-area)
     mask.fill(255);
     let v_pts = vec![[40.0, 10.0], [40.0, 50.0], [40.0, 90.0]];
-    let res_v = rasterize_lasso(w as u32, h as u32, &v_pts, SelectionMode::Replace, &mut mask);
+    let res_v = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &v_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(!res_v, "Vertical collinear points should return false");
-    assert!(mask.iter().all(|&b| b == 0), "Mask must be cleared on vertical collinear polygon");
+    assert!(
+        mask.iter().all(|&b| b == 0),
+        "Mask must be cleared on vertical collinear polygon"
+    );
 
     // Diagonal line (0-area)
     mask.fill(255);
     let d_pts = vec![[10.0, 10.0], [30.0, 30.0], [70.0, 70.0]];
-    let res_d = rasterize_lasso(w as u32, h as u32, &d_pts, SelectionMode::Replace, &mut mask);
+    let res_d = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &d_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(!res_d, "Diagonal collinear points should return false");
-    assert!(mask.iter().all(|&b| b == 0), "Mask must be cleared on diagonal collinear polygon");
+    assert!(
+        mask.iter().all(|&b| b == 0),
+        "Mask must be cleared on diagonal collinear polygon"
+    );
 }
 
 #[test]
@@ -237,22 +293,46 @@ fn test_lasso_extreme_out_of_bounds() {
 
     // 1. Completely negative coords (above & left of canvas)
     let neg_pts = vec![[-500.0, -500.0], [-100.0, -500.0], [-300.0, -100.0]];
-    let res_neg = rasterize_lasso(w as u32, h as u32, &neg_pts, SelectionMode::Replace, &mut mask);
-    assert!(!res_neg, "Completely negative coordinates should return false");
+    let res_neg = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &neg_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
+    assert!(
+        !res_neg,
+        "Completely negative coordinates should return false"
+    );
     assert!(mask.iter().all(|&b| b == 0));
 
     // 2. Far beyond canvas (> 10000)
     mask.fill(255);
     let far_pts = vec![[12000.0, 15000.0], [16000.0, 15000.0], [14000.0, 19000.0]];
-    let res_far = rasterize_lasso(w as u32, h as u32, &far_pts, SelectionMode::Replace, &mut mask);
+    let res_far = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &far_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(!res_far, "Coordinates > 10000 should return false");
     assert!(mask.iter().all(|&b| b == 0));
 
     // 3. Partially out-of-bounds polygon (crossing top-left into canvas)
     mask.fill(0);
     let overlap_pts = vec![[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]];
-    let res_overlap = rasterize_lasso(w as u32, h as u32, &overlap_pts, SelectionMode::Replace, &mut mask);
-    assert!(res_overlap, "Partially overlapping polygon should select pixels");
+    let res_overlap = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &overlap_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
+    assert!(
+        res_overlap,
+        "Partially overlapping polygon should select pixels"
+    );
     // Pixel (25, 25) is inside the intersection [0..50, 0..50]
     assert_eq!(mask[25 * w + 25], 255);
     // Pixel (75, 75) is outside
@@ -266,7 +346,13 @@ fn test_lasso_extreme_out_of_bounds() {
         [20000.0, 20000.0],
         [-10000.0, 20000.0],
     ];
-    let res_giant = rasterize_lasso(w as u32, h as u32, &giant_pts, SelectionMode::Replace, &mut mask);
+    let res_giant = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &giant_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(res_giant, "Giant enclosing polygon should succeed");
     // All canvas pixels should be selected
     assert!(mask.iter().all(|&b| b == 255));
@@ -280,27 +366,50 @@ fn test_lasso_non_finite_inputs() {
 
     // Polygon containing NaN coords reducing finite points < 3
     let nan_pts = vec![[f32::NAN, 10.0], [40.0, 10.0], [f32::NAN, 40.0]];
-    let res_nan = rasterize_lasso(w as u32, h as u32, &nan_pts, SelectionMode::Replace, &mut mask);
+    let res_nan = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &nan_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
     assert!(!res_nan, "Polygon with < 3 finite points must return false");
     assert!(mask.iter().all(|&b| b == 0));
 
     // Polygon containing Infinity coords reducing finite points < 3
     mask.fill(255);
-    let inf_pts = vec![[f32::INFINITY, 10.0], [40.0, f32::NEG_INFINITY], [20.0, 30.0]];
-    let res_inf = rasterize_lasso(w as u32, h as u32, &inf_pts, SelectionMode::Replace, &mut mask);
-    assert!(!res_inf, "Polygon with Infinity must return false when < 3 finite points remain");
+    let inf_pts = vec![
+        [f32::INFINITY, 10.0],
+        [40.0, f32::NEG_INFINITY],
+        [20.0, 30.0],
+    ];
+    let res_inf = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &inf_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
+    assert!(
+        !res_inf,
+        "Polygon with Infinity must return false when < 3 finite points remain"
+    );
     assert!(mask.iter().all(|&b| b == 0));
 
     // Polygon with 4 points where 1 is NaN, leaving 3 valid triangle points
     mask.fill(0);
-    let mixed_pts = vec![
-        [10.0, 10.0],
-        [f32::NAN, 99.0],
-        [70.0, 10.0],
-        [40.0, 70.0],
-    ];
-    let res_mixed = rasterize_lasso(w as u32, h as u32, &mixed_pts, SelectionMode::Replace, &mut mask);
-    assert!(res_mixed, "Polygon with 3 remaining finite points should rasterize");
+    let mixed_pts = vec![[10.0, 10.0], [f32::NAN, 99.0], [70.0, 10.0], [40.0, 70.0]];
+    let res_mixed = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &mixed_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
+    assert!(
+        res_mixed,
+        "Polygon with 3 remaining finite points should rasterize"
+    );
     // Centroid of (10,10), (70,10), (40,70) is (40, 30)
     assert_eq!(mask[30 * w + 40], 255);
 }
@@ -312,14 +421,18 @@ fn test_lasso_self_intersecting_bowtie() {
     let mut mask = vec![0u8; w * h];
 
     // Bowtie (hourglass): vertices (10, 10), (90, 90), (10, 90), (90, 10)
-    let bowtie_pts = vec![
-        [10.0, 10.0],
-        [90.0, 90.0],
-        [10.0, 90.0],
-        [90.0, 10.0],
-    ];
-    let res = rasterize_lasso(w as u32, h as u32, &bowtie_pts, SelectionMode::Replace, &mut mask);
-    assert!(res, "Bowtie self-intersecting polygon should rasterize without panicking");
+    let bowtie_pts = vec![[10.0, 10.0], [90.0, 90.0], [10.0, 90.0], [90.0, 10.0]];
+    let res = rasterize_lasso(
+        w as u32,
+        h as u32,
+        &bowtie_pts,
+        SelectionMode::Replace,
+        &mut mask,
+    );
+    assert!(
+        res,
+        "Bowtie self-intersecting polygon should rasterize without panicking"
+    );
 
     // In a bowtie polygon, top and bottom lobes are filled
     // Top lobe point (50, 20) should be inside
@@ -347,14 +460,50 @@ fn test_buffer_length_mismatch_protection() {
 
     // 3. Zero dimensions
     let mut normal_mask = vec![0u8; 1000];
-    assert!(!rasterize_lasso(0, 100, &pts, SelectionMode::Replace, &mut normal_mask));
-    assert!(!rasterize_lasso(100, 0, &pts, SelectionMode::Replace, &mut normal_mask));
-    assert!(!rasterize_lasso(0, 0, &pts, SelectionMode::Replace, &mut normal_mask));
+    assert!(!rasterize_lasso(
+        0,
+        100,
+        &pts,
+        SelectionMode::Replace,
+        &mut normal_mask
+    ));
+    assert!(!rasterize_lasso(
+        100,
+        0,
+        &pts,
+        SelectionMode::Replace,
+        &mut normal_mask
+    ));
+    assert!(!rasterize_lasso(
+        0,
+        0,
+        &pts,
+        SelectionMode::Replace,
+        &mut normal_mask
+    ));
 
     // 4. Rectangle rasterization buffer length protection
-    assert!(!rasterize_rectangle(100, 100, [10.0, 10.0, 20.0, 20.0], SelectionMode::Replace, &mut small_mask));
-    assert!(!rasterize_rectangle(100, 100, [10.0, 10.0, 20.0, 20.0], SelectionMode::Replace, &mut large_mask));
-    assert!(!rasterize_rectangle(0, 100, [10.0, 10.0, 20.0, 20.0], SelectionMode::Replace, &mut normal_mask));
+    assert!(!rasterize_rectangle(
+        100,
+        100,
+        [10.0, 10.0, 20.0, 20.0],
+        SelectionMode::Replace,
+        &mut small_mask
+    ));
+    assert!(!rasterize_rectangle(
+        100,
+        100,
+        [10.0, 10.0, 20.0, 20.0],
+        SelectionMode::Replace,
+        &mut large_mask
+    ));
+    assert!(!rasterize_rectangle(
+        0,
+        100,
+        [10.0, 10.0, 20.0, 20.0],
+        SelectionMode::Replace,
+        &mut normal_mask
+    ));
 
     // 5. compute_selection_bounds buffer length protection
     assert_eq!(compute_selection_bounds(&small_mask, 100, 100), None);
@@ -387,18 +536,17 @@ fn test_gpu_lasso_transform_masked_cutout() {
     canvas.commit_stroke(queue, device);
 
     // Sélectionner au lasso une zone triangulaire (de x:30..70, y:30..70)
-    let triangle_pts = vec![
-        [30.0, 30.0],
-        [70.0, 30.0],
-        [50.0, 70.0],
-    ];
+    let triangle_pts = vec![[30.0, 30.0], [70.0, 30.0], [50.0, 70.0]];
     canvas.apply_lasso_selection(queue, &triangle_pts, SelectionMode::Replace);
     assert!(canvas.has_selection, "Lasso selection must be active");
     assert!(canvas.has_selection);
 
     // Démarrer la transformation
     let started = canvas.start_transform(device, queue);
-    assert!(started, "start_transform must succeed with active lasso selection");
+    assert!(
+        started,
+        "start_transform must succeed with active lasso selection"
+    );
     assert!(canvas.transform_session.is_active);
     assert!(canvas.transform_session.floating_texture.is_some());
 

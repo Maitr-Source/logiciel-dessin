@@ -1,26 +1,40 @@
 ========================================================================
-LOGICIEL DE DESSIN - GUIDE DE DÉVELOPPEMENT SANS RUST INSTALLÉ
+ATELIER DESSIN RUST - GUIDE RAPIDE
 ========================================================================
 
-Ce pack contient l'intégralité du code source du projet ET de ses dépendances.
-Vous pouvez explorer, analyser et modifier n'importe quel fichier sans avoir Rust installé !
+Application de dessin en Rust, interface egui 0.37 et rendu GPU wgpu 30.
+Le binaire release cible Windows sans console ; la bibliotheque
+logiciel_dessin (src/lib.rs) peut etre compillee ailleurs.
 
-1. STRUCTURE DU PROJET :
-   - src/        : Code source de l'application (moteur de dessin, calques, GPU, pinceaux, sélection).
-   - vendor/     : Code source COMPLET de toutes les dépendances officielles :
-                   * vendor/wgpu-*   : Moteur graphique WebGPU
-                   * vendor/egui-*   : Interface utilisateur
-                   * vendor/image-*  : Traitement d'images / PNG
-                   * vendor/winit-*  : Gestion de la fenêtre et des événements
-   - tests/      : Suites de tests de régression et validation GPU.
-   - logiciel-dessin.exe : L'exécutable compilé actuel pour tester immédiatement.
+STRUCTURE
+  src/       : moteur, interface, pinceaux, remplissage, fichiers (.agd/.png)
+  vendor/    : dependances vendories localement (non versionnees)
+  .cargo/    : configuration locale vers vendor/ (non versionnee)
+  tests/     : suites d'integration, dont tests/e2e_suite.rs
 
-2. COMMENT TESTER L'APPLICATION :
-   - Double-cliquez simplement sur `logiciel-dessin.exe`. Aucun prérequis n'est nécessaire.
+RACCOURCIS PRINCIPAUX
+  B pinceau, E gomme, F remplissage, I pipette, H deplacement,
+  M rectangle, L lasso, T transformation.
+  Alt maintenu : loupe pipette. Tab : plein ecran.
+  Ctrl+N / Ctrl+O / Ctrl+S : nouveau / ouvrir / enregistrer un .agd.
+  Ctrl+Shift+S : exporter un PNG au chemin choisi.
+  Ctrl+Z / Ctrl+Y : annuler / retablir.
 
-3. COMMENT AJOUTER DES FONCTIONNALITÉS OU CORRIGER DES BUGS :
-   - Ouvrez ce dossier dans votre éditeur favori (VS Code, Sublime Text, Notepad++, etc.).
-   - Vous pouvez modifier les fichiers dans `src/` ou dans `vendor/` directement.
-   - Une fois vos modifications effectuées, renvoyez simplement les fichiers modifiés (ou le dossier).
-   - Votre ami lancera la compilation (`cargo build --release`) et vous renverra le nouvel exécutable mis à jour !
+BUILD ET VERIFICATIONS (hors ligne si vendor/ et .cargo/ sont presents)
+  cargo fmt --check
+  cargo clippy -j 1 --all-targets -- -D warnings
+  cargo test -j 1
+  cargo build --release
+  cargo run --release
+
+LIMITES A CONNAITRE
+  - Canevas de 64 a 8192 pixels par cote.
+  - Historique annulable : 25 actions maximum et budget memoire estime 512 Mio.
+  - winit 0.30 n'expose pas la pression ni l'inclinaison du stylet sous Windows :
+    souris/stylet utilisent une pression de 1.0 et aucune inclinaison.
+  - Le navigateur de fichiers est integre a egui (pas de rfd).
+
+LICENCE
+  MIT uniquement, Copyright (c) 2026 logiciel-dessin contributors.
+  Voir LICENSE et README.md pour le detail.
 ========================================================================

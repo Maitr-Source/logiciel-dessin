@@ -26,66 +26,143 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return out;
 }
 
+// B(Cb, Cs) pour les modes séparables W3C Compositing and Blending Level 1.
+// Cb et Cs sont des couleurs NON prémultipliées dans [0, 1].
+// Identifiants 0..=4 : compatibilité avec layer::BlendMode (Add = 4).
+// 5..=12 : Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight,
+//          Difference, Exclusion.
+fn blend_channel(mode: u32, cb_in: f32, cs_in: f32) -> f32 {
+    let cb = clamp(cb_in, 0.0, 1.0);
+    let cs = clamp(cs_in, 0.0, 1.0);
+    var b: f32 = cs;
+
+    switch (mode) {
+        case 0u: { // Normal
+            b = cs;
+            break;
+        }
+        case 1u: { // Multiply
+            b = cb * cs;
+            break;
+        }
+        case 2u: { // Screen
+            b = 1.0 - (1.0 - cb) * (1.0 - cs);
+            break;
+        }
+        case 3u: { // Overlay = HardLight(Cs, Cb)
+            if (cb <= 0.5) {
+                b = 2.0 * cb * cs;
+            } else {
+                b = 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+            }
+            break;
+        }
+        case 4u: { // Add (mode historique, hors W3C)
+            b = min(cb + cs, 1.0);
+            break;
+        }
+        case 5u: { // Darken
+            b = min(cb, cs);
+            break;
+        }
+        case 6u: { // Lighten
+            b = max(cb, cs);
+            break;
+        }
+        case 7u: { // Color-dodge
+            if (cb == 0.0) {
+                b = 0.0;
+            } else if (cs == 1.0) {
+                b = 1.0;
+            } else {
+                b = min(cb / max(1.0 - cs, 0.000001), 1.0);
+            }
+            break;
+        }
+        case 8u: { // Color-burn
+            if (cb == 1.0) {
+                b = 1.0;
+            } else if (cs == 0.0) {
+                b = 0.0;
+            } else {
+                b = 1.0 - min((1.0 - cb) / max(cs, 0.000001), 1.0);
+            }
+            break;
+        }
+        case 9u: { // Hard-light
+            if (cs <= 0.5) {
+                b = 2.0 * cb * cs;
+            } else {
+                b = 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+            }
+            break;
+        }
+        case 10u: { // Soft-light
+            let d = select(sqrt(cb), ((16.0 * cb - 12.0) * cb + 4.0) * cb, cb <= 0.25);
+            if (cs <= 0.5) {
+                b = cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+            } else {
+                b = cb + (2.0 * cs - 1.0) * (d - cb);
+            }
+            break;
+        }
+        case 11u: { // Difference
+            b = abs(cb - cs);
+            break;
+        }
+        case 12u: { // Exclusion
+            b = cb + cs - 2.0 * cb * cs;
+            break;
+        }
+        default: { // Mode inconnu : Normal
+            b = cs;
+            break;
+        }
+    }
+
+    return clamp(b, 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    var dst_col = textureSample(t_dst, s_layer, in.uv);
-    var src_col = textureSample(t_src, s_layer, in.uv);
+    let dst_col = textureSample(t_dst, s_layer, in.uv);
+    let src_col = textureSample(t_src, s_layer, in.uv);
     let src_alpha = clamp(src_col.a * u_layer.opacity, 0.0, 1.0);
     let dst_alpha = clamp(dst_col.a, 0.0, 1.0);
 
-    // Si le calque est totalement transparent à cet endroit, conserver l'accumulateur
+    // Un calque totalement transparent ne modifie pas l'accumulateur.
     if (src_alpha <= 0.00001) {
         return dst_col;
     }
 
-    // Dé-prémultiplication des couleurs pour appliquer les formules de fusion dans l'espace RGB [0, 1]
-    let src_rgb = select(vec3<f32>(0.0), src_col.rgb / src_col.a, src_col.a > 0.0001);
-    let dst_rgb = select(vec3<f32>(0.0), dst_col.rgb / dst_col.a, dst_col.a > 0.0001);
+    // Les textures sont prémultipliées : on restaure les couleurs non
+    // prémultipliées exigées par la spécification avant d'appliquer B(Cb, Cs).
+    let src_rgb = clamp(
+        src_col.rgb / max(src_col.a, 0.0001),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let dst_rgb = clamp(
+        dst_col.rgb / max(dst_col.a, 0.0001),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
 
-    // Si la destination est entièrement transparente, le résultat est directement la source
-    if (dst_alpha <= 0.00001) {
-        return vec4<f32>(src_rgb * src_alpha, src_alpha);
-    }
+    let blended = vec3<f32>(
+        blend_channel(u_layer.blend_mode, dst_rgb.r, src_rgb.r),
+        blend_channel(u_layer.blend_mode, dst_rgb.g, src_rgb.g),
+        blend_channel(u_layer.blend_mode, dst_rgb.b, src_rgb.b),
+    );
 
-    var blended: vec3<f32>;
-    switch (u_layer.blend_mode) {
-        case 0u: { // Normal
-            blended = src_rgb;
-        }
-        case 1u: { // Produit (Multiply)
-            blended = dst_rgb * src_rgb;
-        }
-        case 2u: { // Écran (Screen)
-            blended = vec3<f32>(1.0) - (vec3<f32>(1.0) - dst_rgb) * (vec3<f32>(1.0) - src_rgb);
-        }
-        case 3u: { // Incrustation (Overlay)
-            var res = vec3<f32>(0.0);
-            for (var c = 0; c < 3; c = c + 1) {
-                let d = dst_rgb[c];
-                let s = src_rgb[c];
-                if (d < 0.5) {
-                    res[c] = 2.0 * d * s;
-                } else {
-                    res[c] = 1.0 - 2.0 * (1.0 - d) * (1.0 - s);
-                }
-            }
-            blended = res;
-        }
-        case 4u: { // Addition (Add)
-            blended = min(dst_rgb + src_rgb, vec3<f32>(1.0));
-        }
-        default: {
-            blended = src_rgb;
-        }
-    }
+    // Co = (1 - Ab) * As * Cs + (1 - As) * Ab * Cb + As * Ab * B(Cb, Cs)
+    let out_rgb = src_rgb * src_alpha * (1.0 - dst_alpha)
+        + dst_rgb * dst_alpha * (1.0 - src_alpha)
+        + blended * src_alpha * dst_alpha;
 
-    // Modulation par l'opacité du calque (interpolation entre destination et couleur fusionnée)
-    let mixed_rgb = mix(dst_rgb, blended, src_alpha);
-
-    // Composition alpha Porter-Duff Over
+    // Ao = As + Ab * (1 - As), puis stockage prémultiplié dans Rgba8Unorm.
     let out_a = clamp(src_alpha + dst_alpha * (1.0 - src_alpha), 0.0, 1.0);
-
-    // Prémultiplication pour le stockage dans l'accumulateur
-    let out_rgb = clamp(mixed_rgb * out_a, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(out_rgb, out_a);
+    return vec4<f32>(
+        clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        out_a,
+    );
 }

@@ -97,7 +97,7 @@ impl Default for BrushSettings {
             size: 20.0,
             opacity: 1.0,
             hardness: 0.8,
-            spacing: 0.03, // 3% du diamètre pour tracé très lisse
+            spacing: 0.03,               // 3% du diamètre pour tracé très lisse
             color: [0.1, 0.1, 0.1, 1.0], // Noir par défaut
             pressure_size: true,
             pressure_opacity: true,
@@ -151,6 +151,49 @@ pub struct DabInstance {
     pub _pad: [u32; 3],     // 12 octets - Offset 52 (Padding à 64 octets)
 }
 
+/// Angle tangent d'une trajectoire : `atan2(dy, dx)`, avec conservation de
+/// l'angle précédent lorsque le déplacement est nul (évite les sauts brutaux).
+pub fn compute_tangent_angle(dx: f32, dy: f32, prev_angle: f32) -> f32 {
+    if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+        prev_angle
+    } else {
+        dy.atan2(dx)
+    }
+}
+
+/// Applique la matrice de rotation 2D usuelle à un point.
+pub fn rotate_2d(point: [f32; 2], theta: f32) -> [f32; 2] {
+    let cos_t = theta.cos();
+    let sin_t = theta.sin();
+    [
+        point[0] * cos_t - point[1] * sin_t,
+        point[0] * sin_t + point[1] * cos_t,
+    ]
+}
+
+/// Facteur de déformation de la pointe selon l'inclinaison du stylet (tiltX, tiltY).
+/// Les composantes sont bornées à [-1.0, 1.0] avant calcul de la norme.
+pub fn tilt_modulation_factor(tilt: [f32; 2]) -> f32 {
+    let tx = tilt[0].clamp(-1.0, 1.0);
+    let ty = tilt[1].clamp(-1.0, 1.0);
+    (1.0 + tx * tx + ty * ty).sqrt()
+}
+
+/// Profil radial d'opacité d'un dab : plateau plein jusqu'à `hardness`,
+/// puis décroissance linéaire jusqu'au bord.
+pub fn evaluate_radial_hardness(dist_norm: f32, hardness: f32) -> f32 {
+    let d = dist_norm.clamp(0.0, 1.0);
+    let h = hardness.clamp(0.0, 1.0);
+    if d <= h {
+        1.0
+    } else if h >= 1.0 {
+        0.0
+    } else {
+        let t = (d - h) / (1.0 - h);
+        (1.0 - t).clamp(0.0, 1.0)
+    }
+}
+
 /// Évalue la spline cubique de Catmull-Rom au paramètre t in [0.0, 1.0]
 /// C(t) = 0.5 * [(2*P1) + (-P0 + P2)*t + (2*P0 - 5*P1 + 4*P2 - P3)*t^2 + (-P0 + 3*P1 - 3*P2 + P3)*t^3]
 pub fn catmull_rom(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32) -> [f32; 2] {
@@ -174,7 +217,13 @@ pub fn catmull_rom(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f3
 
 /// Dérivée analytique C'(t) de la spline cubique de Catmull-Rom
 /// C'(t) = 0.5 * [(-P0 + P2) + 2*(2*P0 - 5*P1 + 4*P2 - P3)*t + 3*(-P0 + 3*P1 - 3*P2 + P3)*t^2]
-pub fn catmull_rom_derivative(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32) -> [f32; 2] {
+pub fn catmull_rom_derivative(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    p2: [f32; 2],
+    p3: [f32; 2],
+    t: f32,
+) -> [f32; 2] {
     let a1_x = -p0[0] + p2[0];
     let a2_x = 2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0];
     let a3_x = -p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0];
@@ -203,6 +252,12 @@ pub struct StrokeInterpolator {
     filtered_pos: Option<[f32; 2]>,
     dist_accumulator: f32,
     last_angle: f32,
+}
+
+impl Default for StrokeInterpolator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StrokeInterpolator {
@@ -278,7 +333,11 @@ impl StrokeInterpolator {
             angle,
             brush_type: settings.brush_type as u32,
             tilt: point.tilt,
-            erase: if settings.mode == BrushMode::Erase { 1 } else { 0 },
+            erase: if settings.mode == BrushMode::Erase {
+                1
+            } else {
+                0
+            },
             _pad: [0; 3],
         }
     }
@@ -320,7 +379,9 @@ impl StrokeInterpolator {
             return self.start(next, settings);
         }
 
-        let p_prev = *self.points.last().unwrap();
+        let Some(&p_prev) = self.points.last() else {
+            return Vec::new();
+        };
         let dx = filtered_next.x - p_prev.x;
         let dy = filtered_next.y - p_prev.y;
         let chord_dist = (dx * dx + dy * dy).sqrt();
@@ -373,10 +434,7 @@ impl StrokeInterpolator {
                 self.dist_accumulator = 0.0;
 
                 let frac = (segment_covered / seg_len).clamp(0.0, 1.0);
-                let dab_pos = [
-                    prev_pos[0] + seg_dx * frac,
-                    prev_pos[1] + seg_dy * frac,
-                ];
+                let dab_pos = [prev_pos[0] + seg_dx * frac, prev_pos[1] + seg_dy * frac];
 
                 let dab_t = prev_t + (t - prev_t) * frac;
 
@@ -452,7 +510,7 @@ pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 #[allow(dead_code)]
 fn hash2(x: f32, y: f32) -> f32 {
-    let sin_val = ((x * 12.9898 + y * 78.233).sin() * 43758.5453).fract();
+    let sin_val = ((x * 12.9898 + y * 78.233).sin() * 43_758.547).fract();
     sin_val.abs()
 }
 
@@ -510,11 +568,7 @@ pub fn generate_brush_mask_layer(layer: usize) -> Vec<u8> {
             let alpha_f32 = match layer {
                 0 => {
                     // Pinceau rond standard : disque unitaire plein franc
-                    if r > 1.0 {
-                        0.0
-                    } else {
-                        1.0
-                    }
+                    if r > 1.0 { 0.0 } else { 1.0 }
                 }
                 1 => {
                     // Crayon graphite : profil de mine arrondie (le grain papier est modulé en espace canevas dans le shader)
@@ -526,11 +580,7 @@ pub fn generate_brush_mask_layer(layer: usize) -> Vec<u8> {
                 2 => {
                     // Plume à encre biseautée (chisel / beveled edge net)
                     let d = ((u / 0.85).powi(2) + (v / 0.40).powi(2)).sqrt();
-                    if d > 1.0 {
-                        0.0
-                    } else {
-                        1.0
-                    }
+                    if d > 1.0 { 0.0 } else { 1.0 }
                 }
                 3 => {
                     // Aérographe doux : dégradé quadratique soyeux continu sans speckle dab-local
@@ -571,7 +621,8 @@ pub fn generate_brush_mask_layer(layer: usize) -> Vec<u8> {
 
 /// Génère les 5 couches complètes d'atlas de textures sous forme de tampon contigu (5 x 256 x 256 octets)
 pub fn generate_brush_atlas_data() -> Vec<u8> {
-    let mut atlas = Vec::with_capacity((BRUSH_ATLAS_LAYERS * BRUSH_ATLAS_WIDTH * BRUSH_ATLAS_HEIGHT) as usize);
+    let mut atlas =
+        Vec::with_capacity((BRUSH_ATLAS_LAYERS * BRUSH_ATLAS_WIDTH * BRUSH_ATLAS_HEIGHT) as usize);
     for layer in 0..BRUSH_ATLAS_LAYERS as usize {
         let layer_data = generate_brush_mask_layer(layer);
         atlas.extend_from_slice(&layer_data);

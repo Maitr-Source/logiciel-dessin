@@ -1,8 +1,15 @@
-use std::time::Instant;
-use crate::brush::{BrushMode, BrushSettings, BrushType, StrokeInterpolator, StrokePoint, DabInstance};
+use crate::brush::{
+    BrushMode, BrushSettings, BrushType, DabInstance, StrokeInterpolator, StrokePoint,
+};
 use crate::canvas::Canvas;
-use crate::color::{hsv_color_picker, hsv_to_rgb, rgb_to_hsv, DynamicPalette};
+use crate::color::{DynamicPalette, hsv_color_picker, hsv_to_rgb, rgb_to_hsv};
+use crate::file_browser::{FileDialogAction, FileDialogKind, FileDialogState};
 use crate::layer::BlendMode;
+use std::sync::mpsc;
+use std::time::Instant;
+
+/// Échantillon de loupe : couleur centrale et patch RGBA 9x9.
+type LoupeSample = ([f32; 3], Vec<[u8; 4]>);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ActiveTool {
@@ -14,6 +21,25 @@ pub enum ActiveTool {
     RectSelection,
     LassoSelection,
     Transform,
+}
+
+/// Actions qui détruisent le document courant et nécessitent une confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAction {
+    NewProject,
+    OpenProject,
+    ResizeCanvas,
+    Quit,
+}
+
+#[derive(Clone, PartialEq)]
+struct DocumentState {
+    undo_len: usize,
+    redo_len: usize,
+    width: u32,
+    height: u32,
+    layers: Vec<(String, bool, u32, u32)>,
+    active_layer: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,10 +194,13 @@ pub struct DrawingApp {
 
     // Maintien de la touche Alt pour la loupe pipette en temps réel
     pub is_alt_pressed: bool,
+    pub tool_before_alt: Option<ActiveTool>,
     pub cursor_screen_pos: [f32; 2],
     pub physical_screen_size: [f32; 2],
-    pub loupe_data: Option<([f32; 3], Vec<[u8; 4]>)>,
+    pub loupe_data: Option<LoupeSample>,
     pub last_loupe_canvas_coord: Option<[i32; 2]>,
+    pub loupe_result_rx: Option<mpsc::Receiver<LoupeSample>>,
+    pub loupe_pending_coord: Option<[i32; 2]>,
 
     // Inclinaison du stylet S-Pen (tiltX, tiltY dans [-1.0, 1.0])
     pub current_tilt: [f32; 2],
@@ -212,11 +241,22 @@ pub struct DrawingApp {
 
     // Thème visuel personnalisé initialisé
     pub visuals_configured: bool,
+
+    // Navigateur de fichiers intégré et protections du document
+    pub file_dialog: FileDialogState,
+    pub dirty_confirm_open: bool,
+    pub pending_action: Option<PendingAction>,
+    pub pending_path: Option<std::path::PathBuf>,
+    pub save_follow_up: Option<PendingAction>,
+    pub quit_confirmed: bool,
+    pub current_project_path: Option<std::path::PathBuf>,
+    saved_state: DocumentState,
 }
 
 impl DrawingApp {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
         let canvas = Canvas::new(device, queue, width, height);
+        let document_state = Self::capture_document_state(&canvas);
         let brush_settings = BrushSettings::default();
         let interpolator = StrokeInterpolator::new();
         let dynamic_palette = DynamicPalette::new_default();
@@ -261,10 +301,13 @@ impl DrawingApp {
             current_hsv,
             ui_visible: true,
             is_alt_pressed: false,
+            tool_before_alt: None,
             cursor_screen_pos: [0.0, 0.0],
             physical_screen_size: [1920.0, 1080.0],
             loupe_data: None,
             last_loupe_canvas_coord: None,
+            loupe_result_rx: None,
+            loupe_pending_coord: None,
             current_tilt: [0.0, 0.0],
             status_message: None,
             slider_initial_opacity: None,
@@ -285,7 +328,65 @@ impl DrawingApp {
             logo_texture: None,
             flood_fill_settings: crate::flood_fill::FloodFillSettings::default(),
             visuals_configured: false,
+            file_dialog: FileDialogState::default(),
+            dirty_confirm_open: false,
+            pending_action: None,
+            pending_path: None,
+            save_follow_up: None,
+            quit_confirmed: false,
+            current_project_path: None,
+            saved_state: document_state,
         }
+    }
+
+    fn capture_document_state(canvas: &Canvas) -> DocumentState {
+        DocumentState {
+            undo_len: canvas.undo_stack.len(),
+            redo_len: canvas.redo_stack.len(),
+            width: canvas.width,
+            height: canvas.height,
+            layers: canvas
+                .layers
+                .iter()
+                .map(|l| {
+                    (
+                        l.name.clone(),
+                        l.visible,
+                        l.opacity.to_bits(),
+                        l.blend_mode as u32,
+                    )
+                })
+                .collect(),
+            active_layer: canvas.active_layer,
+        }
+    }
+
+    /// L'état courant diffère-t-il du dernier enregistrement ?
+    pub fn is_dirty(&self) -> bool {
+        Self::capture_document_state(&self.canvas) != self.saved_state
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_state = Self::capture_document_state(&self.canvas);
+    }
+
+    /// Vrai lorsqu'une modale ou un champ de saisie interdit les raccourcis.
+    pub fn are_shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
+        self.canvas_dialog.is_open
+            || self.show_welcome_screen
+            || self.dirty_confirm_open
+            || self.file_dialog.open
+            || ctx.egui_wants_keyboard_input()
+    }
+
+    pub fn report_device_lost(&mut self, reason: wgpu::DeviceLostReason) {
+        self.status_message = Some((
+            format!(
+                "Périphérique GPU perdu ({:?}). Redémarrez l'application.",
+                reason
+            ),
+            Instant::now(),
+        ));
     }
 
     pub fn undo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -300,8 +401,13 @@ impl DrawingApp {
         }
     }
 
-    pub fn export_png(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        match self.canvas.export_png(device, queue) {
+    pub fn export_png(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: &std::path::Path,
+    ) {
+        match self.canvas.export_png(device, queue, path) {
             Ok(filename) => {
                 self.status_message = Some((
                     format!("Image enregistrée avec succès : {}", filename),
@@ -318,14 +424,25 @@ impl DrawingApp {
     }
 
     pub fn open_new_project_dialog(&mut self) {
-        self.canvas_dialog.open(CanvasDialogContext::NewProject, 1920, 1080);
+        self.canvas_dialog
+            .open(CanvasDialogContext::NewProject, 1920, 1080);
     }
 
     pub fn open_resize_canvas_dialog(&mut self) {
-        self.canvas_dialog.open(CanvasDialogContext::ResizeCanvas, self.canvas.width, self.canvas.height);
+        self.canvas_dialog.open(
+            CanvasDialogContext::ResizeCanvas,
+            self.canvas.width,
+            self.canvas.height,
+        );
     }
 
-    pub fn new_project(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+    pub fn new_project(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+    ) {
         self.canvas.new_project(device, queue, width, height);
         self.pan = [0.0, 0.0];
         self.zoom = 0.65;
@@ -336,7 +453,13 @@ impl DrawingApp {
         ));
     }
 
-    pub fn resize_canvas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+    pub fn resize_canvas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+    ) {
         self.canvas.resize_canvas(device, queue, width, height);
         self.status_message = Some((
             format!("Toile redimensionnée à {} × {} px", width, height),
@@ -362,17 +485,27 @@ impl DrawingApp {
         }
     }
 
-    pub fn save_agd(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: impl AsRef<std::path::Path>) {
+    pub fn save_agd(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: impl AsRef<std::path::Path>,
+    ) {
         let p_ref = path.as_ref();
         let p_display = p_ref.display().to_string();
         match self.canvas.save_agd(device, queue, p_ref) {
             Ok(()) => {
                 self.recent_store.add(p_ref);
                 let _ = self.recent_store.save();
+                self.current_project_path = Some(p_ref.to_path_buf());
+                self.mark_saved();
                 self.status_message = Some((
                     format!("Projet enregistré avec succès : {}", p_display),
                     Instant::now(),
                 ));
+                if let Some(action) = self.save_follow_up.take() {
+                    self.execute_pending_action(action, device, queue);
+                }
             }
             Err(e) => {
                 self.status_message = Some((
@@ -383,7 +516,12 @@ impl DrawingApp {
         }
     }
 
-    pub fn load_agd(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: impl AsRef<std::path::Path>) {
+    pub fn load_agd(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: impl AsRef<std::path::Path>,
+    ) {
         let p_ref = path.as_ref();
         let p_display = p_ref.display().to_string();
         match self.canvas.load_agd(device, queue, p_ref) {
@@ -391,6 +529,8 @@ impl DrawingApp {
                 self.recent_store.add(p_ref);
                 let _ = self.recent_store.save();
                 self.show_welcome_screen = false;
+                self.current_project_path = Some(p_ref.to_path_buf());
+                self.mark_saved();
                 self.status_message = Some((
                     format!("Projet chargé avec succès : {}", p_display),
                     Instant::now(),
@@ -402,6 +542,64 @@ impl DrawingApp {
                     Instant::now(),
                 ));
             }
+        }
+    }
+
+    pub fn request_new_project(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.request_action(PendingAction::NewProject, device, queue);
+    }
+
+    pub fn request_open_project(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.request_action(PendingAction::OpenProject, device, queue);
+    }
+
+    pub fn request_resize_canvas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.request_action(PendingAction::ResizeCanvas, device, queue);
+    }
+
+    pub fn request_quit(&mut self) {
+        if self.is_dirty() {
+            self.pending_action = Some(PendingAction::Quit);
+            self.dirty_confirm_open = true;
+        } else {
+            self.quit_confirmed = true;
+        }
+    }
+
+    fn request_action(
+        &mut self,
+        action: PendingAction,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        if self.is_dirty() {
+            self.pending_action = Some(action);
+            self.dirty_confirm_open = true;
+        } else {
+            self.execute_pending_action(action, device, queue);
+        }
+    }
+
+    fn execute_pending_action(
+        &mut self,
+        action: PendingAction,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        match action {
+            PendingAction::NewProject => self.open_new_project_dialog(),
+            PendingAction::OpenProject => {
+                if let Some(path) = self.pending_path.take() {
+                    self.load_agd(device, queue, path);
+                } else {
+                    self.file_dialog.open(
+                        FileDialogKind::OpenAgd,
+                        self.current_project_path.as_deref(),
+                    );
+                }
+            }
+            PendingAction::ResizeCanvas => self.open_resize_canvas_dialog(),
+            PendingAction::Quit => self.quit_confirmed = true,
         }
     }
 
@@ -423,16 +621,26 @@ impl DrawingApp {
         self.cursor_screen_pos = screen_pos;
         self.physical_screen_size = screen_size;
 
-        let canvas_pos = self.canvas.screen_to_canvas(screen_pos, screen_size, self.pan, self.zoom);
+        let canvas_pos = self
+            .canvas
+            .screen_to_canvas(screen_pos, screen_size, self.pan, self.zoom);
 
         // Outil Pipette : prélèvement immédiat de la couleur sous le pointeur
         if self.active_tool == ActiveTool::Pipette {
-            if let Some(col) = self.canvas.sample_composite_pixel(device, queue, canvas_pos[0], canvas_pos[1]) {
+            if let Some(col) =
+                self.canvas
+                    .sample_composite_pixel(device, queue, canvas_pos[0], canvas_pos[1])
+            {
                 self.brush_settings.color = [col[0], col[1], col[2], 1.0];
                 self.current_hsv = rgb_to_hsv(col[0], col[1], col[2]);
                 self.dynamic_palette.insert(col);
                 self.status_message = Some((
-                    format!("Couleur prélevée : R:{:.0} V:{:.0} B:{:.0}", col[0] * 255.0, col[1] * 255.0, col[2] * 255.0),
+                    format!(
+                        "Couleur prélevée : R:{:.0} V:{:.0} B:{:.0}",
+                        col[0] * 255.0,
+                        col[1] * 255.0,
+                        col[2] * 255.0
+                    ),
                     Instant::now(),
                 ));
                 self.active_tool = ActiveTool::Brush;
@@ -457,10 +665,7 @@ impl DrawingApp {
                 &self.flood_fill_settings,
             );
             if filled {
-                self.status_message = Some((
-                    "Remplissage appliqué".to_string(),
-                    Instant::now(),
-                ));
+                self.status_message = Some(("Remplissage appliqué".to_string(), Instant::now()));
             }
             return;
         }
@@ -486,7 +691,10 @@ impl DrawingApp {
             }
             if self.canvas.transform_session.is_active {
                 let hit_radius = 16.0 / self.zoom;
-                let handle = self.canvas.transform_session.hit_test(canvas_pos, hit_radius);
+                let handle = self
+                    .canvas
+                    .transform_session
+                    .hit_test(canvas_pos, hit_radius);
                 if handle != crate::transform::GizmoHandle::None {
                     self.active_gizmo_handle = handle;
                     self.gizmo_drag_start_canvas = canvas_pos;
@@ -542,7 +750,9 @@ impl DrawingApp {
         self.cursor_screen_pos = screen_pos;
         self.physical_screen_size = screen_size;
 
-        let canvas_pos = self.canvas.screen_to_canvas(screen_pos, screen_size, self.pan, self.zoom);
+        let canvas_pos = self
+            .canvas
+            .screen_to_canvas(screen_pos, screen_size, self.pan, self.zoom);
 
         if self.active_tool == ActiveTool::RectSelection {
             if self.rect_select_start.is_some() {
@@ -552,14 +762,14 @@ impl DrawingApp {
         }
 
         if self.active_tool == ActiveTool::LassoSelection {
-            if !self.lasso_points.is_empty() {
-                if let Some(last) = self.lasso_points.last() {
-                    let dx = canvas_pos[0] - last[0];
-                    let dy = canvas_pos[1] - last[1];
-                    let min_canvas_dist = 2.5 / self.zoom.max(0.01);
-                    if dx * dx + dy * dy >= min_canvas_dist * min_canvas_dist {
-                        self.lasso_points.push(canvas_pos);
-                    }
+            if !self.lasso_points.is_empty()
+                && let Some(last) = self.lasso_points.last()
+            {
+                let dx = canvas_pos[0] - last[0];
+                let dy = canvas_pos[1] - last[1];
+                let min_canvas_dist = 2.5 / self.zoom.max(0.01);
+                if dx * dx + dy * dy >= min_canvas_dist * min_canvas_dist {
+                    self.lasso_points.push(canvas_pos);
                 }
             }
             return;
@@ -582,7 +792,8 @@ impl DrawingApp {
                     }
                     crate::transform::GizmoHandle::Rotate => {
                         let center = self.canvas.transform_session.center;
-                        let angle_now = (canvas_pos[1] - center[1]).atan2(canvas_pos[0] - center[0]);
+                        let angle_now =
+                            (canvas_pos[1] - center[1]).atan2(canvas_pos[0] - center[0]);
                         let angle_start = (self.gizmo_drag_start_canvas[1] - center[1])
                             .atan2(self.gizmo_drag_start_canvas[0] - center[0]);
                         self.canvas.transform_session.angle =
@@ -641,10 +852,19 @@ impl DrawingApp {
     }
 
     pub fn handle_pointer_up(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
+        // Un panoramique peut être actif avec n'importe quel outil : il doit
+        // toujours se terminer avant les traitements spécifiques à l'outil.
+        if self.is_panning {
+            self.is_panning = false;
+            self.is_drawing = false;
+            return;
+        }
+
         if self.active_tool == ActiveTool::RectSelection {
-            if let (Some(start), Some(curr)) =
-                (self.rect_select_start.take(), self.rect_select_current.take())
-            {
+            if let (Some(start), Some(curr)) = (
+                self.rect_select_start.take(),
+                self.rect_select_current.take(),
+            ) {
                 let min_x = start[0].min(curr[0]).max(0.0).floor() as u32;
                 let min_y = start[1].min(curr[1]).max(0.0).floor() as u32;
                 let max_x = start[0].max(curr[0]).min(self.canvas.width as f32).ceil() as u32;
@@ -663,7 +883,12 @@ impl DrawingApp {
         }
 
         if self.active_tool == ActiveTool::LassoSelection {
-            let canvas_pos = self.canvas.screen_to_canvas(self.cursor_screen_pos, self.physical_screen_size, self.pan, self.zoom);
+            let canvas_pos = self.canvas.screen_to_canvas(
+                self.cursor_screen_pos,
+                self.physical_screen_size,
+                self.pan,
+                self.zoom,
+            );
             if let Some(last) = self.lasso_points.last() {
                 let dx = canvas_pos[0] - last[0];
                 let dy = canvas_pos[1] - last[1];
@@ -672,11 +897,8 @@ impl DrawingApp {
                 }
             }
             if self.lasso_points.len() >= 3 {
-                self.canvas.apply_lasso_selection(
-                    queue,
-                    &self.lasso_points,
-                    self.selection_mode,
-                );
+                self.canvas
+                    .apply_lasso_selection(queue, &self.lasso_points, self.selection_mode);
             }
             self.lasso_points.clear();
             return;
@@ -692,7 +914,8 @@ impl DrawingApp {
             self.interpolator.end();
             if !self.pending_dabs.is_empty() {
                 let is_erase = self.pending_erase;
-                self.canvas.draw_dabs(queue, device, &self.pending_dabs, is_erase);
+                self.canvas
+                    .draw_dabs(queue, device, &self.pending_dabs, is_erase);
                 self.pending_dabs.clear();
             }
             self.canvas.commit_stroke(queue, device);
@@ -728,14 +951,17 @@ impl DrawingApp {
         }
         self.is_alt_pressed = pressed;
         if pressed {
+            self.tool_before_alt = Some(self.active_tool);
             self.update_loupe_sample(device, queue);
         } else {
-            // Relâchement d'Alt : assignation de la couleur prélevée, promotion au nuancier, maintien sur Brush
+            // Attente courte et bornée pour finaliser l'échantillon en cours.
+            self.wait_for_loupe_result(device);
+            // Relâchement d'Alt : la couleur est appliquée et l'outil d'origine est restauré.
             if let Some((color, _)) = self.loupe_data.take() {
                 self.brush_settings.color = [color[0], color[1], color[2], 1.0];
                 self.current_hsv = rgb_to_hsv(color[0], color[1], color[2]);
                 self.dynamic_palette.insert(color);
-                self.active_tool = ActiveTool::Brush;
+                self.active_tool = self.tool_before_alt.unwrap_or(ActiveTool::Brush);
                 self.status_message = Some((
                     format!(
                         "Couleur prélevée (Loupe) : #{:02X}{:02X}{:02X}",
@@ -746,7 +972,68 @@ impl DrawingApp {
                     Instant::now(),
                 ));
             }
+            self.tool_before_alt = None;
             self.last_loupe_canvas_coord = None;
+        }
+    }
+
+    /// Traite sans blocage les résultats GPU déjà disponibles.
+    pub fn poll_loupe_result(&mut self, device: &wgpu::Device) {
+        let _ = device.poll(wgpu::PollType::Poll);
+        self.take_loupe_result();
+    }
+
+    /// Attend au plus 500 ms le résultat GPU (utilisé au relâchement d'Alt).
+    pub fn wait_for_loupe_result(&mut self, device: &wgpu::Device) {
+        let start = Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(500) {
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_millis(25)),
+            });
+            self.take_loupe_result();
+            if self.loupe_data.is_some() {
+                return;
+            }
+        }
+    }
+
+    fn take_loupe_result(&mut self) {
+        if let Some(rx) = &self.loupe_result_rx
+            && let Ok(data) = rx.try_recv()
+        {
+            self.loupe_data = Some(data);
+            self.loupe_pending_coord = None;
+            self.loupe_result_rx = None;
+        }
+    }
+
+    /// Lance un échantillonnage asynchrone de la loupe pour une coordonnée donnée.
+    fn request_loupe_sample(
+        &mut self,
+        canvas_pos: [f32; 2],
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        let coord = [canvas_pos[0].round() as i32, canvas_pos[1].round() as i32];
+        if self.loupe_pending_coord == Some(coord)
+            || (self.last_loupe_canvas_coord == Some(coord) && self.loupe_data.is_some())
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if self.canvas.sample_patch_async(
+            device,
+            queue,
+            canvas_pos[0],
+            canvas_pos[1],
+            9,
+            move |data| {
+                let _ = tx.send(data);
+            },
+        ) {
+            self.loupe_result_rx = Some(rx);
+            self.loupe_pending_coord = Some(coord);
         }
     }
 
@@ -761,27 +1048,17 @@ impl DrawingApp {
         self.cursor_screen_pos = screen_pos;
         self.physical_screen_size = screen_size;
         if self.is_alt_pressed {
-            let canvas_pos = self.canvas.screen_to_canvas(screen_pos, screen_size, self.pan, self.zoom);
-            let cx = canvas_pos[0].round() as i32;
-            let cy = canvas_pos[1].round() as i32;
-            if self.last_loupe_canvas_coord != Some([cx, cy]) || self.loupe_data.is_none() {
-                if let Some(data) = self.canvas.sample_patch(device, queue, canvas_pos[0], canvas_pos[1], 9) {
-                    self.loupe_data = Some(data);
-                    self.last_loupe_canvas_coord = Some([cx, cy]);
-                }
-            }
+            let canvas_pos =
+                self.canvas
+                    .screen_to_canvas(screen_pos, screen_size, self.pan, self.zoom);
+            self.request_loupe_sample(canvas_pos, device, queue);
         }
     }
 
     /// Échantillonne le patch sous la dernière position connue du pointeur
     pub fn update_loupe_sample(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if let Some(pos) = self.last_canvas_pos {
-            let cx = pos[0].round() as i32;
-            let cy = pos[1].round() as i32;
-            if let Some(data) = self.canvas.sample_patch(device, queue, pos[0], pos[1], 9) {
-                self.loupe_data = Some(data);
-                self.last_loupe_canvas_coord = Some([cx, cy]);
-            }
+            self.request_loupe_sample(pos, device, queue);
         }
     }
 
@@ -800,7 +1077,15 @@ impl DrawingApp {
         self.pan[1] = cursor[1] - center_y - canvas_pt_y * new_zoom;
     }
 
-    pub fn render_ui(&mut self, root_ui: &mut egui::Ui, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub fn render_ui(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        // Traite les callbacks GPU déjà prêts sans jamais bloquer la trame.
+        self.poll_loupe_result(device);
+
         // Initialisation du thème sombre moderne et raffiné (Studio Réactif)
         if !self.visuals_configured {
             let mut visuals = egui::Visuals::dark();
@@ -809,7 +1094,8 @@ impl DrawingApp {
             visuals.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(50, 54, 64));
             visuals.window_corner_radius = egui::CornerRadius::same(8);
             visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(30, 32, 38);
-            visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(46, 50, 60));
+            visuals.widgets.noninteractive.bg_stroke =
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(46, 50, 60));
             visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
             visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(34, 37, 45);
             visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
@@ -826,352 +1112,411 @@ impl DrawingApp {
         if self.logo_texture.is_none() {
             let logo_bytes = crate::logo::generate_app_logo(64);
             let color_image = egui::ColorImage::from_rgba_unmultiplied([64, 64], &logo_bytes);
-            self.logo_texture = Some(root_ui.ctx().load_texture("app_logo", color_image, egui::TextureOptions::LINEAR));
+            self.logo_texture = Some(root_ui.ctx().load_texture(
+                "app_logo",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            ));
         }
 
-        // Traitement des raccourcis clavier
-        let (ctrl, shift) = root_ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
+        // Les raccourcis ne doivent pas agir sur la toile pendant une saisie
+        // ou lorsqu'une modale a le focus (technique standard des éditeurs).
+        if !self.are_shortcuts_blocked(root_ui.ctx()) {
+            let (ctrl, shift) =
+                root_ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
 
-        if ctrl {
-            let n_pressed = root_ui.input(|i| i.key_pressed(egui::Key::N));
-            let z_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Z));
-            let y_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Y));
-            let s_pressed = root_ui.input(|i| i.key_pressed(egui::Key::S));
-            let o_pressed = root_ui.input(|i| i.key_pressed(egui::Key::O));
-            let a_pressed = root_ui.input(|i| i.key_pressed(egui::Key::A));
-            let d_pressed = root_ui.input(|i| i.key_pressed(egui::Key::D));
-            let i_pressed = root_ui.input(|i| i.key_pressed(egui::Key::I));
-            let r_pressed = root_ui.input(|i| i.key_pressed(egui::Key::R));
-            let g_pressed = root_ui.input(|i| i.key_pressed(egui::Key::G));
-            let num0_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Num0));
-            let num1_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Num1));
+            if ctrl {
+                let n_pressed = root_ui.input(|i| i.key_pressed(egui::Key::N));
+                let z_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Z));
+                let y_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Y));
+                let s_pressed = root_ui.input(|i| i.key_pressed(egui::Key::S));
+                let o_pressed = root_ui.input(|i| i.key_pressed(egui::Key::O));
+                let a_pressed = root_ui.input(|i| i.key_pressed(egui::Key::A));
+                let d_pressed = root_ui.input(|i| i.key_pressed(egui::Key::D));
+                let i_pressed = root_ui.input(|i| i.key_pressed(egui::Key::I));
+                let r_pressed = root_ui.input(|i| i.key_pressed(egui::Key::R));
+                let g_pressed = root_ui.input(|i| i.key_pressed(egui::Key::G));
+                let num0_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Num0));
+                let num1_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Num1));
 
-            if n_pressed {
-                self.open_new_project_dialog();
-            } else if z_pressed {
-                if shift {
+                if n_pressed {
+                    self.request_new_project(device, queue);
+                } else if z_pressed {
+                    if shift {
+                        self.redo(device, queue);
+                    } else {
+                        self.undo(device, queue);
+                    }
+                } else if y_pressed {
                     self.redo(device, queue);
-                } else {
-                    self.undo(device, queue);
-                }
-            } else if y_pressed {
-                self.redo(device, queue);
-            } else if s_pressed {
-                if shift {
-                    self.export_png(device, queue);
-                } else {
-                    self.save_agd(device, queue, "projet.agd");
-                }
-            } else if o_pressed {
-                self.load_agd(device, queue, "projet.agd");
-            } else if a_pressed {
-                self.canvas.select_all(queue);
-            } else if d_pressed {
-                self.canvas.clear_selection(queue);
-            } else if i_pressed {
-                self.canvas.invert_selection(queue);
-            } else if r_pressed {
-                self.show_rulers = !self.show_rulers;
-            } else if g_pressed {
-                self.show_pixel_grid = !self.show_pixel_grid;
-            } else if num0_pressed {
-                self.pan = [0.0, 0.0];
-                self.zoom = 0.65;
-            } else if num1_pressed {
-                self.zoom = 1.0;
-            }
-        } else {
-            let b_pressed = root_ui.input(|i| i.key_pressed(egui::Key::B));
-            let e_pressed = root_ui.input(|i| i.key_pressed(egui::Key::E));
-            let f_pressed = root_ui.input(|i| i.key_pressed(egui::Key::F));
-            let h_pressed = root_ui.input(|i| i.key_pressed(egui::Key::H));
-            let i_pressed = root_ui.input(|i| i.key_pressed(egui::Key::I));
-            let m_pressed = root_ui.input(|i| i.key_pressed(egui::Key::M));
-            let l_pressed = root_ui.input(|i| i.key_pressed(egui::Key::L));
-            let t_pressed = root_ui.input(|i| i.key_pressed(egui::Key::T));
-            let del_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Delete));
-            let esc_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Escape));
-            let enter_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let bracket_open = root_ui.input(|i| i.key_pressed(egui::Key::OpenBracket));
-            let bracket_close = root_ui.input(|i| i.key_pressed(egui::Key::CloseBracket));
-
-            if b_pressed {
-                self.active_tool = ActiveTool::Brush;
-            } else if e_pressed {
-                self.active_tool = ActiveTool::Eraser;
-            } else if f_pressed {
-                self.active_tool = ActiveTool::BucketFill;
-            } else if h_pressed {
-                self.active_tool = ActiveTool::Pan;
-            } else if i_pressed {
-                self.active_tool = ActiveTool::Pipette;
-            } else if m_pressed {
-                self.active_tool = ActiveTool::RectSelection;
-            } else if l_pressed {
-                self.active_tool = ActiveTool::LassoSelection;
-            } else if t_pressed {
-                self.active_tool = ActiveTool::Transform;
-                if !self.canvas.transform_session.is_active {
-                    self.canvas.start_transform(device, queue);
-                }
-            } else if del_pressed {
-                self.canvas.delete_selected_pixels(queue, device);
-            } else if esc_pressed {
-                if self.canvas.transform_session.is_active {
-                    self.canvas.cancel_transform(device, queue);
-                } else {
+                } else if s_pressed {
+                    if shift {
+                        self.file_dialog.open(
+                            FileDialogKind::ExportPng,
+                            self.current_project_path.as_deref(),
+                        );
+                    } else {
+                        self.file_dialog.open(
+                            FileDialogKind::SaveAgd,
+                            self.current_project_path.as_deref(),
+                        );
+                    }
+                } else if o_pressed {
+                    self.request_open_project(device, queue);
+                } else if a_pressed {
+                    self.canvas.select_all(queue);
+                } else if d_pressed {
                     self.canvas.clear_selection(queue);
+                } else if i_pressed {
+                    self.canvas.invert_selection(queue);
+                } else if r_pressed {
+                    self.show_rulers = !self.show_rulers;
+                } else if g_pressed {
+                    self.show_pixel_grid = !self.show_pixel_grid;
+                } else if num0_pressed {
+                    self.pan = [0.0, 0.0];
+                    self.zoom = 0.65;
+                } else if num1_pressed {
+                    self.zoom = 1.0;
                 }
-            } else if enter_pressed {
-                if self.canvas.transform_session.is_active {
+            } else {
+                let b_pressed = root_ui.input(|i| i.key_pressed(egui::Key::B));
+                let e_pressed = root_ui.input(|i| i.key_pressed(egui::Key::E));
+                let f_pressed = root_ui.input(|i| i.key_pressed(egui::Key::F));
+                let h_pressed = root_ui.input(|i| i.key_pressed(egui::Key::H));
+                let i_pressed = root_ui.input(|i| i.key_pressed(egui::Key::I));
+                let m_pressed = root_ui.input(|i| i.key_pressed(egui::Key::M));
+                let l_pressed = root_ui.input(|i| i.key_pressed(egui::Key::L));
+                let t_pressed = root_ui.input(|i| i.key_pressed(egui::Key::T));
+                let del_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Delete));
+                let esc_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let enter_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let bracket_open = root_ui.input(|i| i.key_pressed(egui::Key::OpenBracket));
+                let bracket_close = root_ui.input(|i| i.key_pressed(egui::Key::CloseBracket));
+
+                if b_pressed {
+                    self.active_tool = ActiveTool::Brush;
+                } else if e_pressed {
+                    self.active_tool = ActiveTool::Eraser;
+                } else if f_pressed {
+                    self.active_tool = ActiveTool::BucketFill;
+                } else if h_pressed {
+                    self.active_tool = ActiveTool::Pan;
+                } else if i_pressed {
+                    self.active_tool = ActiveTool::Pipette;
+                } else if m_pressed {
+                    self.active_tool = ActiveTool::RectSelection;
+                } else if l_pressed {
+                    self.active_tool = ActiveTool::LassoSelection;
+                } else if t_pressed {
+                    self.active_tool = ActiveTool::Transform;
+                    if !self.canvas.transform_session.is_active {
+                        self.canvas.start_transform(device, queue);
+                    }
+                } else if del_pressed {
+                    self.canvas.delete_selected_pixels(queue, device);
+                } else if esc_pressed {
+                    if self.canvas.transform_session.is_active {
+                        self.canvas.cancel_transform(device, queue);
+                    } else {
+                        self.canvas.clear_selection(queue);
+                    }
+                } else if enter_pressed && self.canvas.transform_session.is_active {
                     self.canvas.commit_transform(device, queue);
                 }
-            }
 
-            if bracket_open {
-                self.brush_settings.size = (self.brush_settings.size * 0.8).max(1.0);
-            }
-            if bracket_close {
-                self.brush_settings.size = (self.brush_settings.size * 1.25).min(150.0);
+                if bracket_open {
+                    self.brush_settings.size = (self.brush_settings.size * 0.8).max(1.0);
+                }
+                if bracket_close {
+                    self.brush_settings.size = (self.brush_settings.size * 1.25).min(150.0);
+                }
             }
         }
 
         if self.ui_visible {
             // Barre supérieure avec outils, historique, export et navigation
             egui::containers::Panel::top("top_panel").show(root_ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                if let Some(logo) = &self.logo_texture {
-                    ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(22.0, 22.0)));
-                }
-                ui.strong("Atelier Dessin");
-                ui.separator();
-
-                // Boutons d'outils bien visibles et accessibles
-                let is_brush = self.active_tool == ActiveTool::Brush;
-                let is_eraser = self.active_tool == ActiveTool::Eraser;
-                let is_fill = self.active_tool == ActiveTool::BucketFill;
-                let is_pipette = self.active_tool == ActiveTool::Pipette;
-                let is_pan = self.active_tool == ActiveTool::Pan;
-                let is_rect = self.active_tool == ActiveTool::RectSelection;
-                let is_lasso = self.active_tool == ActiveTool::LassoSelection;
-                let is_tf = self.active_tool == ActiveTool::Transform;
-
-                if ui.selectable_label(is_brush, "Pinceau (B)").clicked() {
-                    self.active_tool = ActiveTool::Brush;
-                }
-                if ui.selectable_label(is_eraser, "Gomme (E)").clicked() {
-                    self.active_tool = ActiveTool::Eraser;
-                }
-                if ui.selectable_label(is_fill, "Remplir (F)").clicked() {
-                    self.active_tool = ActiveTool::BucketFill;
-                }
-                if ui.selectable_label(is_pipette, "Pipette (I)").clicked() {
-                    self.active_tool = ActiveTool::Pipette;
-                }
-                if ui.selectable_label(is_pan, "Déplacement (H)").clicked() {
-                    self.active_tool = ActiveTool::Pan;
-                }
-                if ui.selectable_label(is_rect, "Rectangle (M)").clicked() {
-                    self.active_tool = ActiveTool::RectSelection;
-                }
-                if ui.selectable_label(is_lasso, "Lasso (L)").clicked() {
-                    self.active_tool = ActiveTool::LassoSelection;
-                }
-                if ui.selectable_label(is_tf, "Transformer (T)").clicked() {
-                    self.active_tool = ActiveTool::Transform;
-                    if !self.canvas.transform_session.is_active {
-                        self.canvas.start_transform(device, queue);
+                egui::MenuBar::new().ui(ui, |ui| {
+                    if let Some(logo) = &self.logo_texture {
+                        ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(22.0, 22.0)));
                     }
-                }
-
-                ui.separator();
-
-                // Actions Annuler / Rétablir
-                let has_undo = !self.canvas.undo_stack.is_empty();
-                let has_redo = !self.canvas.redo_stack.is_empty();
-
-                if ui.add_enabled(has_undo, egui::Button::new("Annuler (Ctrl+Z)")).clicked() {
-                    self.undo(device, queue);
-                }
-                if ui.add_enabled(has_redo, egui::Button::new("Rétablir (Ctrl+Y)")).clicked() {
-                    self.redo(device, queue);
-                }
-
-                ui.separator();
-
-                // Actions Fichier & Projet
-                ui.menu_button("Fichier", |ui| {
-                    if ui.button("Accueil").clicked() {
-                        self.show_welcome_screen = true;
-                        ui.close();
-                    }
+                    ui.strong("Atelier Dessin");
                     ui.separator();
-                    if ui.button("Nouveau projet... (Ctrl+N)").clicked() {
-                        self.open_new_project_dialog();
-                        ui.close();
-                    }
-                    if ui.button("Ouvrir (.agd)... (Ctrl+O)").clicked() {
-                        self.load_agd(device, queue, "projet.agd");
-                        ui.close();
-                    }
-                    ui.menu_button("Récents", |ui| {
-                        let recent_list = self.recent_store.get_metadata_list();
-                        if recent_list.is_empty() {
-                            ui.label("Aucun projet récent");
-                        } else {
-                            for meta in recent_list {
-                                let filename = meta.path.file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| meta.path.display().to_string());
-                                let btn_label = format!("{} ({} x {})", filename, meta.width, meta.height);
-                                if ui.button(btn_label).clicked() {
-                                    self.load_agd(device, queue, &meta.path);
-                                    ui.close();
-                                }
-                            }
-                        }
-                    });
-                    ui.separator();
-                    if ui.button("Enregistrer (.agd) (Ctrl+S)").clicked() {
-                        self.save_agd(device, queue, "projet.agd");
-                        ui.close();
-                    }
-                    if ui.button("Redimensionner la toile...").clicked() {
-                        self.open_resize_canvas_dialog();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Exporter PNG (Ctrl+Shift+S)").clicked() {
-                        self.export_png(device, queue);
-                        ui.close();
-                    }
-                });
 
-                // Menu Affichage (View)
-                ui.menu_button("Affichage", |ui| {
-                    if ui.checkbox(&mut self.show_rulers, "Règles (Ctrl+R)").clicked() {
-                        ui.close();
-                    }
-                    if ui.checkbox(&mut self.show_pixel_grid, "Grille de pixels (Ctrl+G)").clicked() {
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Recentrer la vue (Ctrl+0)").clicked() {
-                        self.pan = [0.0, 0.0];
-                        self.zoom = 0.65;
-                        ui.close();
-                    }
-                    if ui.button("Taille réelle 100% (Ctrl+1)").clicked() {
-                        self.zoom = 1.0;
-                        ui.close();
-                    }
-                    if ui.button("Zoom 200%").clicked() {
-                        self.zoom = 2.0;
-                        ui.close();
-                    }
-                    if ui.button("Zoom 400% (Mode pixel)").clicked() {
-                        self.zoom = 4.0;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.checkbox(&mut self.ui_visible, "Panneaux d'interface (Tab)").clicked() {
-                        ui.close();
-                    }
-                });
+                    // Boutons d'outils bien visibles et accessibles
+                    let is_brush = self.active_tool == ActiveTool::Brush;
+                    let is_eraser = self.active_tool == ActiveTool::Eraser;
+                    let is_fill = self.active_tool == ActiveTool::BucketFill;
+                    let is_pipette = self.active_tool == ActiveTool::Pipette;
+                    let is_pan = self.active_tool == ActiveTool::Pan;
+                    let is_rect = self.active_tool == ActiveTool::RectSelection;
+                    let is_lasso = self.active_tool == ActiveTool::LassoSelection;
+                    let is_tf = self.active_tool == ActiveTool::Transform;
 
-                ui.separator();
-
-                if ui.button(format!("Toile : {} x {} px", self.canvas.width, self.canvas.height)).clicked() {
-                    self.open_resize_canvas_dialog();
-                }
-                ui.separator();
-
-                if ui.button("Recentrer").clicked() {
-                    self.pan = [0.0, 0.0];
-                    self.zoom = 0.65;
-                }
-
-                ui.label(format!("Zoom : {:.0} %", self.zoom * 100.0));
-                ui.separator();
-
-                ui.label("S-Pen :");
-                let progress = self.last_pressure.clamp(0.0, 1.0);
-                ui.add(egui::ProgressBar::new(progress).desired_width(80.0));
-
-                if let Some((msg, time)) = &self.status_message {
-                    if time.elapsed().as_secs() < 4 {
-                        ui.separator();
-                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), msg);
+                    if ui.selectable_label(is_brush, "Pinceau (B)").clicked() {
+                        self.active_tool = ActiveTool::Brush;
                     }
-                }
-            });
-        });
-
-        // Barre contextuelle Sélection / Transformation
-        if self.ui_visible && (self.canvas.has_selection || self.canvas.transform_session.is_active || self.active_tool == ActiveTool::RectSelection || self.active_tool == ActiveTool::LassoSelection || self.active_tool == ActiveTool::Transform) {
-            egui::containers::Panel::top("selection_context_panel").show(root_ui, |ui| {
-                ui.horizontal(|ui| {
-                    if self.canvas.transform_session.is_active {
-                        ui.strong("Transformation :");
-                        if ui.button("Valider (Entrée)").clicked() {
-                            self.canvas.commit_transform(device, queue);
-                        }
-                        if ui.button("Annuler (Échap)").clicked() {
-                            self.canvas.cancel_transform(device, queue);
-                        }
-                        ui.separator();
-                        if ui.button("Miroir H").clicked() {
-                            self.canvas.transform_session.flip_h = !self.canvas.transform_session.flip_h;
-                            self.canvas.needs_composite = true;
-                        }
-                        if ui.button("Miroir V").clicked() {
-                            self.canvas.transform_session.flip_v = !self.canvas.transform_session.flip_v;
-                            self.canvas.needs_composite = true;
-                        }
-                        if ui.button("-90°").clicked() {
-                            self.canvas.transform_session.angle -= std::f32::consts::FRAC_PI_2;
-                            self.canvas.needs_composite = true;
-                        }
-                        if ui.button("+90°").clicked() {
-                            self.canvas.transform_session.angle += std::f32::consts::FRAC_PI_2;
-                            self.canvas.needs_composite = true;
-                        }
-                    } else {
-                        ui.strong("Sélection :");
-                        ui.label("Mode :");
-                        let is_replace = self.selection_mode == crate::selection::SelectionMode::Replace;
-                        let is_add = self.selection_mode == crate::selection::SelectionMode::Add;
-                        let is_sub = self.selection_mode == crate::selection::SelectionMode::Subtract;
-                        if ui.selectable_label(is_replace, "Remplacer").clicked() {
-                            self.selection_mode = crate::selection::SelectionMode::Replace;
-                        }
-                        if ui.selectable_label(is_add, "+ Ajouter").clicked() {
-                            self.selection_mode = crate::selection::SelectionMode::Add;
-                        }
-                        if ui.selectable_label(is_sub, "- Soustraire").clicked() {
-                            self.selection_mode = crate::selection::SelectionMode::Subtract;
-                        }
-                        ui.separator();
-                        if ui.button("Tout désélectionner (Ctrl+D)").clicked() {
-                            self.canvas.clear_selection(queue);
-                        }
-                        if ui.button("Inverser (Ctrl+I)").clicked() {
-                            self.canvas.invert_selection(queue);
-                        }
-                        if ui.button("Supprimer pixels (Suppr)").clicked() {
-                            self.canvas.delete_selected_pixels(queue, device);
-                        }
-                        if ui.button("Transformer (T)").clicked() {
-                            self.active_tool = ActiveTool::Transform;
+                    if ui.selectable_label(is_eraser, "Gomme (E)").clicked() {
+                        self.active_tool = ActiveTool::Eraser;
+                    }
+                    if ui.selectable_label(is_fill, "Remplir (F)").clicked() {
+                        self.active_tool = ActiveTool::BucketFill;
+                    }
+                    if ui.selectable_label(is_pipette, "Pipette (I)").clicked() {
+                        self.active_tool = ActiveTool::Pipette;
+                    }
+                    if ui.selectable_label(is_pan, "Déplacement (H)").clicked() {
+                        self.active_tool = ActiveTool::Pan;
+                    }
+                    if ui.selectable_label(is_rect, "Rectangle (M)").clicked() {
+                        self.active_tool = ActiveTool::RectSelection;
+                    }
+                    if ui.selectable_label(is_lasso, "Lasso (L)").clicked() {
+                        self.active_tool = ActiveTool::LassoSelection;
+                    }
+                    if ui.selectable_label(is_tf, "Transformer (T)").clicked() {
+                        self.active_tool = ActiveTool::Transform;
+                        if !self.canvas.transform_session.is_active {
                             self.canvas.start_transform(device, queue);
                         }
                     }
+
+                    ui.separator();
+
+                    // Actions Annuler / Rétablir
+                    let has_undo = !self.canvas.undo_stack.is_empty();
+                    let has_redo = !self.canvas.redo_stack.is_empty();
+
+                    if ui
+                        .add_enabled(has_undo, egui::Button::new("Annuler (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        self.undo(device, queue);
+                    }
+                    if ui
+                        .add_enabled(has_redo, egui::Button::new("Rétablir (Ctrl+Y)"))
+                        .clicked()
+                    {
+                        self.redo(device, queue);
+                    }
+
+                    ui.separator();
+
+                    // Actions Fichier & Projet
+                    ui.menu_button("Fichier", |ui| {
+                        if ui.button("Accueil").clicked() {
+                            self.show_welcome_screen = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Nouveau projet... (Ctrl+N)").clicked() {
+                            self.request_new_project(device, queue);
+                            ui.close();
+                        }
+                        if ui.button("Ouvrir (.agd)... (Ctrl+O)").clicked() {
+                            self.request_open_project(device, queue);
+                            ui.close();
+                        }
+                        ui.menu_button("Récents", |ui| {
+                            let recent_list = self.recent_store.get_metadata_list();
+                            if recent_list.is_empty() {
+                                ui.label("Aucun projet récent");
+                            } else {
+                                for meta in recent_list {
+                                    let filename = meta
+                                        .path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| meta.path.display().to_string());
+                                    let btn_label =
+                                        format!("{} ({} x {})", filename, meta.width, meta.height);
+                                    if ui.button(btn_label).clicked() && meta.path.exists() {
+                                        self.pending_path = Some(meta.path.clone());
+                                        self.request_open_project(device, queue);
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+                        if ui.button("Enregistrer (.agd) (Ctrl+S)").clicked() {
+                            self.file_dialog.open(
+                                FileDialogKind::SaveAgd,
+                                self.current_project_path.as_deref(),
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Enregistrer sous...").clicked() {
+                            self.current_project_path = None;
+                            self.file_dialog.open(FileDialogKind::SaveAgd, None);
+                            ui.close();
+                        }
+                        if ui.button("Redimensionner la toile...").clicked() {
+                            self.request_resize_canvas(device, queue);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Exporter PNG (Ctrl+Shift+S)").clicked() {
+                            self.file_dialog.open(
+                                FileDialogKind::ExportPng,
+                                self.current_project_path.as_deref(),
+                            );
+                            ui.close();
+                        }
+                    });
+
+                    // Menu Affichage (View)
+                    ui.menu_button("Affichage", |ui| {
+                        if ui
+                            .checkbox(&mut self.show_rulers, "Règles (Ctrl+R)")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        if ui
+                            .checkbox(&mut self.show_pixel_grid, "Grille de pixels (Ctrl+G)")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Recentrer la vue (Ctrl+0)").clicked() {
+                            self.pan = [0.0, 0.0];
+                            self.zoom = 0.65;
+                            ui.close();
+                        }
+                        if ui.button("Taille réelle 100% (Ctrl+1)").clicked() {
+                            self.zoom = 1.0;
+                            ui.close();
+                        }
+                        if ui.button("Zoom 200%").clicked() {
+                            self.zoom = 2.0;
+                            ui.close();
+                        }
+                        if ui.button("Zoom 400% (Mode pixel)").clicked() {
+                            self.zoom = 4.0;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut self.ui_visible, "Panneaux d'interface (Tab)")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                    });
+
+                    ui.separator();
+
+                    if ui
+                        .button(format!(
+                            "Toile : {} x {} px",
+                            self.canvas.width, self.canvas.height
+                        ))
+                        .clicked()
+                    {
+                        self.open_resize_canvas_dialog();
+                    }
+                    ui.separator();
+
+                    if ui.button("Recentrer").clicked() {
+                        self.pan = [0.0, 0.0];
+                        self.zoom = 0.65;
+                    }
+
+                    ui.label(format!("Zoom : {:.0} %", self.zoom * 100.0));
+                    ui.separator();
+
+                    ui.label("S-Pen :");
+                    let progress = self.last_pressure.clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(progress).desired_width(80.0));
+
+                    if let Some((msg, time)) = &self.status_message
+                        && time.elapsed().as_secs() < 4
+                    {
+                        ui.separator();
+                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), msg);
+                    }
                 });
             });
-        }
 
-        // Panneau gauche : Réglages contextuels adaptés à l'outil actif
-        egui::containers::Panel::left("tools_panel")
+            // Barre contextuelle Sélection / Transformation
+            if self.ui_visible
+                && (self.canvas.has_selection
+                    || self.canvas.transform_session.is_active
+                    || self.active_tool == ActiveTool::RectSelection
+                    || self.active_tool == ActiveTool::LassoSelection
+                    || self.active_tool == ActiveTool::Transform)
+            {
+                egui::containers::Panel::top("selection_context_panel").show(root_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.canvas.transform_session.is_active {
+                            ui.strong("Transformation :");
+                            if ui.button("Valider (Entrée)").clicked() {
+                                self.canvas.commit_transform(device, queue);
+                            }
+                            if ui.button("Annuler (Échap)").clicked() {
+                                self.canvas.cancel_transform(device, queue);
+                            }
+                            ui.separator();
+                            if ui.button("Miroir H").clicked() {
+                                self.canvas.transform_session.flip_h =
+                                    !self.canvas.transform_session.flip_h;
+                                self.canvas.needs_composite = true;
+                            }
+                            if ui.button("Miroir V").clicked() {
+                                self.canvas.transform_session.flip_v =
+                                    !self.canvas.transform_session.flip_v;
+                                self.canvas.needs_composite = true;
+                            }
+                            if ui.button("-90°").clicked() {
+                                self.canvas.transform_session.angle -= std::f32::consts::FRAC_PI_2;
+                                self.canvas.needs_composite = true;
+                            }
+                            if ui.button("+90°").clicked() {
+                                self.canvas.transform_session.angle += std::f32::consts::FRAC_PI_2;
+                                self.canvas.needs_composite = true;
+                            }
+                        } else {
+                            ui.strong("Sélection :");
+                            ui.label("Mode :");
+                            let is_replace =
+                                self.selection_mode == crate::selection::SelectionMode::Replace;
+                            let is_add =
+                                self.selection_mode == crate::selection::SelectionMode::Add;
+                            let is_sub =
+                                self.selection_mode == crate::selection::SelectionMode::Subtract;
+                            if ui.selectable_label(is_replace, "Remplacer").clicked() {
+                                self.selection_mode = crate::selection::SelectionMode::Replace;
+                            }
+                            if ui.selectable_label(is_add, "+ Ajouter").clicked() {
+                                self.selection_mode = crate::selection::SelectionMode::Add;
+                            }
+                            if ui.selectable_label(is_sub, "- Soustraire").clicked() {
+                                self.selection_mode = crate::selection::SelectionMode::Subtract;
+                            }
+                            ui.separator();
+                            if ui.button("Tout désélectionner (Ctrl+D)").clicked() {
+                                self.canvas.clear_selection(queue);
+                            }
+                            if ui.button("Inverser (Ctrl+I)").clicked() {
+                                self.canvas.invert_selection(queue);
+                            }
+                            if ui.button("Supprimer pixels (Suppr)").clicked() {
+                                self.canvas.delete_selected_pixels(queue, device);
+                            }
+                            if ui.button("Transformer (T)").clicked() {
+                                self.active_tool = ActiveTool::Transform;
+                                self.canvas.start_transform(device, queue);
+                            }
+                        }
+                    });
+                });
+            }
+
+            // Panneau gauche : Réglages contextuels adaptés à l'outil actif
+            egui::containers::Panel::left("tools_panel")
             .resizable(false)
             .default_size(240.0)
             .show(root_ui, |ui| {
@@ -1474,179 +1819,253 @@ impl DrawingApp {
                 }
             });
 
-        // Panneau droit : Calques
-        egui::containers::Panel::right("layers_panel")
-            .resizable(false)
-            .default_size(240.0)
-            .show(root_ui, |ui| {
-                ui.add_space(8.0);
-                ui.heading("Calques");
-                ui.separator();
+            // Panneau droit : Calques
+            egui::containers::Panel::right("layers_panel")
+                .resizable(false)
+                .default_size(240.0)
+                .show(root_ui, |ui| {
+                    ui.add_space(8.0);
+                    ui.heading("Calques");
+                    ui.separator();
 
-                ui.horizontal(|ui| {
-                    if ui.button("+ Nouveau calque").clicked() {
-                        let count = self.canvas.layers.len();
-                        let new_idx = self.canvas.add_layer(device, queue, format!("Calque {}", count));
-                        self.canvas.push_undo_action(crate::canvas::UndoAction::LayerAdded { layer_idx: new_idx });
-                    }
-                    let can_delete = self.canvas.layers.len() > 1 && self.canvas.active_layer > 0;
-                    if ui.add_enabled(can_delete, egui::Button::new("Supprimer")).clicked() {
-                        let del_idx = self.canvas.active_layer;
-                        if let Some(saved) = self.canvas.delete_layer_saved(del_idx) {
-                            self.canvas.push_undo_action(crate::canvas::UndoAction::LayerRemoved {
-                                layer_idx: del_idx,
-                                saved_layer: saved,
-                            });
+                    ui.horizontal(|ui| {
+                        if ui.button("+ Nouveau calque").clicked() {
+                            let count = self.canvas.layers.len();
+                            let new_idx =
+                                self.canvas
+                                    .add_layer(device, queue, format!("Calque {}", count));
+                            self.canvas
+                                .push_undo_action(crate::canvas::UndoAction::LayerAdded {
+                                    layer_idx: new_idx,
+                                });
                         }
-                    }
-                    if ui.button("Dupliquer").clicked() {
-                        if let Some(new_idx) = self.canvas.duplicate_layer(device, queue, self.canvas.active_layer) {
-                            self.canvas.push_undo_action(crate::canvas::UndoAction::LayerAdded { layer_idx: new_idx });
+                        let can_delete =
+                            self.canvas.layers.len() > 1 && self.canvas.active_layer > 0;
+                        if ui
+                            .add_enabled(can_delete, egui::Button::new("Supprimer"))
+                            .clicked()
+                        {
+                            let del_idx = self.canvas.active_layer;
+                            if let Some(saved) = self.canvas.delete_layer_saved(del_idx) {
+                                self.canvas.push_undo_action(
+                                    crate::canvas::UndoAction::LayerRemoved {
+                                        layer_idx: del_idx,
+                                        saved_layer: saved,
+                                    },
+                                );
+                            }
                         }
-                    }
-                });
+                        if ui.button("Dupliquer").clicked()
+                            && let Some(new_idx) =
+                                self.canvas
+                                    .duplicate_layer(device, queue, self.canvas.active_layer)
+                        {
+                            self.canvas
+                                .push_undo_action(crate::canvas::UndoAction::LayerAdded {
+                                    layer_idx: new_idx,
+                                });
+                        }
+                    });
 
-                ui.add_space(8.0);
-                ui.separator();
+                    ui.add_space(8.0);
+                    ui.separator();
 
-                let active = self.canvas.active_layer;
-                let num_layers = self.canvas.layers.len();
-                let mut move_up_idx = None;
-                let mut move_down_idx = None;
-                let mut blend_mode_change = None;
-                let mut opacity_change = None;
+                    let active = self.canvas.active_layer;
+                    let num_layers = self.canvas.layers.len();
+                    let mut move_up_idx = None;
+                    let mut move_down_idx = None;
+                    let mut blend_mode_change = None;
+                    let mut opacity_change = None;
+                    let mut visibility_change = None;
 
-                for idx in (0..num_layers).rev() {
-                    let is_active = idx == active;
-                    let is_background = idx == 0;
-                    let layer = &mut self.canvas.layers[idx];
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            for idx in (0..num_layers).rev() {
+                                let is_active = idx == active;
+                                let is_background = idx == 0;
+                                let layer = &mut self.canvas.layers[idx];
 
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            let mut vis = layer.visible;
-                            let label_vis = if vis { "Visible" } else { "Masqué" };
-                            if ui.button(label_vis).clicked() {
-                                vis = !vis;
-                                self.canvas.needs_composite = true;
-                            }
-                            layer.visible = vis;
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        let mut vis = layer.visible;
+                                        let label_vis = if vis { "Visible" } else { "Masqué" };
+                                        if ui.button(label_vis).clicked() {
+                                            let old_visible = vis;
+                                            vis = !vis;
+                                            self.canvas.needs_composite = true;
+                                            visibility_change = Some((idx, old_visible, vis));
+                                        }
+                                        layer.visible = vis;
 
-                            let display_title = if is_background {
-                                format!("{} (Fond)", layer.name)
-                            } else {
-                                layer.name.clone()
-                            };
+                                        let display_title = if is_background {
+                                            format!("{} (Fond)", layer.name)
+                                        } else {
+                                            layer.name.clone()
+                                        };
 
-                            if ui.selectable_label(is_active, display_title).clicked() {
-                                self.canvas.active_layer = idx;
-                            }
+                                        if ui.selectable_label(is_active, display_title).clicked() {
+                                            self.canvas.active_layer = idx;
+                                        }
 
-                            if !is_background {
-                                let can_up = idx + 1 < num_layers;
-                                let can_down = idx > 1;
+                                        if !is_background {
+                                            let can_up = idx + 1 < num_layers;
+                                            let can_down = idx > 1;
 
-                                if ui.add_enabled(can_up, egui::Button::new("⬆")).on_hover_text("Monter le calque").clicked() {
-                                    move_up_idx = Some(idx);
-                                }
-                                if ui.add_enabled(can_down, egui::Button::new("⬇")).on_hover_text("Descendre le calque").clicked() {
-                                    move_down_idx = Some(idx);
-                                }
-                            }
-                        });
-
-                        if !is_background {
-                            ui.horizontal(|ui| {
-                                ui.label("Mode :");
-                                let mut current_mode = layer.blend_mode;
-                                egui::ComboBox::from_id_salt(format!("blend_mode_{}", layer.id))
-                                    .selected_text(current_mode.as_str())
-                                    .show_ui(ui, |ui| {
-                                        for mode in BlendMode::ALL {
-                                            if ui.selectable_value(&mut current_mode, mode, mode.as_str()).changed() {
-                                                blend_mode_change = Some((idx, layer.blend_mode, current_mode));
+                                            if ui
+                                                .add_enabled(can_up, egui::Button::new("⬆"))
+                                                .on_hover_text("Monter le calque")
+                                                .clicked()
+                                            {
+                                                move_up_idx = Some(idx);
+                                            }
+                                            if ui
+                                                .add_enabled(can_down, egui::Button::new("⬇"))
+                                                .on_hover_text("Descendre le calque")
+                                                .clicked()
+                                            {
+                                                move_down_idx = Some(idx);
                                             }
                                         }
                                     });
-                            });
-                        }
 
-                        ui.horizontal(|ui| {
-                            ui.label("Opacité :");
-                            let mut op = layer.opacity;
-                            let slider_resp = ui.add(
-                                egui::Slider::new(&mut op, 0.0..=1.0)
-                                    .custom_formatter(|n, _| format!("{:.0} %", n * 100.0)),
-                            );
-                            if slider_resp.drag_started() {
-                                self.slider_initial_opacity = Some((idx, layer.opacity));
-                            }
-                            if slider_resp.changed() {
-                                layer.set_opacity(queue, op);
-                                self.canvas.needs_composite = true;
-                            }
-                            if slider_resp.drag_stopped() {
-                                if let Some((start_idx, old_op)) = self.slider_initial_opacity.take() {
-                                    if start_idx == idx && (old_op - op).abs() > 1e-4 {
-                                        opacity_change = Some((idx, old_op, op));
+                                    if !is_background {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Mode :");
+                                            let mut current_mode = layer.blend_mode;
+                                            egui::ComboBox::from_id_salt(format!(
+                                                "blend_mode_{}",
+                                                layer.id
+                                            ))
+                                            .selected_text(current_mode.as_str())
+                                            .show_ui(
+                                                ui,
+                                                |ui| {
+                                                    for mode in BlendMode::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut current_mode,
+                                                                mode,
+                                                                mode.as_str(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            blend_mode_change = Some((
+                                                                idx,
+                                                                layer.blend_mode,
+                                                                current_mode,
+                                                            ));
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
                                     }
-                                }
-                            } else if slider_resp.changed() && !slider_resp.dragged() {
-                                opacity_change = Some((idx, layer.opacity, op));
+
+                                    ui.horizontal(|ui| {
+                                        ui.label("Opacité :");
+                                        let mut op = layer.opacity;
+                                        let slider_resp = ui.add(
+                                            egui::Slider::new(&mut op, 0.0..=1.0).custom_formatter(
+                                                |n, _| format!("{:.0} %", n * 100.0),
+                                            ),
+                                        );
+                                        if slider_resp.drag_started() {
+                                            self.slider_initial_opacity =
+                                                Some((idx, layer.opacity));
+                                        }
+                                        if slider_resp.changed() {
+                                            let old_op = self
+                                                .slider_initial_opacity
+                                                .filter(|(start_idx, _)| *start_idx == idx)
+                                                .map(|(_, value)| value)
+                                                .unwrap_or(layer.opacity);
+                                            self.slider_initial_opacity = Some((idx, old_op));
+                                            layer.set_opacity(queue, op);
+                                            self.canvas.needs_composite = true;
+                                        }
+                                        let opacity_committed = slider_resp.drag_stopped()
+                                            || (slider_resp.changed() && !slider_resp.dragged());
+                                        if opacity_committed
+                                            && let Some((start_idx, old_op)) =
+                                                self.slider_initial_opacity.take()
+                                            && start_idx == idx
+                                            && (old_op - op).abs() > 1e-4
+                                        {
+                                            opacity_change = Some((idx, old_op, op));
+                                        }
+                                    });
+                                });
                             }
                         });
-                    });
-                }
 
-                if let Some(idx) = move_up_idx {
-                    if self.canvas.move_layer_up(idx) {
-                        self.canvas.push_undo_action(crate::canvas::UndoAction::LayerOrderChanged {
-                            from_idx: idx,
-                            to_idx: idx + 1,
-                        });
+                    if let Some(idx) = move_up_idx
+                        && self.canvas.move_layer_up(idx)
+                    {
+                        self.canvas.push_undo_action(
+                            crate::canvas::UndoAction::LayerOrderChanged {
+                                from_idx: idx,
+                                to_idx: idx + 1,
+                            },
+                        );
                     }
-                }
-                if let Some(idx) = move_down_idx {
-                    if self.canvas.move_layer_down(idx) {
-                        self.canvas.push_undo_action(crate::canvas::UndoAction::LayerOrderChanged {
-                            from_idx: idx,
-                            to_idx: idx - 1,
-                        });
+                    if let Some(idx) = move_down_idx
+                        && self.canvas.move_layer_down(idx)
+                    {
+                        self.canvas.push_undo_action(
+                            crate::canvas::UndoAction::LayerOrderChanged {
+                                from_idx: idx,
+                                to_idx: idx - 1,
+                            },
+                        );
                     }
-                }
-                if let Some((idx, old_mode, new_mode)) = blend_mode_change {
-                    self.canvas.layers[idx].set_blend_mode(queue, new_mode);
-                    self.canvas.needs_composite = true;
-                    self.canvas.push_undo_action(crate::canvas::UndoAction::LayerBlendModeChanged {
-                        layer_idx: idx,
-                        old_mode,
-                        new_mode,
-                    });
-                }
-                if let Some((idx, old_op, new_op)) = opacity_change {
-                    self.canvas.push_undo_action(crate::canvas::UndoAction::LayerOpacityChanged {
-                        layer_idx: idx,
-                        old_opacity: old_op,
-                        new_opacity: new_op,
-                    });
-                }
-
-                ui.add_space(14.0);
-                ui.separator();
-                if ui.button("Effacer le calque actif").clicked() {
-                    if self.canvas.active_layer < self.canvas.layers.len() {
-                        let is_base = self.canvas.active_layer == 0;
-                        let color = if is_base { wgpu::Color::WHITE } else { wgpu::Color::TRANSPARENT };
-                        let active_l = &self.canvas.layers[self.canvas.active_layer];
-                        active_l.clear(queue, device, color);
+                    if let Some((idx, old_mode, new_mode)) = blend_mode_change {
+                        self.canvas.layers[idx].set_blend_mode(queue, new_mode);
                         self.canvas.needs_composite = true;
+                        self.canvas.push_undo_action(
+                            crate::canvas::UndoAction::LayerBlendModeChanged {
+                                layer_idx: idx,
+                                old_mode,
+                                new_mode,
+                            },
+                        );
                     }
-                }
-            });
+                    if let Some((idx, old_op, new_op)) = opacity_change {
+                        self.canvas.push_undo_action(
+                            crate::canvas::UndoAction::LayerOpacityChanged {
+                                layer_idx: idx,
+                                old_opacity: old_op,
+                                new_opacity: new_op,
+                            },
+                        );
+                    }
+                    if let Some((idx, old_visible, new_visible)) = visibility_change {
+                        self.canvas.push_undo_action(
+                            crate::canvas::UndoAction::LayerVisibilityChanged {
+                                layer_idx: idx,
+                                old_visible,
+                                new_visible,
+                            },
+                        );
+                    }
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    if ui.button("Effacer le calque actif").clicked()
+                        && self.canvas.active_layer < self.canvas.layers.len()
+                    {
+                        let idx = self.canvas.active_layer;
+                        self.canvas.clear_layer_with_undo(device, queue, idx);
+                    }
+                });
         }
 
         // Rendu de la loupe circulaire Pipette lors du maintien d'Alt
         let ppp = root_ui.ctx().pixels_per_point();
-        let screen_rect = root_ui.ctx().input(|i| i.raw.screen_rect).unwrap_or(root_ui.clip_rect());
+        let screen_rect = root_ui
+            .ctx()
+            .input(|i| i.raw.screen_rect)
+            .unwrap_or(root_ui.clip_rect());
         let physical_screen_size = [screen_rect.width() * ppp, screen_rect.height() * ppp];
         self.physical_screen_size = physical_screen_size;
 
@@ -1658,7 +2077,12 @@ impl DrawingApp {
             } else {
                 let mut vr = screen_rect;
                 vr.min.y += 36.0;
-                if self.canvas.has_selection || self.canvas.transform_session.is_active || self.active_tool == ActiveTool::RectSelection || self.active_tool == ActiveTool::LassoSelection || self.active_tool == ActiveTool::Transform {
+                if self.canvas.has_selection
+                    || self.canvas.transform_session.is_active
+                    || self.active_tool == ActiveTool::RectSelection
+                    || self.active_tool == ActiveTool::LassoSelection
+                    || self.active_tool == ActiveTool::Transform
+                {
                     vr.min.y += 32.0;
                 }
                 vr.min.x += 240.0;
@@ -1672,7 +2096,10 @@ impl DrawingApp {
         const RULER_THICKNESS: f32 = 20.0;
         let canvas_content_rect = if self.show_rulers {
             egui::Rect::from_min_max(
-                egui::pos2(viewport_rect.left() + RULER_THICKNESS, viewport_rect.top() + RULER_THICKNESS),
+                egui::pos2(
+                    viewport_rect.left() + RULER_THICKNESS,
+                    viewport_rect.top() + RULER_THICKNESS,
+                ),
                 viewport_rect.max,
             )
         } else {
@@ -1680,19 +2107,34 @@ impl DrawingApp {
         };
 
         if self.is_alt_pressed {
-            let canvas_pos = self.canvas.screen_to_canvas(self.cursor_screen_pos, physical_screen_size, self.pan, self.zoom);
+            let canvas_pos = self.canvas.screen_to_canvas(
+                self.cursor_screen_pos,
+                physical_screen_size,
+                self.pan,
+                self.zoom,
+            );
             let cx = canvas_pos[0].round() as i32;
             let cy = canvas_pos[1].round() as i32;
 
-            if self.last_loupe_canvas_coord != Some([cx, cy]) || self.loupe_data.is_none() {
-                if let Some(data) = self.canvas.sample_patch(device, queue, canvas_pos[0], canvas_pos[1], 9) {
-                    self.loupe_data = Some(data);
-                    self.last_loupe_canvas_coord = Some([cx, cy]);
-                }
+            if (self.last_loupe_canvas_coord != Some([cx, cy]) || self.loupe_data.is_none())
+                && let Some(data) =
+                    self.canvas
+                        .sample_patch(device, queue, canvas_pos[0], canvas_pos[1], 9)
+            {
+                self.loupe_data = Some(data);
+                self.last_loupe_canvas_coord = Some([cx, cy]);
             }
 
             if let Some((center_rgb, patch)) = &self.loupe_data {
-                render_circular_loupe(root_ui, [self.cursor_screen_pos[0] / ppp, self.cursor_screen_pos[1] / ppp], *center_rgb, patch);
+                render_circular_loupe(
+                    root_ui,
+                    [
+                        self.cursor_screen_pos[0] / ppp,
+                        self.cursor_screen_pos[1] / ppp,
+                    ],
+                    *center_rgb,
+                    patch,
+                );
             }
         }
 
@@ -1702,15 +2144,35 @@ impl DrawingApp {
         // 0. Quadrillage mi-transparent lorsque le zoom s'approche des pixels (>= 3.0x)
         // Strictement clippé et borné à la zone centrale visible de la toile
         if self.show_pixel_grid {
-            render_pixel_grid(painter, canvas_content_rect, &self.canvas, physical_screen_size, self.pan, self.zoom, ppp);
+            render_pixel_grid(
+                painter,
+                canvas_content_rect,
+                &self.canvas,
+                physical_screen_size,
+                self.pan,
+                self.zoom,
+                ppp,
+            );
         }
 
         let content_painter = painter.with_clip_rect(canvas_content_rect);
 
         // 1. Prévisualisation rectangle de sélection en cours
         if let (Some(start), Some(curr)) = (self.rect_select_start, self.rect_select_current) {
-            let sc_start = self.canvas.canvas_to_egui_point(start, physical_screen_size, self.pan, self.zoom, ppp);
-            let sc_curr = self.canvas.canvas_to_egui_point(curr, physical_screen_size, self.pan, self.zoom, ppp);
+            let sc_start = self.canvas.canvas_to_egui_point(
+                start,
+                physical_screen_size,
+                self.pan,
+                self.zoom,
+                ppp,
+            );
+            let sc_curr = self.canvas.canvas_to_egui_point(
+                curr,
+                physical_screen_size,
+                self.pan,
+                self.zoom,
+                ppp,
+            );
             let rect = egui::Rect::from_two_pos(sc_start, sc_curr);
             content_painter.rect_stroke(
                 rect,
@@ -1722,56 +2184,126 @@ impl DrawingApp {
 
         // 2. Prévisualisation lasso de sélection en cours
         if !self.lasso_points.is_empty() {
-            let s_pts: Vec<egui::Pos2> = self.lasso_points.iter().map(|p| {
-                self.canvas.canvas_to_egui_point(*p, physical_screen_size, self.pan, self.zoom, ppp)
-            }).collect();
+            let s_pts: Vec<egui::Pos2> = self
+                .lasso_points
+                .iter()
+                .map(|p| {
+                    self.canvas.canvas_to_egui_point(
+                        *p,
+                        physical_screen_size,
+                        self.pan,
+                        self.zoom,
+                        ppp,
+                    )
+                })
+                .collect();
             for i in 0..s_pts.len() - 1 {
-                content_painter.line_segment([s_pts[i], s_pts[i + 1]], egui::Stroke::new(1.5, egui::Color32::from_rgb(50, 150, 255)));
+                content_painter.line_segment(
+                    [s_pts[i], s_pts[i + 1]],
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(50, 150, 255)),
+                );
             }
             // Ligne dynamique reliant le dernier point au curseur souris actuel pour éliminer tout retard perçu
             if let Some(last_egui_pos) = s_pts.last() {
-                let cursor_egui_pos = root_ui.ctx().input(|i| i.pointer.latest_pos()).unwrap_or_else(|| {
-                    egui::pos2(self.cursor_screen_pos[0] / ppp, self.cursor_screen_pos[1] / ppp)
-                });
-                content_painter.line_segment([*last_egui_pos, cursor_egui_pos], egui::Stroke::new(1.5, egui::Color32::from_rgb(50, 150, 255)));
+                let cursor_egui_pos = root_ui
+                    .ctx()
+                    .input(|i| i.pointer.latest_pos())
+                    .unwrap_or_else(|| {
+                        egui::pos2(
+                            self.cursor_screen_pos[0] / ppp,
+                            self.cursor_screen_pos[1] / ppp,
+                        )
+                    });
+                content_painter.line_segment(
+                    [*last_egui_pos, cursor_egui_pos],
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(50, 150, 255)),
+                );
             }
         }
 
         // 3. Rendu du Gizmo de transformation si active
         if self.canvas.transform_session.is_active {
             let corners = self.canvas.transform_session.get_corners();
-            let s_corners: Vec<egui::Pos2> = corners.iter().map(|c| {
-                self.canvas.canvas_to_egui_point(*c, physical_screen_size, self.pan, self.zoom, ppp)
-            }).collect();
+            let s_corners: Vec<egui::Pos2> = corners
+                .iter()
+                .map(|c| {
+                    self.canvas.canvas_to_egui_point(
+                        *c,
+                        physical_screen_size,
+                        self.pan,
+                        self.zoom,
+                        ppp,
+                    )
+                })
+                .collect();
 
             // Bordures orientées du rectangle
-            content_painter.line_segment([s_corners[0], s_corners[1]], egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 150, 255)));
-            content_painter.line_segment([s_corners[1], s_corners[2]], egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 150, 255)));
-            content_painter.line_segment([s_corners[2], s_corners[3]], egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 150, 255)));
-            content_painter.line_segment([s_corners[3], s_corners[0]], egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 150, 255)));
+            content_painter.line_segment(
+                [s_corners[0], s_corners[1]],
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 150, 255)),
+            );
+            content_painter.line_segment(
+                [s_corners[1], s_corners[2]],
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 150, 255)),
+            );
+            content_painter.line_segment(
+                [s_corners[2], s_corners[3]],
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 150, 255)),
+            );
+            content_painter.line_segment(
+                [s_corners[3], s_corners[0]],
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 150, 255)),
+            );
 
             // Poignées de coin (carrés blancs bordés de bleu)
             for sc in &s_corners {
                 let r = egui::Rect::from_center_size(*sc, egui::vec2(10.0, 10.0));
                 content_painter.rect_filled(r, 2.0, egui::Color32::WHITE);
-                content_painter.rect_stroke(r, 2.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 150, 255)), egui::StrokeKind::Inside);
+                content_painter.rect_stroke(
+                    r,
+                    2.0,
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 150, 255)),
+                    egui::StrokeKind::Inside,
+                );
             }
 
             // Poignée de rotation (ligne + cercle au sommet)
             let rot_canvas = self.canvas.transform_session.get_rotate_handle_pos();
-            let rot_pos = self.canvas.canvas_to_egui_point(rot_canvas, physical_screen_size, self.pan, self.zoom, ppp);
+            let rot_pos = self.canvas.canvas_to_egui_point(
+                rot_canvas,
+                physical_screen_size,
+                self.pan,
+                self.zoom,
+                ppp,
+            );
             let top_center = egui::pos2(
                 (s_corners[0].x + s_corners[1].x) * 0.5,
                 (s_corners[0].y + s_corners[1].y) * 0.5,
             );
-            content_painter.line_segment([top_center, rot_pos], egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 150, 255)));
+            content_painter.line_segment(
+                [top_center, rot_pos],
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 150, 255)),
+            );
             content_painter.circle_filled(rot_pos, 6.0, egui::Color32::WHITE);
-            content_painter.circle_stroke(rot_pos, 6.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 150, 255)));
+            content_painter.circle_stroke(
+                rot_pos,
+                6.0,
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 150, 255)),
+            );
         }
 
         // 4. Règles graduées sur les bords de la zone de dessin (Affichage)
         if self.show_rulers && viewport_rect.width() > 60.0 && viewport_rect.height() > 60.0 {
-            render_rulers(painter, viewport_rect, &self.canvas, physical_screen_size, self.pan, self.zoom, ppp, self.cursor_screen_pos);
+            render_rulers(
+                painter,
+                viewport_rect,
+                &self.canvas,
+                physical_screen_size,
+                self.pan,
+                self.zoom,
+                ppp,
+                self.cursor_screen_pos,
+            );
         }
 
         // 5. Pilule HUD d'informations et de statut en bas du canevas
@@ -1800,66 +2332,97 @@ impl DrawingApp {
                 CanvasDialogContext::ResizeCanvas => "Redimensionner la toile",
             };
 
-            egui::Modal::new(egui::Id::unique("canvas_size_modal")).show(root_ui.ctx(), |ui| {
-                ui.set_width(380.0);
-                ui.heading(title);
-                ui.add_space(8.0);
+            let modal_response =
+                egui::Modal::new(egui::Id::unique("canvas_size_modal")).show(root_ui.ctx(), |ui| {
+                    ui.set_width(380.0);
+                    ui.heading(title);
+                    ui.add_space(8.0);
 
-                ui.label("Préconfigurations :");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.selectable_label(self.canvas_dialog.selected_preset == CanvasPreset::Fhd1080p, "1080p (1920x1080)").clicked() {
-                        self.canvas_dialog.set_preset(CanvasPreset::Fhd1080p);
+                    ui.label("Préconfigurations :");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(
+                                self.canvas_dialog.selected_preset == CanvasPreset::Fhd1080p,
+                                "1080p (1920x1080)",
+                            )
+                            .clicked()
+                        {
+                            self.canvas_dialog.set_preset(CanvasPreset::Fhd1080p);
+                        }
+                        if ui
+                            .selectable_label(
+                                self.canvas_dialog.selected_preset == CanvasPreset::Uhd4k,
+                                "4K (3840x2160)",
+                            )
+                            .clicked()
+                        {
+                            self.canvas_dialog.set_preset(CanvasPreset::Uhd4k);
+                        }
+                        if ui
+                            .selectable_label(
+                                self.canvas_dialog.selected_preset == CanvasPreset::Square1080,
+                                "Carré (1080x1080)",
+                            )
+                            .clicked()
+                        {
+                            self.canvas_dialog.set_preset(CanvasPreset::Square1080);
+                        }
+                        if ui
+                            .selectable_label(
+                                self.canvas_dialog.selected_preset == CanvasPreset::Square2048,
+                                "Carré 2K (2048x2048)",
+                            )
+                            .clicked()
+                        {
+                            self.canvas_dialog.set_preset(CanvasPreset::Square2048);
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Largeur :");
+                        let w_resp = ui.text_edit_singleline(&mut self.canvas_dialog.width_input);
+                        if w_resp.changed() {
+                            self.canvas_dialog.selected_preset = CanvasPreset::Custom;
+                            self.canvas_dialog.error_message = None;
+                        }
+                        ui.label("px");
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Hauteur :");
+                        let h_resp = ui.text_edit_singleline(&mut self.canvas_dialog.height_input);
+                        if h_resp.changed() {
+                            self.canvas_dialog.selected_preset = CanvasPreset::Custom;
+                            self.canvas_dialog.error_message = None;
+                        }
+                        ui.label("px");
+                    });
+
+                    if let Some(err) = &self.canvas_dialog.error_message {
+                        ui.add_space(4.0);
+                        ui.colored_label(egui::Color32::from_rgb(255, 100, 100), err);
                     }
-                    if ui.selectable_label(self.canvas_dialog.selected_preset == CanvasPreset::Uhd4k, "4K (3840x2160)").clicked() {
-                        self.canvas_dialog.set_preset(CanvasPreset::Uhd4k);
-                    }
-                    if ui.selectable_label(self.canvas_dialog.selected_preset == CanvasPreset::Square1080, "Carré (1080x1080)").clicked() {
-                        self.canvas_dialog.set_preset(CanvasPreset::Square1080);
-                    }
-                    if ui.selectable_label(self.canvas_dialog.selected_preset == CanvasPreset::Square2048, "Carré 2K (2048x2048)").clicked() {
-                        self.canvas_dialog.set_preset(CanvasPreset::Square2048);
-                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(egui::RichText::new("Confirmer").strong())
+                            .clicked()
+                        {
+                            confirm_dialog = true;
+                        }
+                        if ui.button("Annuler").clicked() {
+                            close_dialog = true;
+                        }
+                    });
                 });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.label("Largeur :");
-                    let w_resp = ui.text_edit_singleline(&mut self.canvas_dialog.width_input);
-                    if w_resp.changed() {
-                        self.canvas_dialog.selected_preset = CanvasPreset::Custom;
-                        self.canvas_dialog.error_message = None;
-                    }
-                    ui.label("px");
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Hauteur :");
-                    let h_resp = ui.text_edit_singleline(&mut self.canvas_dialog.height_input);
-                    if h_resp.changed() {
-                        self.canvas_dialog.selected_preset = CanvasPreset::Custom;
-                        self.canvas_dialog.error_message = None;
-                    }
-                    ui.label("px");
-                });
-
-                if let Some(err) = &self.canvas_dialog.error_message {
-                    ui.add_space(4.0);
-                    ui.colored_label(egui::Color32::from_rgb(255, 100, 100), err);
-                }
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui.button(egui::RichText::new("Confirmer").strong()).clicked() {
-                        confirm_dialog = true;
-                    }
-                    if ui.button("Annuler").clicked() {
-                        close_dialog = true;
-                    }
-                });
-            });
+            if modal_response.should_close() {
+                close_dialog = true;
+            }
 
             if confirm_dialog {
                 let _ = self.confirm_canvas_dialog(device, queue);
@@ -1875,83 +2438,175 @@ impl DrawingApp {
             let mut open_new = false;
             let mut load_path: Option<std::path::PathBuf> = None;
 
-            egui::Modal::new(egui::Id::unique("welcome_screen_modal")).show(root_ui.ctx(), |ui| {
-                ui.set_width(540.0);
+            let welcome_response = egui::Modal::new(egui::Id::unique("welcome_screen_modal")).show(
+                root_ui.ctx(),
+                |ui| {
+                    ui.set_width(540.0);
 
-                ui.horizontal(|ui| {
-                    if let Some(logo) = &self.logo_texture {
-                        ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(52.0, 52.0)));
-                        ui.add_space(8.0);
-                    }
-                    ui.vertical(|ui| {
-                        ui.heading("Logiciel de Dessin");
-                        ui.label(egui::RichText::new("Atelier de création numérique professionnel en Rust").weak());
-                    });
-                });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    if ui.button(egui::RichText::new("Nouveau projet...").strong()).clicked() {
-                        open_new = true;
-                    }
-                    if ui.button("Ouvrir un projet (.agd)").clicked() {
-                        load_path = Some(std::path::PathBuf::from("projet.agd"));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Continuer vers la toile").clicked() {
-                            close_welcome = true;
+                    ui.horizontal(|ui| {
+                        if let Some(logo) = &self.logo_texture {
+                            ui.add(
+                                egui::Image::new(logo).fit_to_exact_size(egui::vec2(52.0, 52.0)),
+                            );
+                            ui.add_space(8.0);
                         }
+                        ui.vertical(|ui| {
+                            ui.heading("Logiciel de Dessin");
+                            ui.label(
+                                egui::RichText::new(
+                                    "Atelier de création numérique professionnel en Rust",
+                                )
+                                .weak(),
+                            );
+                        });
                     });
-                });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(egui::RichText::new("Nouveau projet...").strong())
+                            .clicked()
+                        {
+                            open_new = true;
+                        }
+                        if ui.button("Ouvrir un projet (.agd)").clicked() {
+                            self.file_dialog.open(
+                                FileDialogKind::OpenAgd,
+                                self.current_project_path.as_deref(),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Continuer vers la toile").clicked() {
+                                close_welcome = true;
+                            }
+                        });
+                    });
 
-                ui.heading("Projets récents");
-                ui.add_space(4.0);
-
-                let recent_list = self.recent_store.get_metadata_list();
-                if recent_list.is_empty() {
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("Aucun projet récent enregistré.").italics().weak());
-                    ui.add_space(10.0);
-                } else {
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        for meta in recent_list {
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    let filename = meta.path.file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| meta.path.display().to_string());
+                    ui.separator();
+                    ui.add_space(6.0);
 
-                                    if ui.button(&filename).clicked() {
-                                        load_path = Some(meta.path.clone());
-                                    }
+                    ui.heading("Projets récents");
+                    ui.add_space(4.0);
 
-                                    ui.label(format!("{} x {} px", meta.width, meta.height));
-                                    ui.label(format_file_size(meta.file_size_bytes));
-                                    ui.label(format_modified(meta.modified));
-                                });
-                                ui.label(egui::RichText::new(meta.path.display().to_string()).small().weak());
+                    let recent_list = self.recent_store.get_metadata_list();
+                    if recent_list.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("Aucun projet récent enregistré.")
+                                .italics()
+                                .weak(),
+                        );
+                        ui.add_space(10.0);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for meta in recent_list {
+                                    ui.group(|ui| {
+                                        ui.horizontal(|ui| {
+                                            let filename = meta
+                                                .path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| meta.path.display().to_string());
+
+                                            if ui.button(&filename).clicked() {
+                                                load_path = Some(meta.path.clone());
+                                            }
+
+                                            ui.label(format!(
+                                                "{} x {} px",
+                                                meta.width, meta.height
+                                            ));
+                                            ui.label(format_file_size(meta.file_size_bytes));
+                                            ui.label(format_modified(meta.modified));
+                                        });
+                                        ui.label(
+                                            egui::RichText::new(meta.path.display().to_string())
+                                                .small()
+                                                .weak(),
+                                        );
+                                    });
+                                }
                             });
-                        }
-                    });
-                }
-            });
+                    }
+                },
+            );
+
+            if welcome_response.should_close() {
+                close_welcome = true;
+            }
 
             if open_new {
                 self.open_new_project_dialog();
             }
             if let Some(p) = load_path {
-                self.load_agd(device, queue, &p);
-                self.show_welcome_screen = false;
+                self.pending_path = Some(p);
+                if !self.is_dirty() {
+                    self.show_welcome_screen = false;
+                }
+                self.request_open_project(device, queue);
             }
             if close_welcome {
                 self.show_welcome_screen = false;
             }
+        }
+
+        if self.dirty_confirm_open {
+            let mut discard = false;
+            let mut save = false;
+            let mut cancel = false;
+            let response = egui::Modal::new(egui::Id::NULL.with("dirty_document_confirmation"))
+                .show(root_ui.ctx(), |ui| {
+                    ui.heading("Modifications non enregistrées");
+                    ui.add_space(6.0);
+                    ui.label("Le document courant contient des modifications. Que faire ?");
+                    ui.add_space(10.0);
+                    if ui.button("Enregistrer puis continuer").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Ignorer les modifications").clicked() {
+                        discard = true;
+                    }
+                    if ui.button("Annuler").clicked() {
+                        cancel = true;
+                    }
+                });
+            if response.should_close() {
+                cancel = true;
+            }
+            if cancel {
+                self.dirty_confirm_open = false;
+                self.pending_action = None;
+                self.pending_path = None;
+                self.save_follow_up = None;
+            } else if save {
+                self.dirty_confirm_open = false;
+                self.save_follow_up = self.pending_action.take();
+                self.file_dialog.open(
+                    FileDialogKind::SaveAgd,
+                    self.current_project_path.as_deref(),
+                );
+            } else if discard {
+                self.dirty_confirm_open = false;
+                if let Some(action) = self.pending_action.take() {
+                    self.execute_pending_action(action, device, queue);
+                }
+            }
+        }
+
+        match self.file_dialog.show(root_ui.ctx()) {
+            FileDialogAction::Open(path) => self.load_agd(device, queue, &path),
+            FileDialogAction::Save(path) => self.save_agd(device, queue, &path),
+            FileDialogAction::Export(path) => self.export_png(device, queue, &path),
+            FileDialogAction::Cancel => {
+                self.save_follow_up = None;
+                self.pending_path = None;
+            }
+            FileDialogAction::None => {}
         }
     }
 }
@@ -1991,7 +2646,10 @@ fn render_circular_loupe(
     center_rgb: [f32; 3],
     patch: &[[u8; 4]],
 ) {
-    let screen_rect = ui.ctx().input(|i| i.raw.screen_rect).unwrap_or(ui.clip_rect());
+    let screen_rect = ui
+        .ctx()
+        .input(|i| i.raw.screen_rect)
+        .unwrap_or(ui.clip_rect());
     let r_lens = 46.0;
 
     // Décalage de la loupe par rapport au curseur pour ne pas masquer la zone sous la pointe
@@ -2035,9 +2693,15 @@ fn render_circular_loupe(
                 // N'affiche que les cellules dont le centre se situe dans le disque de la lentille
                 if (cell_center - loupe_center).length() <= r_lens + 2.0 {
                     let rgba = patch[idx];
-                    let col32 = egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+                    let col32 =
+                        egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
                     painter.rect_filled(cell_rect, 0.0, col32);
-                    painter.rect_stroke(cell_rect, 0.0, egui::Stroke::new(0.5, egui::Color32::from_black_alpha(40)), egui::StrokeKind::Middle);
+                    painter.rect_stroke(
+                        cell_rect,
+                        0.0,
+                        egui::Stroke::new(0.5, egui::Color32::from_black_alpha(40)),
+                        egui::StrokeKind::Middle,
+                    );
                 }
             }
         }
@@ -2046,25 +2710,95 @@ fn render_circular_loupe(
     // 3. Réticule central à fort contraste autour du pixel central (row=4, col=4)
     let center_min = egui::pos2(loupe_center.x - 5.0, loupe_center.y - 5.0);
     let center_rect = egui::Rect::from_min_size(center_min, egui::vec2(cell_size, cell_size));
-    painter.rect_stroke(center_rect, 0.0, egui::Stroke::new(2.0, egui::Color32::WHITE), egui::StrokeKind::Inside);
-    painter.rect_stroke(center_rect.expand(1.0), 0.0, egui::Stroke::new(1.0, egui::Color32::BLACK), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        center_rect,
+        0.0,
+        egui::Stroke::new(2.0, egui::Color32::WHITE),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        center_rect.expand(1.0),
+        0.0,
+        egui::Stroke::new(1.0, egui::Color32::BLACK),
+        egui::StrokeKind::Outside,
+    );
 
     // Repères en croix
     let tick_stroke_white = egui::Stroke::new(1.5, egui::Color32::WHITE);
     let tick_stroke_black = egui::Stroke::new(1.5, egui::Color32::BLACK);
-    painter.line_segment([egui::pos2(loupe_center.x - 16.0, loupe_center.y), egui::pos2(loupe_center.x - 6.0, loupe_center.y)], tick_stroke_black);
-    painter.line_segment([egui::pos2(loupe_center.x - 15.0, loupe_center.y), egui::pos2(loupe_center.x - 6.0, loupe_center.y)], tick_stroke_white);
-    painter.line_segment([egui::pos2(loupe_center.x + 6.0, loupe_center.y), egui::pos2(loupe_center.x + 16.0, loupe_center.y)], tick_stroke_black);
-    painter.line_segment([egui::pos2(loupe_center.x + 6.0, loupe_center.y), egui::pos2(loupe_center.x + 15.0, loupe_center.y)], tick_stroke_white);
-    painter.line_segment([egui::pos2(loupe_center.x, loupe_center.y - 16.0), egui::pos2(loupe_center.x, loupe_center.y - 6.0)], tick_stroke_black);
-    painter.line_segment([egui::pos2(loupe_center.x, loupe_center.y - 15.0), egui::pos2(loupe_center.x, loupe_center.y - 6.0)], tick_stroke_white);
-    painter.line_segment([egui::pos2(loupe_center.x, loupe_center.y + 6.0), egui::pos2(loupe_center.x, loupe_center.y + 16.0)], tick_stroke_black);
-    painter.line_segment([egui::pos2(loupe_center.x, loupe_center.y + 6.0), egui::pos2(loupe_center.x, loupe_center.y + 15.0)], tick_stroke_white);
+    painter.line_segment(
+        [
+            egui::pos2(loupe_center.x - 16.0, loupe_center.y),
+            egui::pos2(loupe_center.x - 6.0, loupe_center.y),
+        ],
+        tick_stroke_black,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(loupe_center.x - 15.0, loupe_center.y),
+            egui::pos2(loupe_center.x - 6.0, loupe_center.y),
+        ],
+        tick_stroke_white,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(loupe_center.x + 6.0, loupe_center.y),
+            egui::pos2(loupe_center.x + 16.0, loupe_center.y),
+        ],
+        tick_stroke_black,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(loupe_center.x + 6.0, loupe_center.y),
+            egui::pos2(loupe_center.x + 15.0, loupe_center.y),
+        ],
+        tick_stroke_white,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(loupe_center.x, loupe_center.y - 16.0),
+            egui::pos2(loupe_center.x, loupe_center.y - 6.0),
+        ],
+        tick_stroke_black,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(loupe_center.x, loupe_center.y - 15.0),
+            egui::pos2(loupe_center.x, loupe_center.y - 6.0),
+        ],
+        tick_stroke_white,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(loupe_center.x, loupe_center.y + 6.0),
+            egui::pos2(loupe_center.x, loupe_center.y + 16.0),
+        ],
+        tick_stroke_black,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(loupe_center.x, loupe_center.y + 6.0),
+            egui::pos2(loupe_center.x, loupe_center.y + 15.0),
+        ],
+        tick_stroke_white,
+    );
 
     // 4. Monture circulaire de la lentille (multi-anneaux blanc/gris)
-    painter.circle_stroke(loupe_center, r_lens, egui::Stroke::new(3.0, egui::Color32::WHITE));
-    painter.circle_stroke(loupe_center, r_lens - 1.5, egui::Stroke::new(1.0, egui::Color32::from_gray(90)));
-    painter.circle_stroke(loupe_center, r_lens + 1.5, egui::Stroke::new(1.0, egui::Color32::from_gray(90)));
+    painter.circle_stroke(
+        loupe_center,
+        r_lens,
+        egui::Stroke::new(3.0, egui::Color32::WHITE),
+    );
+    painter.circle_stroke(
+        loupe_center,
+        r_lens - 1.5,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+    );
+    painter.circle_stroke(
+        loupe_center,
+        r_lens + 1.5,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+    );
 
     // 5. Badge sous la lentille affichant le code hexadécimal et l'échantillon de couleur
     let badge_rect = egui::Rect::from_center_size(
@@ -2072,7 +2806,12 @@ fn render_circular_loupe(
         egui::vec2(110.0, 24.0),
     );
     painter.rect_filled(badge_rect, 6.0, egui::Color32::from_black_alpha(225));
-    painter.rect_stroke(badge_rect, 6.0, egui::Stroke::new(1.0, egui::Color32::from_gray(120)), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        badge_rect,
+        6.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+        egui::StrokeKind::Inside,
+    );
 
     let r_u8 = (center_rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
     let g_u8 = (center_rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -2084,7 +2823,12 @@ fn render_circular_loupe(
     );
     let center_color32 = egui::Color32::from_rgb(r_u8, g_u8, b_u8);
     painter.rect_filled(swatch_rect, 3.0, center_color32);
-    painter.rect_stroke(swatch_rect, 3.0, egui::Stroke::new(1.0, egui::Color32::WHITE), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        swatch_rect,
+        3.0,
+        egui::Stroke::new(1.0, egui::Color32::WHITE),
+        egui::StrokeKind::Inside,
+    );
 
     let hex_text = format!("#{:02X}{:02X}{:02X}", r_u8, g_u8, b_u8);
     painter.text(
@@ -2115,11 +2859,17 @@ fn render_rulers(
     );
     let left_ruler_rect = egui::Rect::from_min_max(
         egui::pos2(viewport_rect.left(), viewport_rect.top() + RULER_THICKNESS),
-        egui::pos2(viewport_rect.left() + RULER_THICKNESS, viewport_rect.bottom()),
+        egui::pos2(
+            viewport_rect.left() + RULER_THICKNESS,
+            viewport_rect.bottom(),
+        ),
     );
     let corner_rect = egui::Rect::from_min_max(
         viewport_rect.min,
-        egui::pos2(viewport_rect.left() + RULER_THICKNESS, viewport_rect.top() + RULER_THICKNESS),
+        egui::pos2(
+            viewport_rect.left() + RULER_THICKNESS,
+            viewport_rect.top() + RULER_THICKNESS,
+        ),
     );
 
     let top_painter = painter.with_clip_rect(top_ruler_rect);
@@ -2136,10 +2886,16 @@ fn render_rulers(
 
     // Dessin des fonds des règles avec bordures discrètes
     top_painter.rect_filled(top_ruler_rect, 0.0, ruler_bg);
-    top_painter.line_segment([top_ruler_rect.left_bottom(), top_ruler_rect.right_bottom()], ruler_border);
+    top_painter.line_segment(
+        [top_ruler_rect.left_bottom(), top_ruler_rect.right_bottom()],
+        ruler_border,
+    );
 
     left_painter.rect_filled(left_ruler_rect, 0.0, ruler_bg);
-    left_painter.line_segment([left_ruler_rect.right_top(), left_ruler_rect.right_bottom()], ruler_border);
+    left_painter.line_segment(
+        [left_ruler_rect.right_top(), left_ruler_rect.right_bottom()],
+        ruler_border,
+    );
 
     corner_painter.rect_filled(corner_rect, 0.0, egui::Color32::from_rgb(28, 30, 35));
     corner_painter.rect_stroke(corner_rect, 0.0, ruler_border, egui::StrokeKind::Inside);
@@ -2169,15 +2925,26 @@ fn render_rulers(
     };
 
     // Coordonnées visibles de la toile sur l'écran
-    let visible_canvas_min = canvas.screen_to_canvas([viewport_rect.left() * ppp, viewport_rect.top() * ppp], physical_screen_size, pan, zoom);
-    let visible_canvas_max = canvas.screen_to_canvas([viewport_rect.right() * ppp, viewport_rect.bottom() * ppp], physical_screen_size, pan, zoom);
+    let visible_canvas_min = canvas.screen_to_canvas(
+        [viewport_rect.left() * ppp, viewport_rect.top() * ppp],
+        physical_screen_size,
+        pan,
+        zoom,
+    );
+    let visible_canvas_max = canvas.screen_to_canvas(
+        [viewport_rect.right() * ppp, viewport_rect.bottom() * ppp],
+        physical_screen_size,
+        pan,
+        zoom,
+    );
 
     let start_x = ((visible_canvas_min[0] / minor_step as f32).floor() as i32) * minor_step;
     let end_x = ((visible_canvas_max[0] / minor_step as f32).ceil() as i32) * minor_step;
 
     // Règle horizontale (Haut)
     for cx in (start_x..=end_x).step_by(minor_step as usize) {
-        let sc_pt = canvas.canvas_to_egui_point([cx as f32, 0.0], physical_screen_size, pan, zoom, ppp);
+        let sc_pt =
+            canvas.canvas_to_egui_point([cx as f32, 0.0], physical_screen_size, pan, zoom, ppp);
         let screen_x = sc_pt.x;
         if screen_x < top_ruler_rect.left() || screen_x > top_ruler_rect.right() {
             continue;
@@ -2211,7 +2978,8 @@ fn render_rulers(
 
     // Règle verticale (Gauche) - Affichage vertical empilé pour éliminer tout débordement
     for cy in (start_y..=end_y).step_by(minor_step as usize) {
-        let sc_pt = canvas.canvas_to_egui_point([0.0, cy as f32], physical_screen_size, pan, zoom, ppp);
+        let sc_pt =
+            canvas.canvas_to_egui_point([0.0, cy as f32], physical_screen_size, pan, zoom, ppp);
         let screen_y = sc_pt.y;
         if screen_y < left_ruler_rect.top() || screen_y > left_ruler_rect.bottom() {
             continue;
@@ -2251,7 +3019,8 @@ fn render_rulers(
 
     // Repères dynamiques du pointeur courant sur les règles
     let cursor_canvas = canvas.screen_to_canvas(cursor_screen_pos, physical_screen_size, pan, zoom);
-    let cur_egui_pt = canvas.canvas_to_egui_point(cursor_canvas, physical_screen_size, pan, zoom, ppp);
+    let cur_egui_pt =
+        canvas.canvas_to_egui_point(cursor_canvas, physical_screen_size, pan, zoom, ppp);
 
     let indicator_color = egui::Color32::from_rgb(0, 180, 255);
     let ind_stroke = egui::Stroke::new(1.5, indicator_color);
@@ -2294,8 +3063,14 @@ fn render_pixel_grid(
 
     let grid_painter = painter.with_clip_rect(canvas_content_rect);
 
-    let phys_min = [canvas_content_rect.min.x * ppp, canvas_content_rect.min.y * ppp];
-    let phys_max = [canvas_content_rect.max.x * ppp, canvas_content_rect.max.y * ppp];
+    let phys_min = [
+        canvas_content_rect.min.x * ppp,
+        canvas_content_rect.min.y * ppp,
+    ];
+    let phys_max = [
+        canvas_content_rect.max.x * ppp,
+        canvas_content_rect.max.y * ppp,
+    ];
 
     let top_left = canvas.screen_to_canvas(phys_min, physical_screen_size, pan, zoom);
     let bottom_right = canvas.screen_to_canvas(phys_max, physical_screen_size, pan, zoom);
@@ -2313,17 +3088,44 @@ fn render_pixel_grid(
         // Fondu progressif entre 3.0x et 6.0x (semi-transparent)
         let alpha_factor = ((zoom - 3.0) / 3.0).clamp(0.0, 1.0);
         let alpha_u8 = (alpha_factor * 60.0) as u8;
-        let grid_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(200, 205, 220, alpha_u8));
+        let grid_stroke = egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(200, 205, 220, alpha_u8),
+        );
 
         for x in min_x..=max_x {
-            let p_top = canvas.canvas_to_egui_point([x as f32, min_y as f32], physical_screen_size, pan, zoom, ppp);
-            let p_bot = canvas.canvas_to_egui_point([x as f32, max_y as f32], physical_screen_size, pan, zoom, ppp);
+            let p_top = canvas.canvas_to_egui_point(
+                [x as f32, min_y as f32],
+                physical_screen_size,
+                pan,
+                zoom,
+                ppp,
+            );
+            let p_bot = canvas.canvas_to_egui_point(
+                [x as f32, max_y as f32],
+                physical_screen_size,
+                pan,
+                zoom,
+                ppp,
+            );
             grid_painter.line_segment([p_top, p_bot], grid_stroke);
         }
 
         for y in min_y..=max_y {
-            let p_left = canvas.canvas_to_egui_point([min_x as f32, y as f32], physical_screen_size, pan, zoom, ppp);
-            let p_right = canvas.canvas_to_egui_point([max_x as f32, y as f32], physical_screen_size, pan, zoom, ppp);
+            let p_left = canvas.canvas_to_egui_point(
+                [min_x as f32, y as f32],
+                physical_screen_size,
+                pan,
+                zoom,
+                ppp,
+            );
+            let p_right = canvas.canvas_to_egui_point(
+                [max_x as f32, y as f32],
+                physical_screen_size,
+                pan,
+                zoom,
+                ppp,
+            );
             grid_painter.line_segment([p_left, p_right], grid_stroke);
         }
     }
@@ -2344,8 +3146,10 @@ fn render_canvas_hud_pill(
     canvas: &Canvas,
 ) {
     let cur_canvas = canvas.screen_to_canvas(cursor_screen_pos, physical_screen_size, pan, zoom);
-    let is_inside_canvas = cur_canvas[0] >= 0.0 && cur_canvas[0] < canvas_w as f32
-        && cur_canvas[1] >= 0.0 && cur_canvas[1] < canvas_h as f32;
+    let is_inside_canvas = cur_canvas[0] >= 0.0
+        && cur_canvas[0] < canvas_w as f32
+        && cur_canvas[1] >= 0.0
+        && cur_canvas[1] < canvas_h as f32;
 
     let tool_name = match active_tool {
         ActiveTool::Brush => "🖌️ Pinceau",
@@ -2365,7 +3169,10 @@ fn render_canvas_hud_pill(
 
     let hud_frame = egui::Frame::new()
         .fill(egui::Color32::from_rgba_unmultiplied(22, 24, 29, 215))
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(75, 80, 95, 170)))
+        .stroke(egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(75, 80, 95, 170),
+        ))
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(12, 4));
 

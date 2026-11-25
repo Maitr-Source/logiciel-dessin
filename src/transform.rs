@@ -132,7 +132,10 @@ impl TransformRenderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Transform Pipeline Layout"),
-            bind_group_layouts: &[Some(&uniform_bind_group_layout), Some(&texture_bind_group_layout)],
+            bind_group_layouts: &[
+                Some(&uniform_bind_group_layout),
+                Some(&texture_bind_group_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -165,7 +168,9 @@ impl TransformRenderer {
         // Pipeline Cutout pour l'extraction masquée selon la sélection (Lasso / Rectangle)
         let cutout_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Transform Cutout Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/transform_cutout.wgsl"))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                "shaders/transform_cutout.wgsl"
+            ))),
         });
 
         let dummy_cutout = CutoutUniform {
@@ -233,14 +238,15 @@ impl TransformRenderer {
                 ],
             });
 
-        let cutout_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Transform Cutout Pipeline Layout"),
-            bind_group_layouts: &[
-                Some(&cutout_uniform_bind_group_layout),
-                Some(&cutout_textures_bind_group_layout),
-            ],
-            immediate_size: 0,
-        });
+        let cutout_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Transform Cutout Pipeline Layout"),
+                bind_group_layouts: &[
+                    Some(&cutout_uniform_bind_group_layout),
+                    Some(&cutout_textures_bind_group_layout),
+                ],
+                immediate_size: 0,
+            });
 
         let cutout_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Transform Cutout Render Pipeline"),
@@ -351,7 +357,11 @@ impl TransformRenderer {
             _pad0: 0.0,
             _pad1: [0.0; 2],
         };
-        queue.write_buffer(&self.cutout_uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
+        queue.write_buffer(
+            &self.cutout_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[uniform]),
+        );
 
         let textures_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Transform Cutout Textures Bind Group"),
@@ -411,6 +421,12 @@ pub struct TransformSession {
     pub drag_start_angle: f32,
 }
 
+impl Default for TransformSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TransformSession {
     pub fn new() -> Self {
         Self {
@@ -442,9 +458,9 @@ impl TransformSession {
 
         let local_corners = [
             [-hw, -hh], // Top-Left
-            [ hw, -hh], // Top-Right
-            [ hw,  hh], // Bottom-Right
-            [-hw,  hh], // Bottom-Left
+            [hw, -hh],  // Top-Right
+            [hw, hh],   // Bottom-Right
+            [-hw, hh],  // Bottom-Left
         ];
 
         let mut res = [[0.0, 0.0]; 4];

@@ -1,16 +1,11 @@
 //! Module de gestion vectorielle et bitmap des sélections (Lasso, Rectangle, Booléens)
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SelectionMode {
+    #[default]
     Replace,
     Add,
     Subtract,
-}
-
-impl Default for SelectionMode {
-    fn default() -> Self {
-        SelectionMode::Replace
-    }
 }
 
 /// Remplit ou met à jour le masque R8 (width x height) avec un rectangle
@@ -41,7 +36,11 @@ pub fn rasterize_rectangle(
         return mask.iter().any(|&b| b > 0);
     }
 
-    let val = if mode == SelectionMode::Subtract { 0u8 } else { 255u8 };
+    let val = if mode == SelectionMode::Subtract {
+        0u8
+    } else {
+        255u8
+    };
 
     for y in min_y..max_y {
         let row_start = y * (width as usize);
@@ -223,10 +222,18 @@ pub fn compute_selection_bounds(mask: &[u8], width: u32, height: u32) -> Option<
         for x in 0..w {
             if mask[row_offset + x] > 0 {
                 found = true;
-                if x < min_x { min_x = x; }
-                if x > max_x { max_x = x; }
-                if y < min_y { min_y = y; }
-                if y > max_y { max_y = y; }
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
             }
         }
     }

@@ -1,0 +1,3 @@
+# Seuil relevé : les signatures de rendu wgpu transmettent beaucoup d'état
+# (device, queue, vues, uniformes) et les regrouper nuirait à la lisibilité.
+too-many-arguments-threshold = 12

@@ -7,46 +7,22 @@
 
 #![allow(dead_code, unused_imports)]
 
-#[path = "../src/brush.rs"]
-mod brush;
-
-#[path = "../src/layer.rs"]
-mod layer;
-
-#[path = "../src/project.rs"]
-mod project;
-
-#[path = "../src/color.rs"]
-pub mod color;
-
-#[path = "../src/selection.rs"]
-pub mod selection;
-
-#[path = "../src/transform.rs"]
-pub mod transform;
-
-#[path = "../src/canvas.rs"]
-mod canvas;
-
-#[path = "../src/app.rs"]
-mod app;
-
-#[path = "../src/viewport.rs"]
-mod viewport;
-
-#[path = "../src/logo.rs"]
-pub mod logo;
+use logiciel_dessin::{
+    app, brush, canvas, color, layer, logo, project, selection, transform, viewport,
+};
 
 mod common;
 
+use app::{CanvasDialogContext, CanvasPreset, CanvasSizeDialogState};
 use canvas::Canvas;
-use app::{CanvasPreset, CanvasDialogContext, CanvasSizeDialogState};
 use viewport::SelectionOverlayRenderer;
 
 #[test]
 fn test_canvas_to_egui_point_projection_identity() {
     let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] test_canvas_to_egui_point_projection_identity: No headless WGPU context.");
+        eprintln!(
+            "[SKIP] test_canvas_to_egui_point_projection_identity: No headless WGPU context."
+        );
         return;
     };
 
@@ -54,11 +30,26 @@ fn test_canvas_to_egui_point_projection_identity() {
     assert_eq!(canvas.width, 1920);
     assert_eq!(canvas.height, 1080);
 
-    let test_screen_sizes = [[1920.0f32, 1080.0], [2560.0, 1440.0], [3840.0, 2160.0], [1366.0, 768.0]];
+    let test_screen_sizes = [
+        [1920.0f32, 1080.0],
+        [2560.0, 1440.0],
+        [3840.0, 2160.0],
+        [1366.0, 768.0],
+    ];
     let test_dpis = [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5];
     let test_zooms = [0.1f32, 0.5, 0.65, 1.0, 2.0, 5.0, 10.0, 20.0];
-    let test_pans = [[0.0f32, 0.0], [-350.0, 210.0], [600.0, -450.0], [120.0, 80.0]];
-    let test_canvas_positions = [[0.0f32, 0.0], [450.0, 320.0], [960.0, 540.0], [1920.0, 1080.0]];
+    let test_pans = [
+        [0.0f32, 0.0],
+        [-350.0, 210.0],
+        [600.0, -450.0],
+        [120.0, 80.0],
+    ];
+    let test_canvas_positions = [
+        [0.0f32, 0.0],
+        [450.0, 320.0],
+        [960.0, 540.0],
+        [1920.0, 1080.0],
+    ];
 
     for &canvas_pos in &test_canvas_positions {
         for &screen_size in &test_screen_sizes {
@@ -66,13 +57,16 @@ fn test_canvas_to_egui_point_projection_identity() {
                 for &zoom in &test_zooms {
                     for &pan in &test_pans {
                         // 1. Invoke genuine Canvas::canvas_to_egui_point method
-                        let egui_pt = canvas.canvas_to_egui_point(canvas_pos, screen_size, pan, zoom, ppp);
+                        let egui_pt =
+                            canvas.canvas_to_egui_point(canvas_pos, screen_size, pan, zoom, ppp);
 
                         // Physical screen size in pixels
                         let center_x = screen_size[0] * 0.5;
                         let center_y = screen_size[1] * 0.5;
-                        let phys_x = (canvas_pos[0] - canvas.width as f32 * 0.5) * zoom + center_x + pan[0];
-                        let phys_y = (canvas_pos[1] - canvas.height as f32 * 0.5) * zoom + center_y + pan[1];
+                        let phys_x =
+                            (canvas_pos[0] - canvas.width as f32 * 0.5) * zoom + center_x + pan[0];
+                        let phys_y =
+                            (canvas_pos[1] - canvas.height as f32 * 0.5) * zoom + center_y + pan[1];
 
                         // Expected point in logical egui points
                         let expected_egui_x = phys_x / ppp.max(0.01);
@@ -81,27 +75,38 @@ fn test_canvas_to_egui_point_projection_identity() {
                         assert!(
                             (egui_pt.x - expected_egui_x).abs() < 1e-4,
                             "DPI {} Zoom {} Pan {:?}: X mismatch: got {}, expected {}",
-                            ppp, zoom, pan, egui_pt.x, expected_egui_x
+                            ppp,
+                            zoom,
+                            pan,
+                            egui_pt.x,
+                            expected_egui_x
                         );
                         assert!(
                             (egui_pt.y - expected_egui_y).abs() < 1e-4,
                             "DPI {} Zoom {} Pan {:?}: Y mismatch: got {}, expected {}",
-                            ppp, zoom, pan, egui_pt.y, expected_egui_y
+                            ppp,
+                            zoom,
+                            pan,
+                            egui_pt.y,
+                            expected_egui_y
                         );
 
                         // 2. Test roundtrip: screen_to_canvas -> canvas_to_egui_point * ppp == screen_pos
                         let original_screen_pt = [phys_x, phys_y];
-                        let mapped_canvas = canvas.screen_to_canvas(original_screen_pt, screen_size, pan, zoom);
+                        let mapped_canvas =
+                            canvas.screen_to_canvas(original_screen_pt, screen_size, pan, zoom);
 
                         assert!(
                             (mapped_canvas[0] - canvas_pos[0]).abs() < 1e-3,
                             "Roundtrip X mismatch: got {}, expected {}",
-                            mapped_canvas[0], canvas_pos[0]
+                            mapped_canvas[0],
+                            canvas_pos[0]
                         );
                         assert!(
                             (mapped_canvas[1] - canvas_pos[1]).abs() < 1e-3,
                             "Roundtrip Y mismatch: got {}, expected {}",
-                            mapped_canvas[1], canvas_pos[1]
+                            mapped_canvas[1],
+                            canvas_pos[1]
                         );
                     }
                 }
@@ -110,7 +115,8 @@ fn test_canvas_to_egui_point_projection_identity() {
     }
 
     // 3. Defensive zero DPI test: must produce finite numbers without panic or NaN
-    let egui_pt_zero_dpi = canvas.canvas_to_egui_point([100.0, 100.0], [1920.0, 1080.0], [0.0, 0.0], 1.0, 0.0);
+    let egui_pt_zero_dpi =
+        canvas.canvas_to_egui_point([100.0, 100.0], [1920.0, 1080.0], [0.0, 0.0], 1.0, 0.0);
     assert!(egui_pt_zero_dpi.x.is_finite());
     assert!(egui_pt_zero_dpi.y.is_finite());
 }
@@ -159,11 +165,11 @@ fn test_canvas_size_dialog_state_defaults_and_presets() {
 
 #[test]
 fn test_canvas_size_dialog_validation_bounds() {
-    let mut dialog = CanvasSizeDialogState::default();
-
-    // Bounds: 64 is accepted
-    dialog.width_input = "64".to_string();
-    dialog.height_input = "64".to_string();
+    let mut dialog = CanvasSizeDialogState {
+        width_input: "64".to_string(),
+        height_input: "64".to_string(),
+        ..Default::default()
+    };
     assert_eq!(dialog.validate(), Ok((64, 64)));
 
     // Bounds: 8192 is accepted
@@ -279,7 +285,9 @@ fn test_gpu_canvas_reallocate_and_resize() {
 #[test]
 fn test_transform_session_invalidation_on_resize_and_reallocate() {
     let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] test_transform_session_invalidation_on_resize_and_reallocate: No headless WGPU context.");
+        eprintln!(
+            "[SKIP] test_transform_session_invalidation_on_resize_and_reallocate: No headless WGPU context."
+        );
         return;
     };
 
@@ -293,9 +301,18 @@ fn test_transform_session_invalidation_on_resize_and_reallocate() {
 
     // 2. Resize canvas: must invalidate transform session and clear textures
     canvas.resize_canvas(device, queue, 300, 300);
-    assert!(!canvas.transform_session.is_active, "Transform session must be inactive after resize");
-    assert!(canvas.transform_session.snapshot_texture.is_none(), "Snapshot texture must be None after resize");
-    assert!(canvas.transform_session.floating_texture.is_none(), "Floating texture must be None after resize");
+    assert!(
+        !canvas.transform_session.is_active,
+        "Transform session must be inactive after resize"
+    );
+    assert!(
+        canvas.transform_session.snapshot_texture.is_none(),
+        "Snapshot texture must be None after resize"
+    );
+    assert!(
+        canvas.transform_session.floating_texture.is_none(),
+        "Floating texture must be None after resize"
+    );
 
     // Safe cancel_transform does not panic even if called
     canvas.cancel_transform(device, queue);
@@ -307,7 +324,10 @@ fn test_transform_session_invalidation_on_resize_and_reallocate() {
 
     // 4. new_project invalidates transform session
     canvas.new_project(device, queue, 150, 150);
-    assert!(!canvas.transform_session.is_active, "Transform session must be inactive after new_project");
+    assert!(
+        !canvas.transform_session.is_active,
+        "Transform session must be inactive after new_project"
+    );
     assert!(canvas.transform_session.snapshot_texture.is_none());
     assert!(canvas.transform_session.floating_texture.is_none());
 
@@ -315,7 +335,10 @@ fn test_transform_session_invalidation_on_resize_and_reallocate() {
     assert!(canvas.start_transform(device, queue));
     assert!(canvas.transform_session.is_active);
     canvas.reallocate_system_textures(device, queue, 400, 400);
-    assert!(!canvas.transform_session.is_active, "Transform session must be inactive after reallocate_system_textures");
+    assert!(
+        !canvas.transform_session.is_active,
+        "Transform session must be inactive after reallocate_system_textures"
+    );
     assert!(canvas.transform_session.snapshot_texture.is_none());
     assert!(canvas.transform_session.floating_texture.is_none());
 }
@@ -465,7 +488,10 @@ fn test_app_logo_generation_and_view_toggles() {
 
     // Les pixels intérieurs doivent contenir de la couleur opaque
     let center_idx = (32 * 64 + 32) * 4;
-    assert!(logo_64[center_idx + 3] > 200, "Le centre du logo doit être opaque");
+    assert!(
+        logo_64[center_idx + 3] > 200,
+        "Le centre du logo doit être opaque"
+    );
 
     // 2. Vérification des états par défaut des options d'affichage
     let Some((device, queue)) = common::get_headless_gpu() else {
@@ -474,20 +500,32 @@ fn test_app_logo_generation_and_view_toggles() {
     };
 
     let app = app::DrawingApp::new(device, queue, 100, 100);
-    assert!(app.show_rulers, "Les règles doivent être activées par défaut");
-    assert!(app.show_pixel_grid, "La grille de pixels doit être activée par défaut");
+    assert!(
+        app.show_rulers,
+        "Les règles doivent être activées par défaut"
+    );
+    assert!(
+        app.show_pixel_grid,
+        "La grille de pixels doit être activée par défaut"
+    );
 }
 
 #[test]
 fn test_multi_res_ico_generation() {
     let ico_bytes = logo::generate_multi_res_ico();
-    assert!(ico_bytes.len() > 1000, "Le fichier .ico doit contenir des données valides");
+    assert!(
+        ico_bytes.len() > 1000,
+        "Le fichier .ico doit contenir des données valides"
+    );
 
     // En-tête ICONDIR
     assert_eq!(&ico_bytes[0..2], &[0, 0], "Réservé");
     assert_eq!(&ico_bytes[2..4], &[1, 0], "Type ICO = 1");
     let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]);
-    assert_eq!(count, 7, "Doit contenir 7 résolutions (16, 24, 32, 48, 64, 128, 256)");
+    assert_eq!(
+        count, 7,
+        "Doit contenir 7 résolutions (16, 24, 32, 48, 64, 128, 256)"
+    );
 
     // Écrit le fichier app.ico pour s'assurer qu'il est à jour pour la compilation des ressources Windows
     std::fs::write("app.ico", &ico_bytes).expect("Écriture app.ico");

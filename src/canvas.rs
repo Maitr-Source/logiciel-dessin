@@ -1,8 +1,24 @@
+use crate::brush::DabInstance;
+use crate::layer::{BlendMode, Layer, LayerUniform};
+use crate::project;
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
-use crate::brush::DabInstance;
-use crate::layer::{Layer, LayerUniform, BlendMode};
-use crate::project;
+
+/// Attend un mapping de buffer avec une borne temporelle : le rendu UI n'est
+/// jamais bloqué indéfiniment si le pilote GPU ne répond pas.
+fn wait_for_buffer_map(
+    device: &wgpu::Device,
+    rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+) -> bool {
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(std::time::Duration::from_secs(2)),
+    });
+    matches!(
+        rx.recv_timeout(std::time::Duration::from_millis(250)),
+        Ok(Ok(()))
+    )
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -23,7 +39,12 @@ pub struct DirtyRect {
 #[allow(dead_code)]
 impl DirtyRect {
     pub fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Calcule la bounding box minimale englobant l'ensemble des dabs avec une marge de 2 pixels,
@@ -107,6 +128,50 @@ impl DirtyRect {
     pub fn vram_bytes(&self) -> u64 {
         self.area() * 4
     }
+
+    /// Extrait les pixels RGBA8 de la zone de ce rectangle depuis un tampon
+    /// canvas complet. Utilisé comme instantané pour l'annulation d'un tracé.
+    pub fn extract_subtexture(&self, canvas: &[u8], canvas_w: u32, canvas_h: u32) -> Vec<u8> {
+        if canvas_w == 0 || canvas_h == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity((self.width * self.height * 4) as usize);
+        for row in 0..self.height {
+            let cy = (self.y + row).min(canvas_h - 1);
+            for col in 0..self.width {
+                let cx = (self.x + col).min(canvas_w - 1);
+                let idx = ((cy * canvas_w + cx) * 4) as usize;
+                if idx + 4 <= canvas.len() {
+                    out.extend_from_slice(&canvas[idx..idx + 4]);
+                } else {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Restaure un instantané RGBA8 précédemment extrait par
+    /// [`Self::extract_subtexture`] dans le tampon canvas.
+    pub fn restore_subtexture(&self, canvas: &mut [u8], canvas_w: u32, canvas_h: u32, sub: &[u8]) {
+        let mut sub_idx = 0;
+        for row in 0..self.height {
+            let cy = self.y + row;
+            if cy >= canvas_h {
+                break;
+            }
+            for col in 0..self.width {
+                let cx = self.x + col;
+                if cx < canvas_w && sub_idx + 4 <= sub.len() {
+                    let idx = ((cy * canvas_w + cx) * 4) as usize;
+                    if idx + 4 <= canvas.len() {
+                        canvas[idx..idx + 4].copy_from_slice(&sub[sub_idx..sub_idx + 4]);
+                    }
+                }
+                sub_idx += 4;
+            }
+        }
+    }
 }
 
 pub enum UndoAction {
@@ -135,6 +200,15 @@ pub enum UndoAction {
         layer_idx: usize,
         old_mode: BlendMode,
         new_mode: BlendMode,
+    },
+    LayerVisibilityChanged {
+        layer_idx: usize,
+        old_visible: bool,
+        new_visible: bool,
+    },
+    LayerCleared {
+        layer_idx: usize,
+        saved_texture: wgpu::Texture,
     },
 }
 
@@ -372,16 +446,16 @@ impl Canvas {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let stroke_view = stroke_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Nettoyage initial du tampon de tracé
-        let mut stroke_init_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Clear Stroke Scratch Init Encoder"),
-        });
+        let mut stroke_init_encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Clear Stroke Scratch Init Encoder"),
+            });
         {
             let _pass = stroke_init_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Clear Stroke Init Pass"),
@@ -485,7 +559,8 @@ impl Canvas {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let selection_mask_view = selection_mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let selection_mask_view =
+            selection_mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let selection_mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Selection Mask Sampler"),
@@ -719,50 +794,51 @@ impl Canvas {
         };
 
         // Pipeline d'accumulation pour le pinceau (Opération Max = ruban d'opacité uniforme)
-        let brush_stroke_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Brush Stroke Max Pipeline"),
-            layout: Some(&brush_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &brush_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(dab_vertex_layout.clone())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &brush_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Max,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Max,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let brush_stroke_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Brush Stroke Max Pipeline"),
+                layout: Some(&brush_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &brush_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(dab_vertex_layout.clone())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &brush_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Max,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Max,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
 
         // Pipeline direct pour la gomme (effacement direct sur le calque actif sans trou dans le composite)
         let brush_erase_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -831,7 +907,9 @@ impl Canvas {
 
         let layer_blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Layer Blit Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/layer_blit.wgsl"))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                "shaders/layer_blit.wgsl"
+            ))),
         });
 
         let layer_blit_pipeline_layout =
@@ -869,7 +947,8 @@ impl Canvas {
 
         let commit_stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Commit Stroke Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(r#"
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(
+                r#"
 struct StrokeUniform {
     opacity: f32,
     blend_mode: u32,
@@ -901,7 +980,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let col = textureSample(t_stroke, s_stroke, in.uv);
     return col * u_stroke.opacity;
 }
-"#)),
+"#,
+            )),
         });
 
         let commit_paint_pipeline_layout =
@@ -911,31 +991,32 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 immediate_size: 0,
             });
 
-        let commit_paint_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Commit Paint Pipeline"),
-            layout: Some(&commit_paint_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &commit_stroke_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &commit_stroke_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let commit_paint_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Commit Paint Pipeline"),
+                layout: Some(&commit_paint_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &commit_stroke_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &commit_stroke_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let dab_instance_capacity = 2048;
         let dab_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -995,12 +1076,63 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         canvas
     }
 
-    pub fn push_undo_action(&mut self, action: UndoAction) {
-        if self.undo_stack.len() >= 25 {
-            self.undo_stack.remove(0);
+    pub const MAX_UNDO_ACTIONS: usize = 25;
+    pub const UNDO_PIXEL_BUDGET: u64 = 512 * 1024 * 1024;
+
+    fn undo_action_bytes(action: &UndoAction, width: u32, height: u32) -> u64 {
+        match action {
+            UndoAction::PaintStroke { dirty_rect, .. } => {
+                u64::from(dirty_rect.width) * u64::from(dirty_rect.height) * 8
+            }
+            UndoAction::LayerRemoved { .. } | UndoAction::LayerCleared { .. } => {
+                u64::from(width) * u64::from(height) * 4
+            }
+            _ => 256,
         }
+    }
+
+    fn trim_undo_stack(stack: &mut Vec<UndoAction>, width: u32, height: u32) {
+        let mut used = 0u64;
+        let mut keep_from = 0usize;
+        for (idx, action) in stack.iter().enumerate() {
+            used = used.saturating_add(Self::undo_action_bytes(action, width, height));
+            if used > Self::UNDO_PIXEL_BUDGET || idx + 1 > Self::MAX_UNDO_ACTIONS {
+                keep_from = idx + 1;
+            }
+        }
+        if keep_from > 0 {
+            stack.drain(..keep_from);
+        }
+    }
+
+    pub fn push_undo_action(&mut self, action: UndoAction) {
+        Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
         self.undo_stack.push(action);
         self.redo_stack.clear();
+    }
+
+    /// Efface un calque en conservant son contenu dans la pile d'annulation.
+    pub fn clear_layer_with_undo(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+    ) -> bool {
+        let Some(snapshot) = self.snapshot_layer_texture(device, queue, layer_idx) else {
+            return false;
+        };
+        let color = if layer_idx == 0 {
+            wgpu::Color::WHITE
+        } else {
+            wgpu::Color::TRANSPARENT
+        };
+        self.layers[layer_idx].clear(queue, device, color);
+        self.needs_composite = true;
+        self.push_undo_action(UndoAction::LayerCleared {
+            layer_idx,
+            saved_texture: snapshot,
+        });
+        true
     }
 
     pub fn clear_stroke_texture(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
@@ -1264,11 +1396,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 });
             }
 
-            queue.write_buffer(
-                &self.dab_instance_buffer,
-                0,
-                bytemuck::cast_slice(dabs),
-            );
+            queue.write_buffer(&self.dab_instance_buffer, 0, bytemuck::cast_slice(dabs));
 
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Draw Stroke Dabs Encoder"),
@@ -1431,7 +1559,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     pub fn composite(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
-        let visible_indices: Vec<usize> = self.layers
+        let visible_indices: Vec<usize> = self
+            .layers
             .iter()
             .enumerate()
             .filter(|(_, l)| l.visible && l.opacity > 0.0)
@@ -1556,30 +1685,31 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
             }
 
-            if self.transform_session.is_active && layer_idx == self.transform_session.source_layer_idx {
-                if let Some(floating_view) = &self.transform_session.floating_view {
-                    let tf_uniform = crate::transform::TransformUniform {
-                        canvas_size: [self.width as f32, self.height as f32],
-                        dest_pos: self.transform_session.center,
-                        dest_size: self.transform_session.size,
-                        src_size: [
-                            self.transform_session.origin_rect[2] as f32,
-                            self.transform_session.origin_rect[3] as f32,
-                        ],
-                        angle: self.transform_session.angle,
-                        flip_h: if self.transform_session.flip_h { 1 } else { 0 },
-                        flip_v: if self.transform_session.flip_v { 1 } else { 0 },
-                        opacity: 1.0,
-                    };
-                    self.transform_renderer.render(
-                        &mut encoder,
-                        render_view,
-                        floating_view,
-                        device,
-                        queue,
-                        tf_uniform,
-                    );
-                }
+            if self.transform_session.is_active
+                && layer_idx == self.transform_session.source_layer_idx
+                && let Some(floating_view) = &self.transform_session.floating_view
+            {
+                let tf_uniform = crate::transform::TransformUniform {
+                    canvas_size: [self.width as f32, self.height as f32],
+                    dest_pos: self.transform_session.center,
+                    dest_size: self.transform_session.size,
+                    src_size: [
+                        self.transform_session.origin_rect[2] as f32,
+                        self.transform_session.origin_rect[3] as f32,
+                    ],
+                    angle: self.transform_session.angle,
+                    flip_h: if self.transform_session.flip_h { 1 } else { 0 },
+                    flip_v: if self.transform_session.flip_v { 1 } else { 0 },
+                    opacity: 1.0,
+                };
+                self.transform_renderer.render(
+                    &mut encoder,
+                    render_view,
+                    floating_view,
+                    device,
+                    queue,
+                    tf_uniform,
+                );
             }
 
             current_target = next_target;
@@ -1632,6 +1762,89 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     #[allow(dead_code)]
     pub fn save_undo_state(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue) {
         // Remplacé par l'enregistrement automatique dirty-rect dans commit_stroke
+    }
+
+    fn snapshot_layer_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+    ) -> Option<wgpu::Texture> {
+        let layer = self.layers.get(layer_idx)?;
+        let snapshot = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Layer Undo Snapshot"),
+            size: wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Layer Snapshot Encoder"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &layer.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &snapshot,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        Some(snapshot)
+    }
+
+    fn restore_layer_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+        source: &wgpu::Texture,
+    ) -> bool {
+        let Some(layer) = self.layers.get(layer_idx) else {
+            return false;
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Layer Restore Encoder"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &layer.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        true
     }
 
     pub fn undo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
@@ -1723,9 +1936,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
                 queue.submit(std::iter::once(encoder.finish()));
 
-                if self.redo_stack.len() >= 25 {
-                    self.redo_stack.remove(0);
-                }
+                Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
                 self.redo_stack.push(UndoAction::PaintStroke {
                     layer_idx,
                     dirty_rect,
@@ -1739,9 +1950,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     if self.active_layer >= self.layers.len() {
                         self.active_layer = self.layers.len().saturating_sub(1);
                     }
-                    if self.redo_stack.len() >= 25 {
-                        self.redo_stack.remove(0);
-                    }
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
                     self.redo_stack.push(UndoAction::LayerRemoved {
                         layer_idx,
                         saved_layer: Box::new(removed),
@@ -1758,9 +1967,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 let insert_idx = layer_idx.min(self.layers.len());
                 self.layers.insert(insert_idx, *saved_layer);
                 self.active_layer = insert_idx;
-                if self.redo_stack.len() >= 25 {
-                    self.redo_stack.remove(0);
-                }
+                Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
                 self.redo_stack.push(UndoAction::LayerAdded {
                     layer_idx: insert_idx,
                 });
@@ -1773,9 +1980,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             } => {
                 if layer_idx < self.layers.len() {
                     self.layers[layer_idx].set_opacity(queue, old_opacity);
-                    if self.redo_stack.len() >= 25 {
-                        self.redo_stack.remove(0);
-                    }
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
                     self.redo_stack.push(UndoAction::LayerOpacityChanged {
                         layer_idx,
                         old_opacity,
@@ -1794,13 +1999,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     } else if self.active_layer == to_idx {
                         self.active_layer = from_idx;
                     }
-                    if self.redo_stack.len() >= 25 {
-                        self.redo_stack.remove(0);
-                    }
-                    self.redo_stack.push(UndoAction::LayerOrderChanged {
-                        from_idx,
-                        to_idx,
-                    });
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                    self.redo_stack
+                        .push(UndoAction::LayerOrderChanged { from_idx, to_idx });
                     true
                 } else {
                     false
@@ -1813,9 +2014,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             } => {
                 if layer_idx < self.layers.len() {
                     self.layers[layer_idx].set_blend_mode(queue, old_mode);
-                    if self.redo_stack.len() >= 25 {
-                        self.redo_stack.remove(0);
-                    }
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
                     self.redo_stack.push(UndoAction::LayerBlendModeChanged {
                         layer_idx,
                         old_mode,
@@ -1825,6 +2024,39 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 } else {
                     false
                 }
+            }
+            UndoAction::LayerVisibilityChanged {
+                layer_idx,
+                old_visible,
+                new_visible,
+            } => {
+                if let Some(layer) = self.layers.get_mut(layer_idx) {
+                    layer.visible = old_visible;
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                    self.redo_stack.push(UndoAction::LayerVisibilityChanged {
+                        layer_idx,
+                        old_visible,
+                        new_visible,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayerCleared {
+                layer_idx,
+                saved_texture,
+            } => {
+                let redo_snapshot = self.snapshot_layer_texture(device, queue, layer_idx);
+                let restored = self.restore_layer_texture(device, queue, layer_idx, &saved_texture);
+                if restored && let Some(snapshot) = redo_snapshot {
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                    self.redo_stack.push(UndoAction::LayerCleared {
+                        layer_idx,
+                        saved_texture: snapshot,
+                    });
+                }
+                restored
             }
         };
 
@@ -1923,9 +2155,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
                 queue.submit(std::iter::once(encoder.finish()));
 
-                if self.undo_stack.len() >= 25 {
-                    self.undo_stack.remove(0);
-                }
+                Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
                 self.undo_stack.push(UndoAction::PaintStroke {
                     layer_idx,
                     dirty_rect,
@@ -1939,9 +2169,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     if self.active_layer >= self.layers.len() {
                         self.active_layer = self.layers.len().saturating_sub(1);
                     }
-                    if self.undo_stack.len() >= 25 {
-                        self.undo_stack.remove(0);
-                    }
+                    Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
                     self.undo_stack.push(UndoAction::LayerRemoved {
                         layer_idx,
                         saved_layer: Box::new(removed),
@@ -1958,9 +2186,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 let insert_idx = layer_idx.min(self.layers.len());
                 self.layers.insert(insert_idx, *saved_layer);
                 self.active_layer = insert_idx;
-                if self.undo_stack.len() >= 25 {
-                    self.undo_stack.remove(0);
-                }
+                Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
                 self.undo_stack.push(UndoAction::LayerAdded {
                     layer_idx: insert_idx,
                 });
@@ -1973,9 +2199,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             } => {
                 if layer_idx < self.layers.len() {
                     self.layers[layer_idx].set_opacity(queue, new_opacity);
-                    if self.undo_stack.len() >= 25 {
-                        self.undo_stack.remove(0);
-                    }
+                    Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
                     self.undo_stack.push(UndoAction::LayerOpacityChanged {
                         layer_idx,
                         old_opacity,
@@ -1994,13 +2218,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     } else if self.active_layer == to_idx {
                         self.active_layer = from_idx;
                     }
-                    if self.undo_stack.len() >= 25 {
-                        self.undo_stack.remove(0);
-                    }
-                    self.undo_stack.push(UndoAction::LayerOrderChanged {
-                        from_idx,
-                        to_idx,
-                    });
+                    Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                    self.undo_stack
+                        .push(UndoAction::LayerOrderChanged { from_idx, to_idx });
                     true
                 } else {
                     false
@@ -2013,9 +2233,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             } => {
                 if layer_idx < self.layers.len() {
                     self.layers[layer_idx].set_blend_mode(queue, new_mode);
-                    if self.undo_stack.len() >= 25 {
-                        self.undo_stack.remove(0);
-                    }
+                    Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
                     self.undo_stack.push(UndoAction::LayerBlendModeChanged {
                         layer_idx,
                         old_mode,
@@ -2024,6 +2242,48 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     true
                 } else {
                     false
+                }
+            }
+            UndoAction::LayerVisibilityChanged {
+                layer_idx,
+                old_visible,
+                new_visible,
+            } => {
+                if let Some(layer) = self.layers.get_mut(layer_idx) {
+                    layer.visible = new_visible;
+                    Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                    self.undo_stack.push(UndoAction::LayerVisibilityChanged {
+                        layer_idx,
+                        old_visible,
+                        new_visible,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayerCleared {
+                layer_idx,
+                saved_texture: _,
+            } => {
+                let undo_snapshot = self.snapshot_layer_texture(device, queue, layer_idx);
+                if layer_idx >= self.layers.len() {
+                    false
+                } else {
+                    let color = if layer_idx == 0 {
+                        wgpu::Color::WHITE
+                    } else {
+                        wgpu::Color::TRANSPARENT
+                    };
+                    self.layers[layer_idx].clear(queue, device, color);
+                    if let Some(snapshot) = undo_snapshot {
+                        Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                        self.undo_stack.push(UndoAction::LayerCleared {
+                            layer_idx,
+                            saved_texture: snapshot,
+                        });
+                    }
+                    true
                 }
             }
         };
@@ -2071,7 +2331,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256
         let unpadded_bytes = copy_w * 4;
-        let padded_bytes_per_row = ((unpadded_bytes + align - 1) / align) * align;
+        let padded_bytes_per_row = unpadded_bytes.div_ceil(align) * align;
         let buffer_size = (padded_bytes_per_row * copy_h) as u64;
 
         let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2118,47 +2378,170 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-        if rx.recv().ok()?.is_ok() {
-            if let Ok(data) = slice.get_mapped_range() {
+        if !wait_for_buffer_map(device, &rx) {
+            return None;
+        }
+        if let Ok(data) = slice.get_mapped_range() {
+            let mut patch_pixels = Vec::with_capacity((size * size) as usize);
+
+            for py in 0..size {
+                let canvas_y = (origin_y + py as i32).clamp(0, self.height as i32 - 1) as u32;
+                let buf_y = canvas_y - rect_y0;
+
+                for px in 0..size {
+                    let canvas_x = (origin_x + px as i32).clamp(0, self.width as i32 - 1) as u32;
+                    let buf_x = canvas_x - rect_x0;
+
+                    let byte_offset = (buf_y * padded_bytes_per_row + buf_x * 4) as usize;
+                    let rgba = [
+                        data[byte_offset],
+                        data[byte_offset + 1],
+                        data[byte_offset + 2],
+                        data[byte_offset + 3],
+                    ];
+                    patch_pixels.push(rgba);
+                }
+            }
+
+            let center_buf_x = (cx_clamped as u32) - rect_x0;
+            let center_buf_y = (cy_clamped as u32) - rect_y0;
+            let center_offset = (center_buf_y * padded_bytes_per_row + center_buf_x * 4) as usize;
+            let center_rgb = [
+                data[center_offset] as f32 / 255.0,
+                data[center_offset + 1] as f32 / 255.0,
+                data[center_offset + 2] as f32 / 255.0,
+            ];
+
+            drop(data);
+            staging_buffer.unmap();
+            return Some((center_rgb, patch_pixels));
+        }
+        None
+    }
+
+    /// Variante non bloquante de `sample_patch` : le résultat est transmis au
+    /// callback une fois le mapping GPU terminé, sans attendre dans la trame.
+    pub fn sample_patch_async<F>(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cx: f32,
+        cy: f32,
+        size: u32,
+        on_result: F,
+    ) -> bool
+    where
+        F: FnOnce(([f32; 3], Vec<[u8; 4]>)) + Send + 'static,
+    {
+        if self.width == 0 || self.height == 0 || size == 0 {
+            return false;
+        }
+
+        let cx_clamped = (cx.round() as i32).clamp(0, self.width as i32 - 1);
+        let cy_clamped = (cy.round() as i32).clamp(0, self.height as i32 - 1);
+        let radius = (size / 2) as i32;
+        let origin_x = cx_clamped - radius;
+        let origin_y = cy_clamped - radius;
+        let rect_x0 = origin_x.clamp(0, self.width as i32) as u32;
+        let rect_x1 = (origin_x + size as i32).clamp(0, self.width as i32) as u32;
+        let rect_y0 = origin_y.clamp(0, self.height as i32) as u32;
+        let rect_y1 = (origin_y + size as i32).clamp(0, self.height as i32) as u32;
+        let copy_w = rect_x1.saturating_sub(rect_x0);
+        let copy_h = rect_y1.saturating_sub(rect_y0);
+        if copy_w == 0 || copy_h == 0 {
+            return false;
+        }
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = (copy_w * 4).div_ceil(align) * align;
+        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Async Patch Sample Buffer"),
+            size: (u64::from(padded_bytes_per_row) * u64::from(copy_h)).max(u64::from(align)),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Async Sample Patch Encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.composite_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: rect_x0,
+                    y: rect_y0,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(copy_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: copy_w,
+                height: copy_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let callback_buffer = staging_buffer.clone();
+        let canvas_width = self.width;
+        let canvas_height = self.height;
+        staging_buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                if result.is_err() {
+                    return;
+                }
+                let slice = callback_buffer.slice(..);
+                let Ok(data) = slice.get_mapped_range() else {
+                    return;
+                };
                 let mut patch_pixels = Vec::with_capacity((size * size) as usize);
-
                 for py in 0..size {
-                    let canvas_y = (origin_y + py as i32).clamp(0, self.height as i32 - 1) as u32;
-                    let buf_y = canvas_y - rect_y0;
-
+                    let canvas_y = (origin_y + py as i32).clamp(0, canvas_height as i32 - 1) as u32;
+                    let buf_y = canvas_y.saturating_sub(rect_y0);
                     for px in 0..size {
-                        let canvas_x = (origin_x + px as i32).clamp(0, self.width as i32 - 1) as u32;
-                        let buf_x = canvas_x - rect_x0;
-
-                        let byte_offset = (buf_y * padded_bytes_per_row + buf_x * 4) as usize;
-                        let rgba = [
-                            data[byte_offset],
-                            data[byte_offset + 1],
-                            data[byte_offset + 2],
-                            data[byte_offset + 3],
-                        ];
-                        patch_pixels.push(rgba);
+                        let canvas_x =
+                            (origin_x + px as i32).clamp(0, canvas_width as i32 - 1) as u32;
+                        let buf_x = canvas_x.saturating_sub(rect_x0);
+                        let offset = (buf_y * padded_bytes_per_row + buf_x * 4) as usize;
+                        if offset + 3 >= data.len() {
+                            continue;
+                        }
+                        patch_pixels.push([
+                            data[offset],
+                            data[offset + 1],
+                            data[offset + 2],
+                            data[offset + 3],
+                        ]);
                     }
                 }
-
-                let center_buf_x = (cx_clamped as u32) - rect_x0;
-                let center_buf_y = (cy_clamped as u32) - rect_y0;
-                let center_offset = (center_buf_y * padded_bytes_per_row + center_buf_x * 4) as usize;
-                let center_rgb = [
-                    data[center_offset] as f32 / 255.0,
-                    data[center_offset + 1] as f32 / 255.0,
-                    data[center_offset + 2] as f32 / 255.0,
-                ];
-
+                let center_x = (cx_clamped as u32).saturating_sub(rect_x0);
+                let center_y = (cy_clamped as u32).saturating_sub(rect_y0);
+                let center_offset = (center_y * padded_bytes_per_row + center_x * 4) as usize;
+                let center_rgb = if center_offset + 2 < data.len() {
+                    [
+                        data[center_offset] as f32 / 255.0,
+                        data[center_offset + 1] as f32 / 255.0,
+                        data[center_offset + 2] as f32 / 255.0,
+                    ]
+                } else {
+                    [0.0; 3]
+                };
                 drop(data);
-                staging_buffer.unmap();
-                return Some((center_rgb, patch_pixels));
-            }
-        }
-        staging_buffer.unmap();
-        None
+                callback_buffer.unmap();
+                on_result((center_rgb, patch_pixels));
+            });
+        true
     }
 
     pub fn sample_composite_pixel(
@@ -2168,7 +2551,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         canvas_x: f32,
         canvas_y: f32,
     ) -> Option<[f32; 3]> {
-        if canvas_x < 0.0 || canvas_y < 0.0 || canvas_x >= self.width as f32 || canvas_y >= self.height as f32 {
+        if canvas_x < 0.0
+            || canvas_y < 0.0
+            || canvas_x >= self.width as f32
+            || canvas_y >= self.height as f32
+        {
             return None;
         }
 
@@ -2216,26 +2603,30 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-        if rx.recv().ok()?.is_ok() {
-            if let Ok(data) = slice.get_mapped_range() {
-                let r = data[0] as f32 / 255.0;
-                let g = data[1] as f32 / 255.0;
-                let b = data[2] as f32 / 255.0;
-                drop(data);
-                staging_buffer.unmap();
-                return Some([r, g, b]);
-            }
+        if !wait_for_buffer_map(device, &rx) {
+            return None;
         }
-        staging_buffer.unmap();
+        if let Ok(data) = slice.get_mapped_range() {
+            let r = data[0] as f32 / 255.0;
+            let g = data[1] as f32 / 255.0;
+            let b = data[2] as f32 / 255.0;
+            drop(data);
+            staging_buffer.unmap();
+            return Some([r, g, b]);
+        }
         None
     }
 
-    pub fn export_png(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, String> {
+    pub fn export_png(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<String, String> {
         let unpadded_bytes_per_row = self.width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = ((unpadded_bytes_per_row + align - 1) / align) * align;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
         let buffer_size = (padded_bytes_per_row * self.height) as u64;
 
         let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2278,11 +2669,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-        rx.recv()
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("{:?}", e))?;
+        if !wait_for_buffer_map(device, &rx) {
+            return Err("Lecture GPU expirée".to_string());
+        }
 
         let data = slice.get_mapped_range().map_err(|e| format!("{:?}", e))?;
         let mut img_bytes = Vec::with_capacity((self.width * self.height * 4) as usize);
@@ -2294,14 +2684,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         drop(data);
         staging_buffer.unmap();
 
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let filename = format!("dessin_{}.png", timestamp);
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let filename = path.display().to_string();
 
         image::save_buffer(
-            &filename,
+            path,
             &img_bytes,
             self.width,
             self.height,
@@ -2320,7 +2710,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     ) -> Result<(), String> {
         let unpadded_bytes_per_row = self.width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = ((unpadded_bytes_per_row + align - 1) / align) * align;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
         let buffer_size = (padded_bytes_per_row * self.height) as u64;
 
         let mut agd_layers = Vec::with_capacity(self.layers.len());
@@ -2366,11 +2756,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             slice.map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-            rx.recv()
-                .map_err(|e| e.to_string())?
-                .map_err(|e| format!("{:?}", e))?;
+            if !wait_for_buffer_map(device, &rx) {
+                return Err("Lecture GPU expirée".to_string());
+            }
 
             let data = slice.get_mapped_range().map_err(|e| format!("{:?}", e))?;
             let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
@@ -2407,6 +2796,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         path: impl AsRef<std::path::Path>,
     ) -> Result<(), String> {
         let project = project::load_from_path(path)?;
+
+        if project.layers.is_empty() {
+            return Err("Projet invalide : aucun calque".to_string());
+        }
+        let limits = device.limits();
+        if project.width > limits.max_texture_dimension_2d
+            || project.height > limits.max_texture_dimension_2d
+        {
+            return Err(format!(
+                "Dimensions {} x {} au-delà des limites GPU ({} px)",
+                project.width, project.height, limits.max_texture_dimension_2d
+            ));
+        }
+        let row_bytes = u64::from(project.width) * 4;
+        let align = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let padded = row_bytes.div_ceil(align) * align;
+        if padded.saturating_mul(u64::from(project.height)) > limits.max_buffer_size {
+            return Err("Projet trop volumineux pour les limites GPU".to_string());
+        }
 
         // Si les dimensions changent, réallouer les textures système du Canvas
         if project.width != self.width || project.height != self.height {
@@ -2494,7 +2902,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.composite_view = self.composite_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.composite_view = self
+            .composite_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
         self.ping_pong_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Canvas Ping-Pong Texture"),
@@ -2513,7 +2923,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.ping_pong_view = self.ping_pong_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.ping_pong_view = self
+            .ping_pong_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
         self.stroke_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Stroke Scratch Texture"),
@@ -2526,15 +2938,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        self.stroke_view = self.stroke_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.stroke_view = self
+            .stroke_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut stroke_clear_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Clear Stroke Scratch Reinit Encoder"),
-        });
+        let mut stroke_clear_encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Clear Stroke Scratch Reinit Encoder"),
+            });
         {
             let _pass = stroke_clear_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Clear Stroke Pass"),
@@ -2603,7 +3017,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        self.selection_mask_view = self.selection_mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.selection_mask_view = self
+            .selection_mask_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
         self.selection_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Selection Mask Bind Group"),
@@ -2628,11 +3044,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             has_selection: 0,
             _pad: 0.0,
         };
-        queue.write_buffer(&self.canvas_uniform_buffer, 0, bytemuck::cast_slice(&[canvas_uniform]));
+        queue.write_buffer(
+            &self.canvas_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[canvas_uniform]),
+        );
     }
 
     /// Crée un nouveau projet vierge avec les dimensions spécifiées
-    pub fn new_project(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+    pub fn new_project(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+    ) {
         self.transform_session = crate::transform::TransformSession::new();
         self.reallocate_system_textures(device, queue, width, height);
         self.layers.clear();
@@ -2670,7 +3096,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     /// Redimensionne la toile en conservant le contenu des calques existants ancré en haut à gauche
-    pub fn resize_canvas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, new_width: u32, new_height: u32) {
+    pub fn resize_canvas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        new_width: u32,
+        new_height: u32,
+    ) {
         if new_width == self.width && new_height == self.height {
             return;
         }
@@ -2699,7 +3131,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 old_layer.name.clone(),
                 &self.layer_blit_bind_group_layout,
                 &self.layer_sampler,
-                if i == 0 { wgpu::Color::WHITE } else { wgpu::Color::TRANSPARENT },
+                if i == 0 {
+                    wgpu::Color::WHITE
+                } else {
+                    wgpu::Color::TRANSPARENT
+                },
             );
             new_layer.visible = old_layer.visible;
             new_layer.set_opacity(queue, old_layer.opacity);
@@ -2746,7 +3182,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             has_selection: if self.has_selection { 1 } else { 0 },
             _pad: 0.0,
         };
-        queue.write_buffer(&self.canvas_uniform_buffer, 0, bytemuck::cast_slice(&[canvas_uniform]));
+        queue.write_buffer(
+            &self.canvas_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[canvas_uniform]),
+        );
     }
 
     pub fn upload_selection_mask(&self, queue: &wgpu::Queue) {
@@ -2837,7 +3277,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             return false;
         }
 
-        let bounds = match crate::selection::compute_selection_bounds(&self.selection_cpu_mask, self.width, self.height) {
+        let bounds = match crate::selection::compute_selection_bounds(
+            &self.selection_cpu_mask,
+            self.width,
+            self.height,
+        ) {
             Some(b) => b,
             None => return false,
         };
@@ -2959,7 +3403,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
 
         let bounds = if self.has_selection {
-            crate::selection::compute_selection_bounds(&self.selection_cpu_mask, self.width, self.height)
+            crate::selection::compute_selection_bounds(
+                &self.selection_cpu_mask,
+                self.width,
+                self.height,
+            )
         } else {
             Some([0, 0, self.width, self.height])
         };
@@ -3177,7 +3625,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     ) -> Option<Vec<u8>> {
         let unpadded_bytes_per_row = self.width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = ((unpadded_bytes_per_row + align - 1) / align) * align;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
         let buffer_size = (padded_bytes_per_row * self.height) as u64;
 
         let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3220,20 +3668,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-        if rx.recv().ok()?.is_ok() {
-            if let Ok(data) = slice.get_mapped_range() {
-                let mut img_bytes = Vec::with_capacity((self.width * self.height * 4) as usize);
-                for row in 0..self.height {
-                    let start = (row * padded_bytes_per_row) as usize;
-                    let end = start + unpadded_bytes_per_row as usize;
-                    img_bytes.extend_from_slice(&data[start..end]);
-                }
-                drop(data);
-                staging_buffer.unmap();
-                return Some(img_bytes);
+        if !wait_for_buffer_map(device, &rx) {
+            return None;
+        }
+        if let Ok(data) = slice.get_mapped_range() {
+            let mut img_bytes = Vec::with_capacity((self.width * self.height * 4) as usize);
+            for row in 0..self.height {
+                let start = (row * padded_bytes_per_row) as usize;
+                let end = start + unpadded_bytes_per_row as usize;
+                img_bytes.extend_from_slice(&data[start..end]);
             }
+            drop(data);
+            staging_buffer.unmap();
+            return Some(img_bytes);
         }
         None
     }
@@ -3252,7 +3700,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             return false;
         }
 
-        if canvas_x < 0.0 || canvas_y < 0.0 || canvas_x >= self.width as f32 || canvas_y >= self.height as f32 {
+        if canvas_x < 0.0
+            || canvas_y < 0.0
+            || canvas_x >= self.width as f32
+            || canvas_y >= self.height as f32
+        {
             return false;
         }
 

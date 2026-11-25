@@ -18,7 +18,7 @@ pub fn generate_multi_res_ico() -> Vec<u8> {
         let bi_planes: u16 = 1;
         let bi_bit_count: u16 = 32;
         let bi_compression: u32 = 0;
-        let and_stride = ((sz + 31) / 32) * 4;
+        let and_stride = sz.div_ceil(32) * 4;
         let bi_size_image: u32 = (sz * sz * 4) + (and_stride * sz);
 
         dib.extend_from_slice(&header_size.to_le_bytes());
@@ -203,9 +203,9 @@ fn sample_logo_pixel(x: f32, y: f32) -> (f32, f32, f32, f32) {
 
     // 3. Pastilles de couleurs sur la palette (Cyan, Or, Corail)
     let wells = [
-        (-0.25, -0.20, 0.08, 0.0, 0.95, 1.0),   // Cyan néon
-        (-0.40,  0.05, 0.08, 1.0, 0.75, 0.1),   // Or vibrant
-        (-0.28,  0.32, 0.08, 1.0, 0.25, 0.4),   // Rose corail
+        (-0.25, -0.20, 0.08, 0.0, 0.95, 1.0), // Cyan néon
+        (-0.40, 0.05, 0.08, 1.0, 0.75, 0.1),  // Or vibrant
+        (-0.28, 0.32, 0.08, 1.0, 0.25, 0.4),  // Rose corail
     ];
 
     for (wx, wy, wr, cr, cg, cb) in wells {
@@ -245,7 +245,7 @@ fn sample_logo_pixel(x: f32, y: f32) -> (f32, f32, f32, f32) {
     }
 
     // Pointe conique du stylet : ry in [0.35, 0.52]
-    if ry >= 0.35 && ry <= 0.52 {
+    if (0.35..=0.52).contains(&ry) {
         let cone_w = (1.0 - (ry - 0.35) / 0.17) * 0.065;
         if rx.abs() < cone_w {
             let is_nib = ry > 0.46;
