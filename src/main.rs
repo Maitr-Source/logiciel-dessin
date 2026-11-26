@@ -10,7 +10,9 @@ use winit::keyboard::{Key, NamedKey};
 use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use winit::window::{Window, WindowId};
 
-use logiciel_dessin::app::{DrawingApp, InputModifiers, PerfPhases};
+use logiciel_dessin::app::{
+    DrawingApp, InputModifiers, PerfPhases, clear_keyboard_focus, should_consume_tab,
+};
 use logiciel_dessin::viewport::{SelectionOverlayRenderer, ViewportRenderer};
 
 struct WgpuContext {
@@ -72,27 +74,22 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let logo_bytes = logiciel_dessin::logo::generate_app_logo(32);
-        let window_icon = winit::window::Icon::from_rgba(logo_bytes, 32, 32).ok();
-
-        // Winit n'applique l'icône qu'à ICON_SMALL (barre de titre). La
-        // barre des tâches Windows lit ICON_BIG : il faut donc fournir la
-        // même image via l'extension Windows, sinon elle affiche l'icône
-        // générique du processus.
-        #[cfg(windows)]
-        let taskbar_bytes = logiciel_dessin::logo::generate_app_logo(64);
-        #[cfg(windows)]
-        let taskbar_icon = winit::window::Icon::from_rgba(taskbar_bytes, 64, 64).ok();
+        // Une seule image, une seule icone : la barre de titre (ICON_SMALL) et
+        // la barre des taches Windows (ICON_BIG) doivent afficher exactement le
+        // meme logo, sinon Windows peut retomber sur l'icone generique du
+        // processus au moment du regroupement de la fenetre.
+        let logo_bytes = logiciel_dessin::logo::generate_app_logo(64);
+        let app_icon = winit::window::Icon::from_rgba(logo_bytes, 64, 64).ok();
 
         let mut win_attr = Window::default_attributes()
             .with_title("Atelier Dessin Rust - Studio Réactif")
             .with_inner_size(PhysicalSize::new(1280, 800));
 
-        if let Some(ref icon) = window_icon {
+        if let Some(ref icon) = app_icon {
             win_attr = win_attr.with_window_icon(Some(icon.clone()));
         }
         #[cfg(windows)]
-        if let Some(ref icon) = taskbar_icon {
+        if let Some(ref icon) = app_icon {
             win_attr = win_attr.with_taskbar_icon(Some(icon.clone()));
         }
 
@@ -105,11 +102,11 @@ impl ApplicationHandler for App {
                 return;
             }
         });
-        if let Some(ref icon) = window_icon {
+        if let Some(ref icon) = app_icon {
             window.set_window_icon(Some(icon.clone()));
         }
         #[cfg(windows)]
-        if let Some(ref icon) = taskbar_icon {
+        if let Some(ref icon) = app_icon {
             window.set_taskbar_icon(Some(icon.clone()));
         }
 
@@ -249,9 +246,38 @@ impl ApplicationHandler for App {
             return;
         };
 
-        let egui_resp = egui_state.on_window_event(&wgpu_ctx.window, &event);
-        if egui_resp.repaint {
-            wgpu_ctx.window.request_redraw();
+        let ppp = self.egui_ctx.pixels_per_point();
+        let shortcuts_blocked = app_state.are_shortcuts_blocked(&self.egui_ctx);
+        let mut consumed_by_app = false;
+
+        // Tab et Echap (volet pinceau) sont traites avant egui : sinon le
+        // focus se promene dans le dock gauche et le Tab suivant selectionne
+        // un outil au lieu de basculer l'interface.
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+            let pressed = key.state == ElementState::Pressed;
+            if matches!(key.logical_key.as_ref(), Key::Named(NamedKey::Tab))
+                && should_consume_tab(pressed, key.repeat, shortcuts_blocked)
+            {
+                app_state.toggle_fullscreen();
+                clear_keyboard_focus(&self.egui_ctx);
+                wgpu_ctx.window.request_redraw();
+                consumed_by_app = true;
+            } else if pressed
+                && app_state.brush_popup_open
+                && matches!(key.logical_key.as_ref(), Key::Named(NamedKey::Escape))
+            {
+                app_state.close_brush_popup();
+                clear_keyboard_focus(&self.egui_ctx);
+                wgpu_ctx.window.request_redraw();
+                consumed_by_app = true;
+            }
+        }
+
+        if !consumed_by_app {
+            let egui_resp = egui_state.on_window_event(&wgpu_ctx.window, &event);
+            if egui_resp.repaint {
+                wgpu_ctx.window.request_redraw();
+            }
         }
 
         let is_over_egui =
@@ -299,17 +325,6 @@ impl ApplicationHandler for App {
                     wgpu_ctx.window.request_redraw();
                 }
 
-                if app_state.brush_popup_open {
-                    // Le volet flottant suit le curseur sans lancer de tracé.
-                    app_state.update_cursor_hover(
-                        self.cursor_pos,
-                        screen_size,
-                        &wgpu_ctx.device,
-                        &wgpu_ctx.queue,
-                    );
-                    wgpu_ctx.window.request_redraw();
-                }
-
                 if self.is_left_pressed || app_state.is_panning {
                     app_state.handle_pointer_move(
                         self.cursor_pos,
@@ -327,24 +342,13 @@ impl ApplicationHandler for App {
                     self.modifiers.control_key(),
                 ));
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if !app_state.are_shortcuts_blocked(&self.egui_ctx) =>
-            {
-                match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Alt) => {
-                        let pressed = event.state == ElementState::Pressed;
-                        if app_state.is_alt_pressed != pressed {
-                            app_state.set_alt_pressed(pressed, &wgpu_ctx.device, &wgpu_ctx.queue);
-                            wgpu_ctx.window.request_redraw();
-                        }
-                    }
-                    Key::Named(NamedKey::Tab)
-                        if event.state == ElementState::Pressed && !event.repeat =>
-                    {
-                        app_state.toggle_fullscreen();
+            WindowEvent::KeyboardInput { event, .. } if !shortcuts_blocked => {
+                if let Key::Named(NamedKey::Alt) = event.logical_key.as_ref() {
+                    let pressed = event.state == ElementState::Pressed;
+                    if app_state.is_alt_pressed != pressed {
+                        app_state.set_alt_pressed(pressed, &wgpu_ctx.device, &wgpu_ctx.queue);
                         wgpu_ctx.window.request_redraw();
                     }
-                    _ => {}
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -354,7 +358,16 @@ impl ApplicationHandler for App {
 
                 match state {
                     ElementState::Pressed => {
-                        if !is_over_egui {
+                        // Un clic hors du volet le ferme sans tracer ni
+                        // redemarrer un trait : il ne sert qu'a le dismiss.
+                        if app_state.brush_popup_open
+                            && !app_state.is_brush_popup_hit(self.cursor_pos, ppp)
+                        {
+                            app_state.close_brush_popup();
+                            wgpu_ctx.window.request_redraw();
+                            return;
+                        }
+                        if !is_over_egui && !app_state.is_brush_popup_hit(self.cursor_pos, ppp) {
                             if button == MouseButton::Left {
                                 self.is_left_pressed = true;
                                 app_state.handle_pointer_down(
@@ -376,9 +389,12 @@ impl ApplicationHandler for App {
                                     &wgpu_ctx.queue,
                                 );
                                 wgpu_ctx.window.request_redraw();
-                            } else if button == MouseButton::Right {
-                                // Clic droit : bascule du volet Taille/Type de pinceau.
-                                app_state.toggle_brush_popup();
+                            } else if button == MouseButton::Right
+                                && app_state.is_pointer_over_canvas(self.cursor_pos, ppp)
+                            {
+                                // Clic droit sur le canevas : bascule du volet
+                                // Taille/Type, ancre a l'endroit du pointeur.
+                                app_state.toggle_brush_popup_at(self.cursor_pos, ppp);
                                 wgpu_ctx.window.request_redraw();
                             }
                         }
@@ -441,7 +457,9 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } if !is_over_egui => {
+            WindowEvent::MouseWheel { delta, .. }
+                if !is_over_egui && app_state.is_pointer_over_canvas(self.cursor_pos, ppp) =>
+            {
                 let (dx, dy) = match delta {
                     winit::event::MouseScrollDelta::LineDelta(x, y) => (x, y),
                     winit::event::MouseScrollDelta::PixelDelta(p) => {

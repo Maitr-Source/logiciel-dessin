@@ -4,6 +4,10 @@
 
 ### Corrigé
 
+- Volet Taille/Type de pinceau : il ne suit plus la souris. Il s'ouvre uniquement sur un clic droit dans le rectangle du canevas, fige son ancrage au point du clic et se ferme au choix d'un preset, avec `Échap` ou sur un clic à l'extérieur ; un clic gauche sur le canevas ne démarre alors aucun trait. Le relâchement droit reste sans effet.
+- `Tab` : la bascule d'interface est interceptée avant la livraison à egui et vide le focus clavier. Deux pressions successives ne déplacent plus le focus dans le dock gauche ni ne sélectionnent d'outil ; `Tab` continue de naviguer dans les champs de texte et les modales.
+- Icône Windows : une seule image 64 x 64 est désormais appliquée à `ICON_SMALL` et à `ICON_BIG`, avant et après la création de la fenêtre. Les deux canaux ne peuvent plus afficher des logos différents. Une icône déjà épinglée peut rester en cache dans Explorer jusqu'à un détache/réépinglage.
+- Calques/historique : les deux zones de défilement portent des identifiants distincts, la liste des calques a une hauteur bornée et la molette n'agit sur la vue que si le pointeur est dans le rectangle du canevas. Un scroll dans les calques ne défile plus l'historique.
 - Latence de tracé : `AutoVsync` utilisait une file de présentation de trois images et pouvait bloquer `get_current_texture()`. Le mode `Mailbox` est désormais sélectionné quand le pilote le prend en charge (DX12/Vulkan), avec repli sur `AutoVsync` : une seule image en attente, sans déchirure ni attente superflue.
 - Grandes formes : l'étirement synthétique des dabs de masque était plafonné à `tilt = 512`, soit environ 477 px. Au-delà, les cotés d'un rectangle s'arrêtaient avant les coins ; le facteur d'étirement n'est plus borné artificiellement.
 - Chemin chaud du tracé : suppression de copies inutiles des dabs et des réglages de pinceau à chaque événement de souris, réutilisation du vecteur de calques visibles et des libellés de passes pendant la composition.
@@ -14,7 +18,7 @@
 
 ### Ajouté
 
-- Interface : barre de menu à catégories non défilantes (Fichier, Édition, Affichage) regroupant les actions projet et utilitaires ; le dock latéral ne garde que les outils de dessin et la symétrie.
+- Interface : barre de menu à catégories non défilantes (Fichier, Édition, Affichage) regroupant les actions projet et utilitaires ; le dock latéral ne garde que les outils de dessin et la symétrie. Le panneau Calques adopte une liste compacte façon Procreate/Photoshop : vignettes 48 x 48 issues d'un cache GPU asynchrone (au plus une lecture par intervalle, fond damier pour la transparence), icônes d'action, badges d'état et réglages du calque actif (fusion, opacité, visibilité, alpha, écrêtage, masque).
 - Couleur : le nuancier n'enregistre plus les couleurs pendant la navigation dans la roue ; une couleur n'entre dans le LRU que lorsqu'elle est réellement utilisée (validation HEX/RGB/HSV, pipette, loupe, pot ou tracé), avec déduplication Delta-E.
 - Outil Ligne : polyligne par clics successifs, validation par double-clic ou Entrée, annulation par Échap ; extrémités Plat/Rond/Carré et jonctions Onglet/Rond/Biseau, avec repli sur Biseau au-delà de la limite d'onglet. Les réglages par défaut Rond/Rond conservent le rendu historique du segment unique.
 - Historique : 100 entrées affichées dans une zone défilante occupant toute la hauteur disponible du panneau, avec saut direct à un état ; le budget mémoire de 512 MiB reste inchangé.

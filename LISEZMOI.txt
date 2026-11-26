@@ -18,8 +18,9 @@ FONCTIONNALITES
     Affichage) pour les actions projet et les utilitaires ; dock lateral en
     grille 1 colonne x n lignes reserve aux outils de dessin et a la symetrie,
     boutons icone uniquement (atlas proceduraire 8x6, aucun emoji), infobulle
-    et etat actif colore. Le volet Taille/Type de pinceau reste masque et
-    s'ouvre et se ferme par un simple clic droit (bascule).
+    et etat actif colore. Le volet Taille/Type s'ouvre par clic droit sur le
+    canevas, reste ancre au point du clic, et se ferme au choix d'un preset,
+    avec Echap ou par un clic a l'exterieur (sans tracer).
     Le logo procedural est le meme dans l'app, la barre de titre et la barre
     des taches Windows (ICON_SMALL et ICON_BIG).
     HUD : outil, coordonnees ou dimensions, zoom, pression si fournie,
@@ -41,8 +42,10 @@ FONCTIONNALITES
     si elle est reellement utilisee : naviguer dans la roue ne la pollue pas.
   - Raccourcis : 36 actions dans un fichier texte et modale de
     reassignment (Ctrl+K), conflits detectes. Tab et Alt sont reserves.
-  - Calques : double-clic sur le nom pour renommer (undo), fusion vers le
-    calque inferieur ou aplatissement avec undo, redimensionnement du canevas
+  - Calques : panneau droit compact avec vignettes en cache asynchrone,
+    badges A/C/M, reglages du calque actif et zones de defilement separees
+    pour la liste et l'historique. Double-clic sur le nom pour renommer (undo),
+    fusion vers le calque inferieur ou aplatissement avec undo, redimensionnement du canevas
     annulable qui garde l'historique precedent, verrouillage alpha par calque.
     Presse-papiers interne : Ctrl+C/X/V copie/coupe/coller la selection dans
     un nouveau calque annulable.
@@ -65,8 +68,9 @@ RACCOURCIS PRINCIPAUX (identiques a ceux du README.md)
   M rectangle, L lasso, T transformation, U ligne, R rectangle, O ellipse.
   S : symetrie suivante. F3 : afficher/masquer le HUD. Ctrl+K : raccourcis.
   Alt maintenu : loupe pipette (sauf outils forme : tracé depuis le centre).
-  Clic droit : bascule du volet flottant Taille/Type de pinceau.
-  Tab : plein ecran (reserve au niveau fenetre).
+  Clic droit sur le canevas : ouvre le volet Taille/Type au point du clic ;
+    un second clic droit le referme, Echap aussi, ou un clic a l'exterieur.
+  Tab : plein ecran, consomme avant egui sans selectionner un outil du dock.
   Ctrl+N / Ctrl+O / Ctrl+S : nouveau / ouvrir / enregistrer un .agd.
   Ctrl+Shift+S : exporter un PNG au chemin choisi.
   Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z : annuler / retablir.
