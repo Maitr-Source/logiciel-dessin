@@ -83,6 +83,34 @@ pub fn execute_flood_fill(
         return None;
     }
 
+    // Toutes les valeurs de configuration doivent être finies : un NaN
+    // provenant de l'UI transformerait la couverture en NaN et rendrait le
+    // remplissage non déterministe. On borne également les plages utiles.
+    if !settings.tolerance.is_finite()
+        || !settings.feather.is_finite()
+        || !settings.opacity.is_finite()
+        || fill_color.iter().any(|c| !c.is_finite())
+    {
+        return None;
+    }
+    let tolerance = settings.tolerance.clamp(0.0, 1.0);
+    let feather = settings.feather.clamp(0.0, 0.5);
+    let opacity = settings.opacity.clamp(0.0, 1.0);
+    let fill_color = [
+        fill_color[0].clamp(0.0, 1.0),
+        fill_color[1].clamp(0.0, 1.0),
+        fill_color[2].clamp(0.0, 1.0),
+        fill_color[3].clamp(0.0, 1.0),
+    ];
+
+    // Un masque de sélection trop court est ignoré plutôt que indexé hors
+    // limites : cela peut arriver lorsqu'une toile est redimensionnée alors
+    // qu'une sélection était active.
+    let selection_mask = selection_mask.filter(|sel| sel.len() >= total_pixels);
+    let selected = |mask: Option<&[u8]>, idx: usize| -> bool {
+        mask.is_none_or(|m| m.get(idx).copied().unwrap_or(0) != 0)
+    };
+
     let seed_pixel = u64::from(start_y) * u64::from(width) + u64::from(start_x);
     let seed_idx = usize::try_from(seed_pixel)
         .ok()
@@ -104,132 +132,112 @@ pub fn execute_flood_fill(
     let mut max_y = start_y;
     let mut filled_any = false;
 
-    // Pile de segments pour le balayage par lignes : (x_left, x_right, y, dy)
-    let mut stack: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(1024);
-    stack.push((start_x as i32, start_x as i32, start_y as i32, 1));
-    stack.push((start_x as i32, start_x as i32, start_y as i32 - 1, -1));
+    let max_match_dist = tolerance + feather;
 
-    let max_match_dist = settings.tolerance + settings.feather;
+    // Couverture d'un pixel du calque source, ou `None` s'il est exclu par la
+    // sélection ou trop éloigné de la couleur de départ.
+    let coverage_at = |idx: usize| -> Option<u8> {
+        if !selected(selection_mask, idx) {
+            return None;
+        }
+        let byte_idx = idx * 4;
+        let cur_col = [
+            source_pixels[byte_idx],
+            source_pixels[byte_idx + 1],
+            source_pixels[byte_idx + 2],
+            source_pixels[byte_idx + 3],
+        ];
+        let dist = color_distance_norm(cur_col, target_color);
+        if dist > max_match_dist {
+            return None;
+        }
+        let cov = if dist <= tolerance {
+            1.0
+        } else if feather > 1e-5 {
+            (1.0 - (dist - tolerance) / feather).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (cov > 0.0).then(|| ((cov * 255.0).round() as u8).max(1))
+    };
 
-    while let Some((x1, x2, y, dy)) = stack.pop() {
+    // Pile de segments à visiter : (x_left, x_right_inclus, y).
+    // Chaque segment peut contenir plusieurs plages contiguës (forme en U,
+    // anneau, etc.) : toutes sont traitées, puis propagées aux deux lignes
+    // voisines. Le masque garantit qu'un pixel n'est traité qu'une fois, donc
+    // la terminaison.
+    let mut stack: Vec<(i32, i32, i32)> = Vec::with_capacity(1024);
+    stack.push((start_x as i32, start_x as i32, start_y as i32));
+
+    let last_x = width as i32 - 1;
+    while let Some((x1, x2, y)) = stack.pop() {
         if y < 0 || y >= height as i32 {
             continue;
         }
 
         let uy = y as u32;
-        let mut x = x1;
+        let mut scan = x1.clamp(0, last_x);
+        let end = x2.clamp(0, last_x);
 
-        // Étape 1 : expansion vers la gauche
-        while x >= 0 {
-            let px = x as u32;
-            let p_idx = pixel_index(px, uy, width);
-
-            if mask[p_idx] != 0 {
-                x -= 1;
-                continue;
-            }
-
-            // Vérification de la sélection active si présente
-            if selection_mask.is_some_and(|sel| sel[p_idx] == 0) {
-                break;
-            }
-
-            let byte_idx = p_idx * 4;
-            let cur_col = [
-                source_pixels[byte_idx],
-                source_pixels[byte_idx + 1],
-                source_pixels[byte_idx + 2],
-                source_pixels[byte_idx + 3],
-            ];
-
-            let dist = color_distance_norm(cur_col, target_color);
-            if dist > max_match_dist {
-                break;
-            }
-
-            let cov = if dist <= settings.tolerance {
-                1.0
-            } else if settings.feather > 1e-5 {
-                (1.0 - (dist - settings.tolerance) / settings.feather).clamp(0.0, 1.0)
-            } else {
-                0.0
+        while scan <= end {
+            let seed = scan as u32;
+            let seed_idx = pixel_index(seed, uy, width);
+            // Une plage déjà visitée ou hors sélection n'est pas une graine :
+            // on continue le balayage au lieu d'arrêter la ligne entière.
+            let cov = match coverage_at(seed_idx) {
+                Some(cov) if mask[seed_idx] == 0 => cov,
+                _ => {
+                    scan += 1;
+                    continue;
+                }
             };
+            mask[seed_idx] = cov;
+            filled_any = true;
 
-            if cov > 0.0 {
-                mask[p_idx] = ((cov * 255.0).round() as u8).max(1);
-                filled_any = true;
-                min_x = min_x.min(px);
-                max_x = max_x.max(px);
-                min_y = min_y.min(uy);
-                max_y = max_y.max(uy);
+            // Expansion vers la gauche puis vers la droite, sans jamais
+            // franchir un pixel déjà couvert (sinon on "traverserait" une
+            // autre région).
+            let mut left = seed;
+            while left > 0 {
+                let idx = pixel_index(left - 1, uy, width);
+                if mask[idx] != 0 {
+                    break;
+                }
+                let Some(cov) = coverage_at(idx) else {
+                    break;
+                };
+                mask[idx] = cov;
+                left -= 1;
             }
 
-            x -= 1;
-        }
-
-        let left_bound = x + 1;
-        let mut right_bound = x1;
-
-        // Étape 2 : expansion vers la droite
-        while right_bound < width as i32 {
-            let px = right_bound as u32;
-            let p_idx = pixel_index(px, uy, width);
-
-            if mask[p_idx] != 0 {
-                right_bound += 1;
-                continue;
+            let mut right = seed + 1;
+            while right < width {
+                let idx = pixel_index(right, uy, width);
+                if mask[idx] != 0 {
+                    break;
+                }
+                let Some(cov) = coverage_at(idx) else {
+                    break;
+                };
+                mask[idx] = cov;
+                right += 1;
             }
 
-            if selection_mask.is_some_and(|sel| sel[p_idx] == 0) {
-                break;
+            min_x = min_x.min(left);
+            max_x = max_x.max(right - 1);
+            min_y = min_y.min(uy);
+            max_y = max_y.max(uy);
+
+            // Propagation vers les deux lignes voisines : la forme peut être
+            // plus étroite ou plus large que la ligne d'origine.
+            if uy > 0 {
+                stack.push((left as i32, (right - 1) as i32, y - 1));
+            }
+            if uy + 1 < height {
+                stack.push((left as i32, (right - 1) as i32, y + 1));
             }
 
-            let byte_idx = p_idx * 4;
-            let cur_col = [
-                source_pixels[byte_idx],
-                source_pixels[byte_idx + 1],
-                source_pixels[byte_idx + 2],
-                source_pixels[byte_idx + 3],
-            ];
-
-            let dist = color_distance_norm(cur_col, target_color);
-            if dist > max_match_dist {
-                break;
-            }
-
-            let cov = if dist <= settings.tolerance {
-                1.0
-            } else if settings.feather > 1e-5 {
-                (1.0 - (dist - settings.tolerance) / settings.feather).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-
-            if cov > 0.0 {
-                mask[p_idx] = ((cov * 255.0).round() as u8).max(1);
-                filled_any = true;
-                min_x = min_x.min(px);
-                max_x = max_x.max(px);
-                min_y = min_y.min(uy);
-                max_y = max_y.max(uy);
-            }
-
-            right_bound += 1;
-        }
-
-        let actual_right = right_bound - 1;
-
-        // Étape 3 : propagation des nouvelles lignes adjacentes
-        if actual_right >= left_bound {
-            // Ligne dans la direction dy
-            stack.push((left_bound, actual_right, y + dy, dy));
-            // Ligne dans la direction opposée pour les embranchements en U
-            if x2 > actual_right + 1 {
-                stack.push((actual_right + 2, x2, y, -dy));
-            }
-            if left_bound < x1 {
-                stack.push((left_bound, x1 - 1, y, -dy));
-            }
+            scan = right as i32;
         }
     }
 
@@ -238,7 +246,7 @@ pub fn execute_flood_fill(
     }
 
     // Étape 4 : dilatation séparable (horizontale puis verticale). Le coût est
-    // O(aire × rayon) au lieu de O(aire × rayon²), avec deux petits tampons
+    // O(aire x rayon) au lieu de O(aire x rayon^2), avec deux petits tampons
     // limités à la boîte englobante au lieu d'une copie pleine toile.
     let expansion = settings.expansion.min(5);
     if expansion > 0 {
@@ -266,7 +274,7 @@ pub fn execute_flood_fill(
             }
             for x in min_x..=max_x {
                 let idx = pixel_index(x, y, width);
-                let allowed = selection_mask.is_none_or(|sel| sel[idx] != 0);
+                let allowed = selected(selection_mask, idx);
                 mask[idx] = if allowed {
                     row_buf[(x - min_x) as usize]
                 } else {
@@ -289,7 +297,7 @@ pub fn execute_flood_fill(
                     best = best.max(col_buf[(ny - min_y) as usize]);
                 }
                 let idx = pixel_index(x, y, width);
-                let allowed = selection_mask.is_none_or(|sel| sel[idx] != 0);
+                let allowed = selected(selection_mask, idx);
                 mask[idx] = if allowed { best } else { 0 };
             }
         }
@@ -300,7 +308,7 @@ pub fn execute_flood_fill(
     let src_r = fill_color[0];
     let src_g = fill_color[1];
     let src_b = fill_color[2];
-    let base_alpha = fill_color[3] * settings.opacity.clamp(0.0, 1.0);
+    let base_alpha = fill_color[3] * opacity;
 
     for y in min_y..=max_y {
         for x in min_x..=max_x {

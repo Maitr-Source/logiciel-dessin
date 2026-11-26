@@ -1,9 +1,46 @@
 # Changelog
 
+## 2026-11-26
+
+### Corrigé
+
+- Latence de tracé : `AutoVsync` utilisait une file de présentation de trois images et pouvait bloquer `get_current_texture()`. Le mode `Mailbox` est désormais sélectionné quand le pilote le prend en charge (DX12/Vulkan), avec repli sur `AutoVsync` : une seule image en attente, sans déchirure ni attente superflue.
+- Grandes formes : l'étirement synthétique des dabs de masque était plafonné à `tilt = 512`, soit environ 477 px. Au-delà, les cotés d'un rectangle s'arrêtaient avant les coins ; le facteur d'étirement n'est plus borné artificiellement.
+- Chemin chaud du tracé : suppression de copies inutiles des dabs et des réglages de pinceau à chaque événement de souris, réutilisation du vecteur de calques visibles et des libellés de passes pendant la composition.
+- Autosave : le calcul de la signature du document (clonage du nom de chaque calque et du chemin du projet) est désormais ignoré quand l'intervalle de 2 s n'est pas écoulé ; auparavant il s'exécutait à chaque frame.
+- Interpolation : le nombre d'évaluations Catmull-Rom par événement pointeur est maintenant proportionnel à la distance / à l'espacement des dabs (minimum 4 au lieu de 32), ce qui réduit le coût CPU des micro-mouvements.
+- GPU : suppression d'un `device.poll(PollType::Poll)` redondant à chaque frame (la boucle principale poll déjà le périphérique après la présentation).
+- Benchmark : nouveau scénario `frame` mesurant le couple `draw_dabs` + `composite` représentatif d'une frame de tracé réelle.
+
+### Ajouté
+
+- Interface : barre de menu à catégories non défilantes (Fichier, Édition, Affichage) regroupant les actions projet et utilitaires ; le dock latéral ne garde que les outils de dessin et la symétrie.
+- Couleur : le nuancier n'enregistre plus les couleurs pendant la navigation dans la roue ; une couleur n'entre dans le LRU que lorsqu'elle est réellement utilisée (validation HEX/RGB/HSV, pipette, loupe, pot ou tracé), avec déduplication Delta-E.
+- Outil Ligne : polyligne par clics successifs, validation par double-clic ou Entrée, annulation par Échap ; extrémités Plat/Rond/Carré et jonctions Onglet/Rond/Biseau, avec repli sur Biseau au-delà de la limite d'onglet. Les réglages par défaut Rond/Rond conservent le rendu historique du segment unique.
+- Historique : 100 entrées affichées dans une zone défilante occupant toute la hauteur disponible du panneau, avec saut direct à un état ; le budget mémoire de 512 MiB reste inchangé.
+- Pinceau : le volet Taille/Type s'ouvre et se ferme par un simple clic droit (bascule), suit le curseur et annule l'échantillonnage de loupe en cours ; le relâchement droit ne cloture aucun tracé. Alt retrouve son rôle unique de loupe et de modificateur géométrique des formes.
+- Typographie : suppression de tous les symboles décoratifs et emojis des fichiers du projet (ASCII + accents français uniquement) et ajout du test de garde `tests/text_sanity_tests.rs`.
+- Performance : le HUD affiche désormais le p95 par phase (dabs, autosave, composite, egui, rendu, present, poll) pour distinguer une composition coûteuse d'un pic périodique ; le benchmark accepte `--layers` jusqu'à 128 et propose le scénario `composite74` (74 calques exactement).
+- Calques : double-clic sur le nom d'un calque pour le renommer, fusion vers le calque inférieur et aplatissement, chacun avec une action d'annulation dédiée qui restaure textures, masque, opacité, fusion, visibilité et écrêtage.
+- Vue : action " Ajuster a la fenetre " (menu Affichage) qui cadre la totalité de la toile dans la fenêtre.
+- Symétrie : guides des axes de symétrie (horizontaux, verticaux, radiaux) affichés sur le canevas ; aimantation à une grille de pas réglable, avec arrondi au multiple le plus proche (à mi-chemin, `round` s'éloigne de zéro).
+- Presse-papiers interne : `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copient, coupent et collent la sélection ; le collage crée un nouveau calque annulable. La table de raccourcis passe à 36 actions.
+- Redimensionnement : `UndoAction::CanvasResized` restaure dimensions, calques, sélection et textures système ; les actions antérieures au redimensionnement restent dans l'historique.
+- Verrouillage alpha : bascule annulable par calque. Le shader `fs_alpha_lock` masque le trait par l'alpha d'origine et conserve le canal alpha de destination, sans étendre la zone opaque.
+- Robustesse : `src/error_log.rs` écrit dans `atelier-dessin.log` (à côté de l'exécutable) le démarrage, l'arrêt, les pertes de périphérique GPU, les erreurs d'autosave, d'export PNG, de sauvegarde/chargement `.agd`, de projets récents et les paniques, avec horodatage ISO.
+
+### Corrigé (ajouts)
+
+- Composition ping-pong : la cible initiale est choisie selon la parité du nombre de calques visibles pour éviter une copie finale systématique ; la copie de garde n'est conservée que comme filet de sécurité. Mesure `composite74` à 512 px, 20 itérations : médiane 5,22 ms / p95 6,13 ms contre 5,48 ms / 6,28 ms avec la copie finale, soit environ 5 % de gain.
+- L'historique d'un redimensionnement n'est plus vidé : les actions avant et après l'opération restent accessibles dans l'ordre chronologique, et l'undo/redo restaure la sélection CPU et ses textures GPU.
+
 ## 2026-11-25
 
 ### Corrigé
 
+- Icône Windows : la barre des tâches affichait l'icône générique du processus car winit ne positionne que `ICON_SMALL`. La même image est désormais appliquée à `ICON_BIG` via `with_taskbar_icon` / `set_taskbar_icon`, pour correspondre au logo affiché dans l'application.
+- Écrêtage : l'alpha anti-aliasé du calque inférieur était appliqué deux fois et assombrissait les bords du calque supérieur ; la courbe `1 - (1 - c)^2` compense cette double atténuation, côté CPU comme dans `layer_blit.wgsl`.
+- Pot de peinture : la propagation scanline revenait à la ligne d'origine et ne remplissait que deux lignes horizontales ; elle explore désormais toutes les plages contiguës des lignes voisines, y compris les formes en U et les anneaux.
 - Documentation : retrait des affirmations sur la pression/inclinaison du stylet sous Windows avec winit 0.30, l'historique illimité, les aperçus `.agd`, les objectifs de FPS et le raccourci `Tab` présenté comme un masquage des panneaux.
 - Documentation : arborescence réelle, raccourci `F` (remplissage), limites de 8192 px, 25 actions d'historique et budget mémoire estimé à 512 MiB, licence MIT et consignes de build hors ligne.
 - `LISEZMOI.txt` remplacé par un résumé français court et cohérent avec le `README.md`.
@@ -16,3 +53,17 @@
 - Fusion W3C *Compositing and Blending Level 1* : référence CPU dans `src/blend.rs`, shader `layer_blit.wgsl` mis en correspondance et tests dédiés.
 - Distance perceptuelle CIE76 (Lab D65) pour le nuancier, avec conservation d'un alias déprécié de l'ancienne métrique RGB.
 - Migration complète de `tests/e2e_suite.rs` vers la bibliothèque ; `tests/common/` ne conserve que le contexte GPU headless.
+- Formes rectangle/ellipse/ligne : `Maj` impose un carré/cercle, `Alt` centre le tracé sur le point de départ, `Maj+Alt` combine les deux ; l'aperçu et la validation utilisent la même contrainte.
+- Navigation : `Ctrl` + molette déplace la vue sans modifier le zoom, en complément de la molette et du clic molette.
+- Symétrie : les sept modes sont sélectionnables depuis une liste déroulante commune à tous les outils ; la touche `S` continue de faire défiler les modes.
+- Couleur : la roue HUE/HSV et le nuancier restent visibles pour tous les outils ; saisie validée HEX (`#RGB`/`#RRGGBB`), RGB (0..255 ou %) et HSV (0..1 ou %), avec messages d'erreur.
+
+### Documentation finale (par phase)
+
+- **Phase interface** : dock latéral en grille 1 colonne x n lignes (boutons icône uniquement, atlas procédural 8 x 6, infobulles, état actif) et HUD avec métriques de performance, bascule `F3`.
+- **Phase composition** : 13 modes de fusion exposés (12 opérations W3C + `Addition` historique), format `.agd` v2 rétrocompatible v1 (signature `AGD1`) et écrêtage par l'alpha du calque inférieur direct.
+- **Phase calques** : masques 8 bits éditables au pinceau/gomme, cumul avec l'écrêtage et historique d'annulation dédié.
+- **Phase 3 (dessin)** : symétrie `None`/`Horizontal`/`Vertical`/`Quad`/`Radial2`/`Radial4`/`Radial8` via `S`, formes ligne/rectangle/ellipse avec contour ou remplissage, et raccourcis personnalisables (`shortcuts.txt`, modale `Ctrl + K`).
+- **Phase 4 (persistance)** : autosave étalé `.autosave.agd` avec récupération au démarrage, panneau d'historique des 25 états avec saut d'état et libellés d'actions ; correction de l'élagage de la pile d'annulation.
+- **Phase 0 (outillage)** : benchmark `examples/benchmark.rs` (`cargo run --release --example benchmark -j 1 -- --scenario ... --size ... --iterations ... --out ...`), 3 échauffements, médiane/p95/p99 et scénarios `flood`, `stroke`, `blend`, `composite`, `selection`, `loupe`, `agd`, `shape100`, `shape1000`, `invalid`.
+- **Documentation et limites** : `README.md` et `LISEZMOI.txt` alignés sur ces fonctionnalités et sur les mêmes raccourcis, licence MIT seule, build hors ligne via `vendor/` et `-j 1`, absence de canevas tuilé et d'import/export OpenRaster.

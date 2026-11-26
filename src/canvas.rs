@@ -1,4 +1,5 @@
 use crate::brush::DabInstance;
+use crate::icons::Icon;
 use crate::layer::{BlendMode, Layer, LayerUniform};
 use crate::project;
 use std::borrow::Cow;
@@ -18,6 +19,174 @@ fn wait_for_buffer_map(
         rx.recv_timeout(std::time::Duration::from_millis(250)),
         Ok(Ok(()))
     )
+}
+
+/// Lit une région R8Unorm d'une texture de masque vers des octets CPU.
+fn read_mask_rect(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    rect: DirtyRect,
+) -> Option<Vec<u8>> {
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded = rect.width.div_ceil(align) * align;
+    let buffer_size = u64::from(padded) * u64::from(rect.height);
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Mask Readback Buffer"),
+        size: buffer_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Mask Readback Encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: rect.x,
+                y: rect.y,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(rect.height),
+            },
+        },
+        wgpu::Extent3d {
+            width: rect.width,
+            height: rect.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    if !wait_for_buffer_map(device, &rx) {
+        return None;
+    }
+    let data = slice.get_mapped_range().ok()?;
+    let mut out = Vec::with_capacity((rect.width * rect.height) as usize);
+    for row in 0..rect.height {
+        let start = (row * padded) as usize;
+        out.extend_from_slice(&data[start..start + rect.width as usize]);
+    }
+    drop(data);
+    staging.unmap();
+    Some(out)
+}
+
+/// Lit une texture RGBA8 complete vers des octets CPU (4 octets par pixel).
+fn read_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let row_bytes = width * 4;
+    let padded = row_bytes.div_ceil(align) * align;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("RGBA Readback Buffer"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("RGBA Readback Encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    if !wait_for_buffer_map(device, &rx) {
+        return None;
+    }
+    let data = slice.get_mapped_range().ok()?;
+    let mut out = Vec::with_capacity(row_bytes as usize * height as usize);
+    for row in 0..height {
+        let start = (row * padded) as usize;
+        out.extend_from_slice(&data[start..start + row_bytes as usize]);
+    }
+    drop(data);
+    staging.unmap();
+    Some(out)
+}
+
+/// Ecrit des octets RGBA8 complets dans une texture, avec lignes alignees.
+fn write_rgba_texture(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) {
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let row_bytes = width * 4;
+    let padded = row_bytes.div_ceil(align) * align;
+    let mut padded_pixels = vec![0u8; (padded * height) as usize];
+    for row in 0..height {
+        let src = (row * row_bytes) as usize;
+        let dst = (row * padded) as usize;
+        padded_pixels[dst..dst + row_bytes as usize]
+            .copy_from_slice(&pixels[src..src + row_bytes as usize]);
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &padded_pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 #[repr(C)]
@@ -172,6 +341,50 @@ impl DirtyRect {
             }
         }
     }
+
+    /// Extrait la région du masque 8 bits (1 octet par pixel) couverte par ce rectangle.
+    pub fn extract_mask_subtexture(&self, mask: &[u8], canvas_w: u32, canvas_h: u32) -> Vec<u8> {
+        if canvas_w == 0 || canvas_h == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity((self.width * self.height) as usize);
+        for row in 0..self.height {
+            let cy = (self.y + row).min(canvas_h - 1);
+            for col in 0..self.width {
+                let cx = (self.x + col).min(canvas_w - 1);
+                let idx = (cy * canvas_w + cx) as usize;
+                out.push(mask.get(idx).copied().unwrap_or(255));
+            }
+        }
+        out
+    }
+
+    /// Restaure un instantané 8 bits extrait par [`Self::extract_mask_subtexture`].
+    pub fn restore_mask_subtexture(
+        &self,
+        mask: &mut [u8],
+        canvas_w: u32,
+        canvas_h: u32,
+        sub: &[u8],
+    ) {
+        let mut sub_idx = 0;
+        for row in 0..self.height {
+            let cy = self.y + row;
+            if cy >= canvas_h {
+                break;
+            }
+            for col in 0..self.width {
+                let cx = self.x + col;
+                if cx < canvas_w && sub_idx < sub.len() {
+                    let idx = (cy * canvas_w + cx) as usize;
+                    if idx < mask.len() {
+                        mask[idx] = sub[sub_idx];
+                    }
+                }
+                sub_idx += 1;
+            }
+        }
+    }
 }
 
 pub enum UndoAction {
@@ -179,6 +392,14 @@ pub enum UndoAction {
         layer_idx: usize,
         dirty_rect: DirtyRect,
         sub_texture: wgpu::Texture,
+    },
+    /// Tracé ou effacement dans le masque 8 bits d'un calque, avec restauration
+    /// par dirty-rect (texture GPU R8 et octets CPU synchronisés).
+    MaskStroke {
+        layer_idx: usize,
+        dirty_rect: DirtyRect,
+        sub_texture: wgpu::Texture,
+        sub_cpu: Vec<u8>,
     },
     LayerAdded {
         layer_idx: usize,
@@ -201,15 +422,253 @@ pub enum UndoAction {
         old_mode: BlendMode,
         new_mode: BlendMode,
     },
+    LayerClippingChanged {
+        layer_idx: usize,
+        old_clipping: bool,
+        new_clipping: bool,
+    },
     LayerVisibilityChanged {
         layer_idx: usize,
         old_visible: bool,
         new_visible: bool,
     },
+    LayerRenamed {
+        layer_idx: usize,
+        old_name: String,
+        new_name: String,
+    },
+    /// Redimensionnement de la toile. Les calques et la selection de la
+    /// dimension precedente sont conserves tels quels pour un aller-retour.
+    CanvasResized {
+        prev_width: u32,
+        prev_height: u32,
+        prev_layers: Vec<Layer>,
+        prev_selection: Vec<u8>,
+        prev_has_selection: bool,
+    },
+    LayerAlphaLockChanged {
+        layer_idx: usize,
+        old_locked: bool,
+        new_locked: bool,
+    },
+    /// Fusion d'un calque dans celui du dessous, avec restauration des deux
+    /// textures et recreation du calque superieur.
+    LayersMerged {
+        lower_idx: usize,
+        upper_idx: usize,
+        saved_lower: wgpu::Texture,
+        merged_lower: wgpu::Texture,
+        saved_upper_texture: wgpu::Texture,
+        upper_name: String,
+        upper_opacity: f32,
+        upper_blend_mode: BlendMode,
+        upper_visible: bool,
+        upper_clipping: bool,
+        upper_alpha_locked: bool,
+        upper_mask: Option<Vec<u8>>,
+    },
     LayerCleared {
         layer_idx: usize,
         saved_texture: wgpu::Texture,
     },
+}
+
+impl UndoAction {
+    /// Libellé lisible affiché par le panneau d'historique.
+    pub fn label(&self) -> String {
+        match self {
+            Self::PaintStroke { layer_idx, .. } => {
+                format!("Tracé - calque {}", layer_idx.saturating_add(1))
+            }
+            Self::MaskStroke { layer_idx, .. } => {
+                format!("Masque - calque {}", layer_idx.saturating_add(1))
+            }
+            Self::LayerAdded { layer_idx } => {
+                format!("Calque ajouté - {}", layer_idx.saturating_add(1))
+            }
+            Self::LayerRemoved { saved_layer, .. } => {
+                format!("Calque supprimé - {}", saved_layer.name)
+            }
+            Self::LayerOpacityChanged { layer_idx, .. } => {
+                format!("Opacité - calque {}", layer_idx.saturating_add(1))
+            }
+            Self::LayerOrderChanged { from_idx, to_idx } => {
+                format!(
+                    "Ordre des calques - {} -> {}",
+                    from_idx.saturating_add(1),
+                    to_idx.saturating_add(1)
+                )
+            }
+            Self::LayerBlendModeChanged {
+                old_mode, new_mode, ..
+            } => format!(
+                "Mode de fusion - {} -> {}",
+                old_mode.as_str(),
+                new_mode.as_str()
+            ),
+            Self::LayerClippingChanged { new_clipping, .. } => {
+                if *new_clipping {
+                    "Écrêtage activé".to_string()
+                } else {
+                    "Écrêtage désactivé".to_string()
+                }
+            }
+            Self::LayerVisibilityChanged { new_visible, .. } => {
+                if *new_visible {
+                    "Calque affiché".to_string()
+                } else {
+                    "Calque masqué".to_string()
+                }
+            }
+            Self::LayerRenamed {
+                old_name, new_name, ..
+            } => format!("Renommer - {} -> {}", old_name, new_name),
+            Self::LayersMerged {
+                upper_name,
+                lower_idx,
+                ..
+            } => format!(
+                "Fusionner - {} dans {}",
+                upper_name,
+                lower_idx.saturating_add(1)
+            ),
+            Self::CanvasResized {
+                prev_width,
+                prev_height,
+                ..
+            } => format!("Redimensionnement - {}x{}", prev_width, prev_height),
+            Self::LayerAlphaLockChanged { new_locked, .. } => {
+                if *new_locked {
+                    "Verrouillage alpha active".to_string()
+                } else {
+                    "Verrouillage alpha desactive".to_string()
+                }
+            }
+            Self::LayerCleared { layer_idx, .. } => {
+                format!("Calque effacé - {}", layer_idx.saturating_add(1))
+            }
+        }
+    }
+
+    /// Icône existante de l'atlas procédural associée à l'action.
+    pub fn icon(&self) -> Icon {
+        match self {
+            Self::PaintStroke { .. } => Icon::Brush,
+            Self::MaskStroke { .. } => Icon::Eraser,
+            Self::LayerAdded { .. } => Icon::AddLayer,
+            Self::LayerRemoved { .. } => Icon::DeleteLayer,
+            Self::LayerOpacityChanged { .. } => Icon::Layer,
+            Self::LayerOrderChanged { .. } => Icon::LayerUp,
+            Self::LayerBlendModeChanged { .. } => Icon::Layer,
+            Self::LayerClippingChanged { .. } => Icon::SelectRect,
+            Self::LayerVisibilityChanged { .. } => Icon::Eye,
+            Self::LayerRenamed { .. } => Icon::Layer,
+            Self::LayersMerged { .. } => Icon::Layer,
+            Self::CanvasResized { .. } => Icon::Resize,
+            Self::LayerAlphaLockChanged { .. } => Icon::Layer,
+            Self::LayerCleared { .. } => Icon::ClearLayer,
+        }
+    }
+}
+
+/// Entrée affichée dans le panneau d'historique : cliquer dessus amène le
+/// document à `state_index` (nombre d'actions conservées dans undo_stack).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub state_index: usize,
+    pub label: String,
+    pub icon: Icon,
+    pub is_redo: bool,
+}
+
+/// Donnees RGBA8 d'une selection copiee, avec son masque 8 bits.
+#[derive(Debug, Clone)]
+pub struct Clipboard {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA non prémultiplié, ligne par ligne, sans padding.
+    pub pixels: Vec<u8>,
+    /// Un octet par pixel : 255 = opaque, 0 = transparent.
+    pub mask: Vec<u8>,
+}
+
+/// Résultat d'une lecture GPU asynchrone d'un calque pour l'autosave.
+#[derive(Debug)]
+pub enum LayerReadStatus {
+    Pending,
+    Ready(project::AgdLayer),
+    Failed(String),
+}
+
+/// Lecture d'un seul calque vers le CPU. Le mapping est sondé sans attente :
+/// aucune trame n'est bloquée, même si le pilote GPU est lent.
+#[derive(Debug)]
+pub struct LayerReadback {
+    buffer: wgpu::Buffer,
+    receiver: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    meta: project::AgdLayer,
+    finished: bool,
+}
+
+impl LayerReadback {
+    /// Tente de finaliser la lecture. `Pending` signifie qu'il faut repasser
+    /// sur une trame ultérieure ; les octets ne sont copiés qu'une seule fois.
+    pub fn poll(&mut self, device: &wgpu::Device) -> LayerReadStatus {
+        if self.finished {
+            return LayerReadStatus::Failed("Lecture déjà finalisée".to_string());
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mapped = match self.receiver.try_recv() {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                self.finished = true;
+                return LayerReadStatus::Failed(format!("Mapping GPU échoué : {err:?}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return LayerReadStatus::Pending,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.finished = true;
+                return LayerReadStatus::Failed("Callback de lecture GPU perdu".to_string());
+            }
+        };
+        if !mapped {
+            return LayerReadStatus::Pending;
+        }
+
+        let result = (|| -> Result<Vec<u8>, String> {
+            let slice = self.buffer.slice(..);
+            let data = slice
+                .get_mapped_range()
+                .map_err(|err| format!("Mapping GPU invalide : {err:?}"))?;
+            let row_bytes = self.width as usize * 4;
+            let padded = self.padded_bytes_per_row as usize;
+            let needed = padded * self.height as usize;
+            if data.len() < needed {
+                drop(data);
+                return Err("Buffer de lecture GPU tronqué".to_string());
+            }
+            let mut pixels = Vec::with_capacity(row_bytes * self.height as usize);
+            for row in 0..self.height as usize {
+                let start = row * padded;
+                pixels.extend_from_slice(&data[start..start + row_bytes]);
+            }
+            drop(data);
+            Ok(pixels)
+        })();
+
+        self.buffer.unmap();
+        self.finished = true;
+        match result {
+            Ok(pixels) => {
+                let mut layer = std::mem::take(&mut self.meta);
+                layer.pixels = pixels;
+                LayerReadStatus::Ready(layer)
+            }
+            Err(err) => LayerReadStatus::Failed(err),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -222,10 +681,22 @@ pub struct Canvas {
     pub composite_view: wgpu::TextureView,
     pub ping_pong_texture: wgpu::Texture,
     pub ping_pong_view: wgpu::TextureView,
+    /// Vue transparente 1x1 utilisée comme backdrop d'écrêtage lorsqu'aucun
+    /// calque inférieur n'existe (calque de fond) ou quand l'écrêtage est inactif.
+    clip_fallback_texture: wgpu::Texture,
+    clip_fallback_view: wgpu::TextureView,
+    /// Vue blanche 1x1 utilisée par les calques sans masque (identité).
+    mask_fallback_texture: wgpu::Texture,
+    mask_fallback_view: wgpu::TextureView,
+    /// Calque dont le masque est en cours d'édition, le cas échéant.
+    pub mask_edit_layer: Option<usize>,
 
     // Pile Annuler / Rétablir (Undo / Redo) polymorphe et bornée sur GPU
     pub undo_stack: Vec<UndoAction>,
     pub redo_stack: Vec<UndoAction>,
+
+    // Réutilisé par `composite` pour éviter une allocation à chaque frame.
+    visible_layer_scratch: Vec<usize>,
 
     // Dabs accumulés pour le calcul du dirty-rect au commit du trait
     pub accumulated_dabs: Vec<DabInstance>,
@@ -234,6 +705,7 @@ pub struct Canvas {
     pub stroke_texture: wgpu::Texture,
     pub stroke_view: wgpu::TextureView,
     pub stroke_bind_group: wgpu::BindGroup,
+    stroke_uniform_buffer: wgpu::Buffer,
     pub is_stroke_active: bool,
     pub is_stroke_erase: bool,
 
@@ -247,9 +719,15 @@ pub struct Canvas {
     // Pipeline pour le dessin direct (gomme / fond blanc)
     brush_paint_pipeline: wgpu::RenderPipeline,
     brush_erase_pipeline: wgpu::RenderPipeline,
+    /// Gomme directe dans un masque R8Unorm.
+    mask_erase_pipeline: wgpu::RenderPipeline,
 
     // Pipelines de fusion finale du tracé sur le calque actif
     commit_paint_pipeline: wgpu::RenderPipeline,
+    /// Restauration du canal alpha d'origine pour un calque verrouille.
+    alpha_lock_pipeline: wgpu::RenderPipeline,
+    /// Fusion du tracé dans le masque R8Unorm (cible R8).
+    commit_mask_pipeline: wgpu::RenderPipeline,
 
     // Pipeline de composition générale
     layer_blit_pipeline: wgpu::RenderPipeline,
@@ -294,6 +772,80 @@ impl Canvas {
             ..Default::default()
         });
 
+        // Backdrop d'écrêtage neutre (alpha nul) pour les calques sans dessous.
+        let clip_fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Clipping Fallback Texture"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &clip_fallback_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 4],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let clip_fallback_view =
+            clip_fallback_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Repli de masque : 255 = aucun masque (identité multiplicative).
+        let mask_fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Mask Fallback White Texture"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &mask_fallback_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255u8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(1),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mask_fallback_view =
+            mask_fallback_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
         let layer_blit_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Layer Blit Bind Group Layout"),
@@ -334,6 +886,26 @@ impl Canvas {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -370,6 +942,49 @@ impl Canvas {
                 ],
             });
 
+        let alpha_lock_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Alpha Lock Bind Group Layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
         // 1. Calque Fond blanc (Arrière-plan)
         let background_layer = Layer::new(
             device,
@@ -379,6 +994,7 @@ impl Canvas {
             "Arrière-plan (Blanc)".to_string(),
             &layer_blit_bind_group_layout,
             &layer_sampler,
+            &mask_fallback_view,
             wgpu::Color::WHITE,
         );
 
@@ -391,6 +1007,7 @@ impl Canvas {
             "Calque 1".to_string(),
             &layer_blit_bind_group_layout,
             &layer_sampler,
+            &mask_fallback_view,
             wgpu::Color::TRANSPARENT,
         );
 
@@ -878,6 +1495,35 @@ impl Canvas {
             cache: None,
         });
 
+        // Gomme directe dans le masque 8 bits : restaure de l'opacité (255).
+        // Le shader renvoie `vec4(alpha)` pour un dab d'effacement ; le blending
+        // prémultiplié donne `dst = alpha + dst * (1 - alpha)`.
+        let mask_erase_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Mask Erase Pipeline"),
+            layout: Some(&brush_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &brush_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(dab_vertex_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &brush_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // Pipeline direct peinture blanche pour l'arrière-plan
         let brush_paint_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Direct Brush Paint Pipeline"),
@@ -959,6 +1605,8 @@ struct StrokeUniform {
 @group(0) @binding(0) var<uniform> u_stroke: StrokeUniform;
 @group(0) @binding(1) var t_stroke: texture_2d<f32>;
 @group(0) @binding(2) var s_stroke: sampler;
+// Alpha d'origine du calque, utilise uniquement par fs_alpha_lock.
+@group(0) @binding(3) var t_original: texture_2d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -979,6 +1627,14 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let col = textureSample(t_stroke, s_stroke, in.uv);
     return col * u_stroke.opacity;
+}
+
+@fragment
+fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
+    let stroke = textureSample(t_stroke, s_stroke, in.uv) * u_stroke.opacity;
+    let original = textureSample(t_original, s_stroke, in.uv);
+    let coverage = stroke.a * original.a;
+    return vec4<f32>(stroke.rgb * original.a, coverage);
 }
 "#,
             )),
@@ -1018,6 +1674,85 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 cache: None,
             });
 
+        // Verrouillage alpha : le trait est multiplie par l'alpha d'origine et
+        // la fusion laisse intact le canal alpha de destination. Les pixels
+        // initialement transparents restent donc transparents.
+        let alpha_lock_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Alpha Lock Pipeline Layout"),
+                bind_group_layouts: &[Some(&alpha_lock_bind_group_layout)],
+                immediate_size: 0,
+            });
+        let alpha_lock_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Alpha Lock Pipeline"),
+            layout: Some(&alpha_lock_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &commit_stroke_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &commit_stroke_shader,
+                entry_point: Some("fs_alpha_lock"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Le shader de commit renvoie `col * opacity` : avec un tracé blanc
+        // prémultiplié, `col.r = alpha`, exactement la valeur de masque voulue.
+        let commit_mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Commit Mask Pipeline"),
+            layout: Some(&commit_paint_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &commit_stroke_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &commit_stroke_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    // Le ruban accumule déjà la couverture maximale : on
+                    // remplace la valeur du masque par cette couverture.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent::REPLACE,
+                        alpha: wgpu::BlendComponent::REPLACE,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let dab_instance_capacity = 2048;
         let dab_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Dab Instance Buffer"),
@@ -1035,12 +1770,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             composite_view,
             ping_pong_texture,
             ping_pong_view,
-            undo_stack: Vec::with_capacity(25),
-            redo_stack: Vec::with_capacity(25),
-            accumulated_dabs: Vec::new(),
+            clip_fallback_texture,
+            clip_fallback_view,
+            mask_fallback_texture,
+            mask_fallback_view,
+            mask_edit_layer: None,
+            undo_stack: Vec::with_capacity(Self::MAX_UNDO_ACTIONS),
+            redo_stack: Vec::with_capacity(Self::MAX_UNDO_ACTIONS),
+            visible_layer_scratch: Vec::with_capacity(8),
+            accumulated_dabs: Vec::with_capacity(1024),
             stroke_texture,
             stroke_view,
             stroke_bind_group,
+            stroke_uniform_buffer,
             is_stroke_active: false,
             is_stroke_erase: false,
             canvas_uniform_buffer,
@@ -1048,7 +1790,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             brush_stroke_pipeline,
             brush_paint_pipeline,
             brush_erase_pipeline,
+            mask_erase_pipeline,
             commit_paint_pipeline,
+            alpha_lock_pipeline,
+            commit_mask_pipeline,
             layer_blit_pipeline,
             layer_blit_bind_group_layout,
             layer_sampler,
@@ -1076,7 +1821,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         canvas
     }
 
-    pub const MAX_UNDO_ACTIONS: usize = 25;
+    pub const MAX_UNDO_ACTIONS: usize = 100;
     pub const UNDO_PIXEL_BUDGET: u64 = 512 * 1024 * 1024;
 
     fn undo_action_bytes(action: &UndoAction, width: u32, height: u32) -> u64 {
@@ -1084,21 +1829,40 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             UndoAction::PaintStroke { dirty_rect, .. } => {
                 u64::from(dirty_rect.width) * u64::from(dirty_rect.height) * 8
             }
-            UndoAction::LayerRemoved { .. } | UndoAction::LayerCleared { .. } => {
-                u64::from(width) * u64::from(height) * 4
-            }
+            UndoAction::MaskStroke { dirty_rect, .. } => dirty_rect.area() * 2,
+            UndoAction::LayerRemoved { .. }
+            | UndoAction::LayerCleared { .. }
+            | UndoAction::LayersMerged { .. } => u64::from(width) * u64::from(height) * 4,
+            UndoAction::CanvasResized {
+                prev_width,
+                prev_height,
+                prev_layers,
+                ..
+            } => (u64::from(*prev_width) * u64::from(*prev_height) * 4)
+                .saturating_mul(prev_layers.len() as u64),
             _ => 256,
         }
     }
 
+    /// Conserve les actions les plus récentes dans la limite 100 / 512 MiB.
+    ///
+    /// Le trimming précède toujours un push : on garde donc 99 actions pour
+    /// que la pile atteigne exactement 100 après insertion, sans jamais purger
+    /// tout l'historique lorsqu'elle est pleine.
     fn trim_undo_stack(stack: &mut Vec<UndoAction>, width: u32, height: u32) {
+        let limit = Self::MAX_UNDO_ACTIONS.saturating_sub(1);
         let mut used = 0u64;
-        let mut keep_from = 0usize;
-        for (idx, action) in stack.iter().enumerate() {
-            used = used.saturating_add(Self::undo_action_bytes(action, width, height));
-            if used > Self::UNDO_PIXEL_BUDGET || idx + 1 > Self::MAX_UNDO_ACTIONS {
-                keep_from = idx + 1;
+        let mut keep_from = stack.len();
+        for (idx, action) in stack.iter().enumerate().rev() {
+            if stack.len() - idx > limit {
+                break;
             }
+            let bytes = Self::undo_action_bytes(action, width, height);
+            if used.saturating_add(bytes) > Self::UNDO_PIXEL_BUDGET {
+                break;
+            }
+            used = used.saturating_add(bytes);
+            keep_from = idx;
         }
         if keep_from > 0 {
             stack.drain(..keep_from);
@@ -1109,6 +1873,149 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
         self.undo_stack.push(action);
         self.redo_stack.clear();
+    }
+
+    /// Index de l'état courant : 0 = document initial, N = N actions appliquées.
+    pub fn history_current_index(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Nombre total d'états accessibles (annulables + rétablissables).
+    pub fn history_state_count(&self) -> usize {
+        self.undo_stack.len() + self.redo_stack.len()
+    }
+
+    /// Liste les `limit` dernières actions dans l'ordre chronologique.
+    ///
+    /// Les états sont calculés directement depuis les piles : un undo/redo
+    /// externe est donc immédiatement reflété, sans état UI mis en cache.
+    pub fn history_entries(&self, limit: usize) -> Vec<HistoryEntry> {
+        let undo_len = self.undo_stack.len();
+        let redo_len = self.redo_stack.len();
+        let total = undo_len + redo_len;
+        let start = total.saturating_sub(limit);
+        (start..total)
+            .filter_map(|state_index| {
+                if state_index < undo_len {
+                    let action = self.undo_stack.get(state_index)?;
+                    Some(HistoryEntry {
+                        state_index: state_index + 1,
+                        label: action.label(),
+                        icon: action.icon(),
+                        is_redo: false,
+                    })
+                } else {
+                    let offset = state_index - undo_len;
+                    let action = self.redo_stack.get(redo_len - offset - 1)?;
+                    Some(HistoryEntry {
+                        state_index: state_index + 1,
+                        label: action.label(),
+                        icon: action.icon(),
+                        is_redo: true,
+                    })
+                }
+            })
+            .collect()
+    }
+
+    /// Annule ou rétablit plusieurs actions d'un coup pour atteindre `target`.
+    pub fn jump_to_history_state(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: usize,
+    ) -> bool {
+        let target = target.min(self.history_state_count());
+        while self.undo_stack.len() > target {
+            if !self.undo(device, queue) {
+                return false;
+            }
+        }
+        while self.undo_stack.len() < target {
+            if !self.redo(device, queue) {
+                return false;
+            }
+        }
+        self.needs_composite = true;
+        true
+    }
+
+    /// Démarre la lecture GPU d'un seul calque pour l'autosave incrémental.
+    pub fn begin_autosave_layer_read(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+    ) -> Result<LayerReadback, String> {
+        let layer = self
+            .layers
+            .get(layer_idx)
+            .ok_or_else(|| format!("Calque d'autosave invalide : {layer_idx}"))?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let unpadded = self.width.saturating_mul(4);
+        let padded = unpadded.div_ceil(align) * align;
+        let buffer_size = u64::from(padded) * u64::from(self.height);
+        if buffer_size > device.limits().max_buffer_size {
+            return Err("Autosave : buffer de lecture trop volumineux".to_string());
+        }
+
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Autosave Layer Readback Buffer"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Autosave Layer Readback Encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &layer.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let (tx, receiver) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+
+        let mut meta = project::AgdLayer {
+            name: layer.name.clone(),
+            visible: layer.visible,
+            opacity: layer.opacity,
+            blend_mode: layer.blend_mode as u32,
+            pixels: Vec::new(),
+            mask: layer.mask_cpu.clone(),
+        };
+        meta.set_clipping(layer.clipping);
+        Ok(LayerReadback {
+            buffer,
+            receiver,
+            width: self.width,
+            height: self.height,
+            padded_bytes_per_row: padded,
+            meta,
+            finished: false,
+        })
     }
 
     /// Efface un calque en conservant son contenu dans la pile d'annulation.
@@ -1169,6 +2076,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             name,
             &self.layer_blit_bind_group_layout,
             &self.layer_sampler,
+            &self.mask_fallback_view,
             wgpu::Color::TRANSPARENT,
         );
         self.layers.push(layer);
@@ -1176,6 +2084,117 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         self.active_layer = new_idx;
         self.needs_composite = true;
         new_idx
+    }
+
+    /// Verrouille ou déverrouille l'alpha d'un calque, avec action d'annulation.
+    pub fn set_layer_alpha_lock(&mut self, layer_idx: usize, locked: bool) -> bool {
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return false;
+        };
+        if layer.alpha_locked == locked {
+            return false;
+        }
+        layer.alpha_locked = locked;
+        Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+        self.undo_stack.push(UndoAction::LayerAlphaLockChanged {
+            layer_idx,
+            old_locked: !locked,
+            new_locked: locked,
+        });
+        true
+    }
+
+    /// Change l'écrêtage d'un calque et marque le composite à recalculer.
+    /// L'action d'annulation est poussée séparément par l'appelant (UI).
+    pub fn set_layer_clipping(
+        &mut self,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+        clipping: bool,
+    ) -> bool {
+        if let Some(layer) = self.layers.get_mut(layer_idx) {
+            layer.set_clipping(queue, clipping);
+            self.needs_composite = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Crée (si nécessaire) un masque blanc neutre sur le calque visé.
+    pub fn ensure_layer_mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+    ) -> bool {
+        if layer_idx >= self.layers.len() {
+            return false;
+        }
+        let layout = self.layer_blit_bind_group_layout.clone();
+        let sampler = self.layer_sampler.clone();
+        let fallback = self.mask_fallback_view.clone();
+        self.layers[layer_idx].ensure_mask(device, queue, &layout, &sampler, &fallback);
+        self.needs_composite = true;
+        true
+    }
+
+    /// Remplace intégralement le masque 8 bits d'un calque.
+    pub fn set_layer_mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+        mask: Vec<u8>,
+    ) -> Result<(), String> {
+        if layer_idx >= self.layers.len() {
+            return Err("Index de calque invalide".to_string());
+        }
+        let layout = self.layer_blit_bind_group_layout.clone();
+        let sampler = self.layer_sampler.clone();
+        let fallback = self.mask_fallback_view.clone();
+        self.layers[layer_idx]
+            .set_mask_from_cpu(device, queue, &layout, &sampler, &fallback, mask)?;
+        self.needs_composite = true;
+        Ok(())
+    }
+
+    /// Octets CPU du masque d'un calque, s'il existe.
+    pub fn layer_mask(&self, layer_idx: usize) -> Option<&[u8]> {
+        self.layers.get(layer_idx)?.mask_cpu.as_deref()
+    }
+
+    pub fn mask_edit_target(&self) -> Option<usize> {
+        self.mask_edit_layer
+    }
+
+    pub fn is_mask_editing(&self) -> bool {
+        self.mask_edit_layer.is_some()
+    }
+
+    /// Active ou désactive l'édition du masque du calque visé.
+    pub fn set_mask_editing(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+        enabled: bool,
+    ) -> bool {
+        if !enabled {
+            self.mask_edit_layer = None;
+            self.clear_stroke_texture(queue, device);
+            self.is_stroke_active = false;
+            self.accumulated_dabs.clear();
+            return true;
+        }
+        if !self.ensure_layer_mask(device, queue, layer_idx) {
+            return false;
+        }
+        self.clear_stroke_texture(queue, device);
+        self.is_stroke_active = false;
+        self.accumulated_dabs.clear();
+        self.mask_edit_layer = Some(layer_idx);
+        true
     }
 
     pub fn duplicate_layer(
@@ -1193,6 +2212,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let opacity = src.opacity;
         let blend_mode = src.blend_mode;
         let visible = src.visible;
+        let clipping = src.clipping;
+        let alpha_locked = src.alpha_locked;
+        let mask = src.mask_cpu.clone();
 
         let mut new_layer = Layer::new(
             device,
@@ -1202,12 +2224,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             new_name,
             &self.layer_blit_bind_group_layout,
             &self.layer_sampler,
+            &self.mask_fallback_view,
             wgpu::Color::TRANSPARENT,
         );
 
         new_layer.visible = visible;
         new_layer.set_opacity(queue, opacity);
         new_layer.set_blend_mode(queue, blend_mode);
+        new_layer.set_clipping(queue, clipping);
+        new_layer.alpha_locked = alpha_locked;
+        if let Some(mask) = mask {
+            let layout = self.layer_blit_bind_group_layout.clone();
+            let sampler = self.layer_sampler.clone();
+            let fallback = self.mask_fallback_view.clone();
+            new_layer
+                .set_mask_from_cpu(device, queue, &layout, &sampler, &fallback, mask)
+                .map_err(|_| ())
+                .ok();
+        }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Duplicate Layer Copy Encoder"),
@@ -1240,6 +2274,180 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         Some(insert_idx)
     }
 
+    /// Recree un calque superieur a partir des donnees conservees dans l'undo
+    /// d'une fusion, en restaurant sa texture et tous ses reglages.
+    fn rebuild_layer_from_merge_data(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        name: &str,
+        opacity: f32,
+        blend_mode: BlendMode,
+        visible: bool,
+        clipping: bool,
+        alpha_locked: bool,
+        mask: &Option<Vec<u8>>,
+        texture: &wgpu::Texture,
+    ) -> Option<Layer> {
+        let mut layer = Layer::new(
+            device,
+            queue,
+            self.width,
+            self.height,
+            name.to_string(),
+            &self.layer_blit_bind_group_layout,
+            &self.layer_sampler,
+            &self.mask_fallback_view,
+            wgpu::Color::TRANSPARENT,
+        );
+        layer.visible = visible;
+        layer.set_opacity(queue, opacity);
+        layer.set_blend_mode(queue, blend_mode);
+        layer.set_clipping(queue, clipping);
+        layer.alpha_locked = alpha_locked;
+        if let Some(mask) = mask {
+            let layout = self.layer_blit_bind_group_layout.clone();
+            let sampler = self.layer_sampler.clone();
+            let fallback = self.mask_fallback_view.clone();
+            layer
+                .set_mask_from_cpu(device, queue, &layout, &sampler, &fallback, mask.clone())
+                .map_err(|_| ())
+                .ok()?;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Merge Undo Restore Encoder"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &layer.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        Some(layer)
+    }
+
+    /// Fuse le calque `index` dans le calque immediatement inferieur.
+    /// Le resultat est annulable et conserve les reglages du calque du dessous.
+    pub fn merge_layer_down(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        index: usize,
+    ) -> bool {
+        if index == 0 || index >= self.layers.len() {
+            return false;
+        }
+        let lower_idx = index - 1;
+        let width = self.width;
+        let height = self.height;
+        let Some(upper_pixels) =
+            read_rgba_texture(device, queue, &self.layers[index].texture, width, height)
+        else {
+            return false;
+        };
+        let Some(lower_pixels) = read_rgba_texture(
+            device,
+            queue,
+            &self.layers[lower_idx].texture,
+            width,
+            height,
+        ) else {
+            return false;
+        };
+        let Some(saved_lower) = self.snapshot_layer_texture(device, queue, lower_idx) else {
+            return false;
+        };
+        let Some(saved_upper_texture) = self.snapshot_layer_texture(device, queue, index) else {
+            return false;
+        };
+
+        let upper = &self.layers[index];
+        let blend_mode = crate::blend::BlendMode::from_u32(upper.blend_mode as u32);
+        let upper_blend_mode = upper.blend_mode;
+        let opacity = upper.opacity;
+        let clipping = upper.clipping;
+        let upper_alpha_locked = upper.alpha_locked;
+        let upper_name = upper.name.clone();
+        let upper_visible = upper.visible;
+        let upper_mask = upper.mask_cpu.clone();
+
+        let mut merged = Vec::with_capacity(lower_pixels.len());
+        let pixel_count = width as usize * height as usize;
+        for pixel in 0..pixel_count {
+            let offset = pixel * 4;
+            let backdrop = [
+                lower_pixels[offset] as f32 / 255.0,
+                lower_pixels[offset + 1] as f32 / 255.0,
+                lower_pixels[offset + 2] as f32 / 255.0,
+                lower_pixels[offset + 3] as f32 / 255.0,
+            ];
+            let source = [
+                upper_pixels[offset] as f32 / 255.0,
+                upper_pixels[offset + 1] as f32 / 255.0,
+                upper_pixels[offset + 2] as f32 / 255.0,
+                upper_pixels[offset + 3] as f32 / 255.0,
+            ];
+            let mask_alpha = upper_mask.as_ref().map_or(1.0, |mask| {
+                mask.get(pixel).copied().unwrap_or(255) as f32 / 255.0
+            });
+            let clip_alpha = if clipping {
+                crate::blend::clip_edge_coverage(backdrop[3])
+            } else {
+                1.0
+            };
+            let composited = crate::blend::composite_straight_masked(
+                blend_mode, backdrop, source, opacity, mask_alpha, clip_alpha,
+            );
+            for channel in composited {
+                merged.push((channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+
+        write_rgba_texture(
+            queue,
+            &self.layers[lower_idx].texture,
+            width,
+            height,
+            &merged,
+        );
+        let Some(merged_lower) = self.snapshot_layer_texture(device, queue, lower_idx) else {
+            return false;
+        };
+        self.layers.remove(index);
+        self.active_layer = lower_idx;
+        self.needs_composite = true;
+        Self::trim_undo_stack(&mut self.undo_stack, width, height);
+        self.undo_stack.push(UndoAction::LayersMerged {
+            lower_idx,
+            upper_idx: index,
+            saved_lower,
+            merged_lower,
+            saved_upper_texture,
+            upper_name,
+            upper_opacity: opacity,
+            upper_blend_mode,
+            upper_visible,
+            upper_clipping: clipping,
+            upper_alpha_locked,
+            upper_mask,
+        });
+        true
+    }
+
     pub fn move_layer_up(&mut self, index: usize) -> bool {
         // Le calque d'arrière-plan (index 0) ne peut pas être déplacé, ni le calque tout en haut
         if index == 0 || index >= self.layers.len().saturating_sub(1) {
@@ -1251,6 +2459,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             self.active_layer = index + 1;
         } else if self.active_layer == index + 1 {
             self.active_layer = index;
+        }
+        if self.mask_edit_layer == Some(index) {
+            self.mask_edit_layer = Some(index + 1);
+        } else if self.mask_edit_layer == Some(index + 1) {
+            self.mask_edit_layer = Some(index);
         }
         self.needs_composite = true;
         true
@@ -1268,6 +2481,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else if self.active_layer == index - 1 {
             self.active_layer = index;
         }
+        if self.mask_edit_layer == Some(index) {
+            self.mask_edit_layer = Some(index - 1);
+        } else if self.mask_edit_layer == Some(index - 1) {
+            self.mask_edit_layer = Some(index);
+        }
         self.needs_composite = true;
         true
     }
@@ -1282,6 +2500,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if self.active_layer >= self.layers.len() {
             self.active_layer = self.layers.len().saturating_sub(1);
         }
+        self.mask_edit_layer = match self.mask_edit_layer {
+            Some(idx) if idx == index => None,
+            Some(idx) if idx > index => Some(idx - 1),
+            other => other,
+        };
         self.needs_composite = true;
         Some(Box::new(layer))
     }
@@ -1306,24 +2529,31 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             return;
         }
 
+        if let Some(mask_layer) = self.mask_edit_layer {
+            self.draw_mask_dabs(queue, device, dabs, is_erase, mask_layer);
+            return;
+        }
+
         if is_erase {
             // Mode Gomme : modification directe du calque actif
             // L'arrière-plan blanc reste intact, aucun damier n'apparait !
             self.is_stroke_active = false;
             self.is_stroke_erase = false;
 
-            let actual_dabs: Vec<DabInstance> = if self.active_layer == 0 {
+            let actual_dabs: Cow<'_, [DabInstance]> = if self.active_layer == 0 {
                 // Sur le fond blanc, la gomme restaure du blanc pur
-                dabs.iter()
-                    .map(|d| {
-                        let mut copy = *d;
-                        copy.color = [1.0, 1.0, 1.0, 1.0];
-                        copy.erase = 0;
-                        copy
-                    })
-                    .collect()
+                Cow::Owned(
+                    dabs.iter()
+                        .map(|d| {
+                            let mut copy = *d;
+                            copy.color = [1.0, 1.0, 1.0, 1.0];
+                            copy.erase = 0;
+                            copy
+                        })
+                        .collect(),
+                )
             } else {
-                dabs.to_vec()
+                Cow::Borrowed(dabs)
             };
 
             if actual_dabs.len() > self.dab_instance_capacity {
@@ -1339,7 +2569,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             queue.write_buffer(
                 &self.dab_instance_buffer,
                 0,
-                bytemuck::cast_slice(&actual_dabs),
+                bytemuck::cast_slice(actual_dabs.as_ref()),
             );
 
             let active_view = &self.layers[self.active_layer].view;
@@ -1433,6 +2663,310 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
+    /// Tracé dans le masque 8 bits : la gomme agit directement sur la texture R8,
+    /// le pinceau accumule un ruban blanc dans `stroke_texture` puis est fusionné.
+    fn draw_mask_dabs(
+        &mut self,
+        queue: &wgpu::Queue,
+        device: &wgpu::Device,
+        dabs: &[DabInstance],
+        is_erase: bool,
+        layer_idx: usize,
+    ) {
+        let (mask_texture, mask_view) = match self.layers.get(layer_idx) {
+            Some(layer) => match (layer.mask_texture.clone(), layer.mask_view.clone()) {
+                (Some(texture), Some(view)) => (texture, view),
+                _ => return,
+            },
+            None => return,
+        };
+
+        let actual_dabs: Vec<DabInstance> = dabs
+            .iter()
+            .map(|d| {
+                let mut copy = *d;
+                copy.color = [1.0, 1.0, 1.0, 1.0];
+                copy.erase = u32::from(is_erase);
+                copy
+            })
+            .collect();
+
+        if actual_dabs.len() > self.dab_instance_capacity {
+            self.dab_instance_capacity = (actual_dabs.len() * 2).max(2048);
+            self.dab_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Resized Mask Dab Instance Buffer"),
+                size: (self.dab_instance_capacity * std::mem::size_of::<DabInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(
+            &self.dab_instance_buffer,
+            0,
+            bytemuck::cast_slice(&actual_dabs),
+        );
+
+        let dirty = match DirtyRect::from_dabs(&actual_dabs, self.width, self.height) {
+            Some(d) => d,
+            None => return,
+        };
+
+        if is_erase {
+            let sub_cpu = read_mask_rect(device, queue, &mask_texture, dirty)
+                .unwrap_or_else(|| self.mask_rect_from_cpu(layer_idx, dirty));
+            let sub_texture = Self::new_mask_snapshot_texture(device, dirty);
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Mask Erase Encoder"),
+            });
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &mask_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: dirty.x,
+                        y: dirty.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &sub_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: dirty.width,
+                    height: dirty.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Mask Erase Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &mask_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.mask_erase_pipeline);
+                pass.set_bind_group(0, &self.canvas_bind_group, &[]);
+                pass.set_bind_group(1, &self.brush_atlas_bind_group, &[]);
+                pass.set_bind_group(2, &self.selection_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.dab_instance_buffer.slice(..));
+                pass.draw(0..6, 0..actual_dabs.len() as u32);
+            }
+            queue.submit(std::iter::once(encoder.finish()));
+
+            self.push_undo_action(UndoAction::MaskStroke {
+                layer_idx,
+                dirty_rect: dirty,
+                sub_texture,
+                sub_cpu,
+            });
+            self.sync_mask_rect_from_gpu(queue, device, layer_idx, dirty);
+            self.needs_composite = true;
+        } else {
+            self.is_stroke_active = true;
+            self.is_stroke_erase = false;
+            self.accumulated_dabs.extend_from_slice(&actual_dabs);
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Draw Mask Dabs Encoder"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Draw Mask Dabs Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.stroke_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.brush_stroke_pipeline);
+                pass.set_bind_group(0, &self.canvas_bind_group, &[]);
+                pass.set_bind_group(1, &self.brush_atlas_bind_group, &[]);
+                pass.set_bind_group(2, &self.selection_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.dab_instance_buffer.slice(..));
+                pass.draw(0..6, 0..actual_dabs.len() as u32);
+            }
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+    }
+
+    fn new_mask_snapshot_texture(device: &wgpu::Device, dirty: DirtyRect) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Mask Undo Snapshot"),
+            size: wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    fn mask_rect_from_cpu(&self, layer_idx: usize, dirty: DirtyRect) -> Vec<u8> {
+        self.layers
+            .get(layer_idx)
+            .and_then(|l| l.mask_cpu.as_deref())
+            .map(|mask| dirty.extract_mask_subtexture(mask, self.width, self.height))
+            .unwrap_or_else(|| vec![255u8; (dirty.width * dirty.height) as usize])
+    }
+
+    fn sync_mask_rect_from_gpu(
+        &mut self,
+        queue: &wgpu::Queue,
+        device: &wgpu::Device,
+        layer_idx: usize,
+        dirty: DirtyRect,
+    ) {
+        let Some(texture) = self
+            .layers
+            .get(layer_idx)
+            .and_then(|l| l.mask_texture.clone())
+        else {
+            return;
+        };
+        let Some(updated) = read_mask_rect(device, queue, &texture, dirty) else {
+            return;
+        };
+        if let Some(mask) = self
+            .layers
+            .get_mut(layer_idx)
+            .and_then(|l| l.mask_cpu.as_mut())
+        {
+            dirty.restore_mask_subtexture(mask, self.width, self.height, &updated);
+        }
+    }
+
+    fn commit_mask_stroke(&mut self, queue: &wgpu::Queue, device: &wgpu::Device, dirty: DirtyRect) {
+        let layer_idx = match self.mask_edit_layer {
+            Some(idx) if idx < self.layers.len() => idx,
+            _ => {
+                self.clear_stroke_texture(queue, device);
+                self.is_stroke_active = false;
+                return;
+            }
+        };
+        let (mask_texture, mask_view) = match self.layers.get(layer_idx) {
+            Some(layer) => match (layer.mask_texture.clone(), layer.mask_view.clone()) {
+                (Some(texture), Some(view)) => (texture, view),
+                _ => {
+                    self.clear_stroke_texture(queue, device);
+                    self.is_stroke_active = false;
+                    return;
+                }
+            },
+            None => return,
+        };
+
+        let sub_cpu = read_mask_rect(device, queue, &mask_texture, dirty)
+            .unwrap_or_else(|| self.mask_rect_from_cpu(layer_idx, dirty));
+        let sub_texture = Self::new_mask_snapshot_texture(device, dirty);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Commit Mask Stroke Encoder"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &mask_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: dirty.x,
+                    y: dirty.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &sub_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: dirty.width,
+                height: dirty.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Commit Mask Stroke Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &mask_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.commit_mask_pipeline);
+            pass.set_bind_group(0, &self.stroke_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Clear Mask Stroke Scratch Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.stroke_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+
+        self.push_undo_action(UndoAction::MaskStroke {
+            layer_idx,
+            dirty_rect: dirty,
+            sub_texture,
+            sub_cpu,
+        });
+        self.sync_mask_rect_from_gpu(queue, device, layer_idx, dirty);
+        self.is_stroke_active = false;
+        self.needs_composite = true;
+    }
+
     pub fn commit_stroke(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
         if !self.is_stroke_active || self.active_layer >= self.layers.len() {
             self.accumulated_dabs.clear();
@@ -1452,6 +2986,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 return;
             }
         };
+
+        if self.mask_edit_layer.is_some() {
+            self.commit_mask_stroke(queue, device, dirty);
+            return;
+        }
 
         // Allouer la sous-texture pour la sauvegarde de la région dirty-rect
         let sub_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1500,6 +3039,74 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             },
         );
 
+        // Verrouillage alpha : prepare une liaison vers la sauvegarde afin de
+        // restaurer le canal alpha d'origine apres la fusion du tracé.
+        let alpha_lock_bind_group = if self.layers[self.active_layer].alpha_locked {
+            let snapshot = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Alpha Lock Full Snapshot"),
+                size: wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let mut snapshot_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Alpha Lock Snapshot Encoder"),
+                });
+            snapshot_encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.layers[self.active_layer].texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &snapshot,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(snapshot_encoder.finish()));
+            let snapshot_view = snapshot.create_view(&wgpu::TextureViewDescriptor::default());
+            Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Alpha Lock Bind Group"),
+                layout: &self.alpha_lock_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.stroke_uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.stroke_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&snapshot_view),
+                    },
+                ],
+            }))
+        } else {
+            None
+        };
+
         // 2. Fusionner stroke_texture sur le calque actif
         {
             let active_view = &self.layers[self.active_layer].view;
@@ -1520,8 +3127,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&self.commit_paint_pipeline);
-            pass.set_bind_group(0, &self.stroke_bind_group, &[]);
+            if let Some(bind_group) = &alpha_lock_bind_group {
+                pass.set_pipeline(&self.alpha_lock_pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+            } else {
+                pass.set_pipeline(&self.commit_paint_pipeline);
+                pass.set_bind_group(0, &self.stroke_bind_group, &[]);
+            }
             pass.draw(0..3, 0..1);
         }
 
@@ -1559,13 +3171,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     pub fn composite(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
-        let visible_indices: Vec<usize> = self
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.visible && l.opacity > 0.0)
-            .map(|(i, _)| i)
-            .collect();
+        self.visible_layer_scratch.clear();
+        self.visible_layer_scratch.extend(
+            self.layers
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.visible && l.opacity > 0.0)
+                .map(|(i, _)| i),
+        );
+        let visible_indices = &self.visible_layer_scratch;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Canvas Composite Encoder"),
@@ -1595,19 +3209,31 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             return;
         }
 
-        // Nettoyage préalable de la texture auxiliaire ping-pong
+        // Les deux textures sont remises a zero : la source de la premiere
+        // passe est toujours transparente, quel que soit le nombre de calques.
         {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Clear Ping-Pong Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.ping_pong_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
+                label: Some("Clear Composite Targets Pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.composite_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.ping_pong_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    }),
+                ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -1615,25 +3241,37 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             });
         }
 
-        // Alternance de cibles ping-pong : 0 = composite_view, 1 = ping_pong_view
-        let mut current_target = 0;
+        // Alternance de cibles ping-pong : 0 = composite_view, 1 = ping_pong_view.
+        // `current_target` designe la source de la passe courante. Choisir sa
+        // valeur initiale selon la parite garantit que le resultat final est
+        // toujours dans composite_view, sans copie supplementaire.
+        let mut current_target = if visible_indices.len().is_multiple_of(2) {
+            0
+        } else {
+            1
+        };
 
-        for (step, &layer_idx) in visible_indices.iter().enumerate() {
-            let (dst_view, render_view, next_target) = if step == 0 {
-                // Le premier calque (arrière-plan) se dessine sur composite_view en lisant ping_pong_view transparent
-                (&self.ping_pong_view, &self.composite_view, 0)
-            } else if current_target == 0 {
-                // Étape impaire : lit de composite_view vers ping_pong_view
-                (&self.composite_view, &self.ping_pong_view, 1)
+        for &layer_idx in visible_indices.iter() {
+            let (src_view, render_view) = if current_target == 0 {
+                (&self.composite_view, &self.ping_pong_view)
             } else {
-                // Étape paire : lit de ping_pong_view vers composite_view
-                (&self.ping_pong_view, &self.composite_view, 0)
+                (&self.ping_pong_view, &self.composite_view)
             };
+            current_target = 1 - current_target;
 
             let layer = &self.layers[layer_idx];
+            // Backdrop d'écrêtage : alpha brut du calque immédiatement
+            // inférieur, indépendamment de sa visibilité. Le calque de fond
+            // utilise une vue transparente 1x1.
+            let clip_view = if layer.clipping && layer_idx > 0 {
+                &self.layers[layer_idx - 1].view
+            } else {
+                &self.clip_fallback_view
+            };
+            let mask_view = layer.mask_view.as_ref().unwrap_or(&self.mask_fallback_view);
 
             let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("Blit Pass Bind Group Step {}", step)),
+                label: Some("Composite Blit Bind Group"),
                 layout: &self.layer_blit_bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -1642,7 +3280,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(dst_view),
+                        resource: wgpu::BindingResource::TextureView(src_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1652,12 +3290,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                         binding: 3,
                         resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(clip_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(mask_view),
+                    },
                 ],
             });
 
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(&format!("Composite Step Pass {}", step)),
+                    label: Some("Composite Layer Pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: render_view,
                         resolve_target: None,
@@ -1711,12 +3357,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     tf_uniform,
                 );
             }
-
-            current_target = next_target;
         }
 
-        // Si la dernière passe a écrit dans ping_pong_texture, recopier vers composite_texture
-        // pour que composite_view soit toujours la référence finale unique.
+        // Gardien défensif : la parite choisie ci-dessus devrait toujours laisser
+        // le resultat dans composite_view. La copie ne sert qu'en cas d'ecart.
+        debug_assert_eq!(current_target, 0);
         if current_target == 1 {
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -1847,6 +3492,35 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         true
     }
 
+    /// Echange l'etat courant et l'etat conserve par une action de
+    /// redimensionnement. Le meme code sert pour undo et redo.
+    #[allow(clippy::too_many_arguments)]
+    fn swap_canvas_resize(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        prev_width: &mut u32,
+        prev_height: &mut u32,
+        prev_layers: &mut Vec<Layer>,
+        prev_selection: &mut Vec<u8>,
+        prev_has_selection: &mut bool,
+    ) {
+        std::mem::swap(prev_width, &mut self.width);
+        std::mem::swap(prev_height, &mut self.height);
+        std::mem::swap(prev_layers, &mut self.layers);
+        std::mem::swap(prev_selection, &mut self.selection_cpu_mask);
+        std::mem::swap(prev_has_selection, &mut self.has_selection);
+
+        let restored_selection = std::mem::take(&mut self.selection_cpu_mask);
+        let restored_has_selection = self.has_selection;
+        self.reallocate_system_textures(device, queue, self.width, self.height);
+        self.selection_cpu_mask = restored_selection;
+        self.has_selection = restored_has_selection;
+        self.upload_selection_mask(queue);
+        self.composite(queue, device);
+        self.needs_composite = false;
+    }
+
     pub fn undo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let action = match self.undo_stack.pop() {
             Some(a) => a,
@@ -1854,6 +3528,50 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         };
 
         let result = match action {
+            UndoAction::CanvasResized {
+                mut prev_width,
+                mut prev_height,
+                mut prev_layers,
+                mut prev_selection,
+                mut prev_has_selection,
+            } => {
+                self.swap_canvas_resize(
+                    device,
+                    queue,
+                    &mut prev_width,
+                    &mut prev_height,
+                    &mut prev_layers,
+                    &mut prev_selection,
+                    &mut prev_has_selection,
+                );
+                Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                self.redo_stack.push(UndoAction::CanvasResized {
+                    prev_width,
+                    prev_height,
+                    prev_layers,
+                    prev_selection,
+                    prev_has_selection,
+                });
+                true
+            }
+            UndoAction::LayerAlphaLockChanged {
+                layer_idx,
+                old_locked,
+                new_locked,
+            } => {
+                if let Some(layer) = self.layers.get_mut(layer_idx) {
+                    layer.alpha_locked = old_locked;
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                    self.redo_stack.push(UndoAction::LayerAlphaLockChanged {
+                        layer_idx,
+                        old_locked,
+                        new_locked,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
             UndoAction::PaintStroke {
                 layer_idx,
                 dirty_rect,
@@ -1944,6 +3662,89 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 });
                 true
             }
+            UndoAction::MaskStroke {
+                layer_idx,
+                dirty_rect,
+                sub_texture,
+                sub_cpu,
+            } => {
+                let mask_texture = match self
+                    .layers
+                    .get(layer_idx)
+                    .and_then(|l| l.mask_texture.clone())
+                {
+                    Some(texture) => texture,
+                    None => return false,
+                };
+                let redo_cpu = read_mask_rect(device, queue, &mask_texture, dirty_rect)
+                    .unwrap_or_else(|| self.mask_rect_from_cpu(layer_idx, dirty_rect));
+                let redo_sub = Self::new_mask_snapshot_texture(device, dirty_rect);
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Undo MaskStroke Encoder"),
+                });
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &mask_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: dirty_rect.x,
+                            y: dirty_rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &redo_sub,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &sub_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &mask_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: dirty_rect.x,
+                            y: dirty_rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(std::iter::once(encoder.finish()));
+                if let Some(mask) = self
+                    .layers
+                    .get_mut(layer_idx)
+                    .and_then(|l| l.mask_cpu.as_mut())
+                {
+                    dirty_rect.restore_mask_subtexture(mask, self.width, self.height, &sub_cpu);
+                }
+                Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                self.redo_stack.push(UndoAction::MaskStroke {
+                    layer_idx,
+                    dirty_rect,
+                    sub_texture: redo_sub,
+                    sub_cpu: redo_cpu,
+                });
+                true
+            }
             UndoAction::LayerAdded { layer_idx } => {
                 if layer_idx < self.layers.len() && self.layers.len() > 1 {
                     let removed = self.layers.remove(layer_idx);
@@ -2025,6 +3826,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     false
                 }
             }
+            UndoAction::LayerClippingChanged {
+                layer_idx,
+                old_clipping,
+                new_clipping,
+            } => {
+                if let Some(layer) = self.layers.get_mut(layer_idx) {
+                    layer.set_clipping(queue, old_clipping);
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                    self.redo_stack.push(UndoAction::LayerClippingChanged {
+                        layer_idx,
+                        old_clipping,
+                        new_clipping,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
             UndoAction::LayerVisibilityChanged {
                 layer_idx,
                 old_visible,
@@ -2042,6 +3861,87 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 } else {
                     false
                 }
+            }
+            UndoAction::LayerRenamed {
+                layer_idx,
+                old_name,
+                new_name,
+            } => {
+                if let Some(layer) = self.layers.get_mut(layer_idx) {
+                    layer.name = old_name.clone();
+                    Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                    self.redo_stack.push(UndoAction::LayerRenamed {
+                        layer_idx,
+                        old_name: old_name.clone(),
+                        new_name: new_name.clone(),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayersMerged {
+                lower_idx,
+                upper_idx,
+                saved_lower,
+                merged_lower,
+                saved_upper_texture,
+                upper_name,
+                upper_opacity,
+                upper_blend_mode,
+                upper_visible,
+                upper_clipping,
+                upper_alpha_locked,
+                upper_mask,
+            } => {
+                if lower_idx >= self.layers.len() || upper_idx > self.layers.len() {
+                    return false;
+                }
+                if !self.restore_layer_texture(device, queue, lower_idx, &saved_lower) {
+                    return false;
+                }
+                let Some(restored_upper) = self.rebuild_layer_from_merge_data(
+                    device,
+                    queue,
+                    &upper_name,
+                    upper_opacity,
+                    upper_blend_mode,
+                    upper_visible,
+                    upper_clipping,
+                    upper_alpha_locked,
+                    &upper_mask,
+                    &saved_upper_texture,
+                ) else {
+                    return false;
+                };
+                self.layers.insert(upper_idx, restored_upper);
+                self.active_layer = upper_idx;
+                self.needs_composite = true;
+                let Some(redo_saved_lower) = self.snapshot_layer_texture(device, queue, lower_idx)
+                else {
+                    return false;
+                };
+                let Some(redo_upper_texture) =
+                    self.snapshot_layer_texture(device, queue, upper_idx)
+                else {
+                    return false;
+                };
+                Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                self.redo_stack.push(UndoAction::LayersMerged {
+                    lower_idx,
+                    upper_idx,
+                    saved_lower: redo_saved_lower,
+                    merged_lower,
+                    saved_upper_texture: redo_upper_texture,
+                    upper_name: upper_name.clone(),
+                    upper_opacity,
+                    upper_blend_mode,
+                    upper_visible,
+                    upper_clipping,
+                    upper_alpha_locked,
+                    upper_mask: upper_mask.clone(),
+                });
+                true
             }
             UndoAction::LayerCleared {
                 layer_idx,
@@ -2073,6 +3973,50 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         };
 
         let result = match action {
+            UndoAction::CanvasResized {
+                mut prev_width,
+                mut prev_height,
+                mut prev_layers,
+                mut prev_selection,
+                mut prev_has_selection,
+            } => {
+                self.swap_canvas_resize(
+                    device,
+                    queue,
+                    &mut prev_width,
+                    &mut prev_height,
+                    &mut prev_layers,
+                    &mut prev_selection,
+                    &mut prev_has_selection,
+                );
+                Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                self.undo_stack.push(UndoAction::CanvasResized {
+                    prev_width,
+                    prev_height,
+                    prev_layers,
+                    prev_selection,
+                    prev_has_selection,
+                });
+                true
+            }
+            UndoAction::LayerAlphaLockChanged {
+                layer_idx,
+                old_locked,
+                new_locked,
+            } => {
+                if let Some(layer) = self.layers.get_mut(layer_idx) {
+                    layer.alpha_locked = new_locked;
+                    Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                    self.undo_stack.push(UndoAction::LayerAlphaLockChanged {
+                        layer_idx,
+                        old_locked,
+                        new_locked,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
             UndoAction::PaintStroke {
                 layer_idx,
                 dirty_rect,
@@ -2163,6 +4107,89 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 });
                 true
             }
+            UndoAction::MaskStroke {
+                layer_idx,
+                dirty_rect,
+                sub_texture,
+                sub_cpu,
+            } => {
+                let mask_texture = match self
+                    .layers
+                    .get(layer_idx)
+                    .and_then(|l| l.mask_texture.clone())
+                {
+                    Some(texture) => texture,
+                    None => return false,
+                };
+                let undo_cpu = read_mask_rect(device, queue, &mask_texture, dirty_rect)
+                    .unwrap_or_else(|| self.mask_rect_from_cpu(layer_idx, dirty_rect));
+                let undo_sub = Self::new_mask_snapshot_texture(device, dirty_rect);
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Redo MaskStroke Encoder"),
+                });
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &mask_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: dirty_rect.x,
+                            y: dirty_rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &undo_sub,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &sub_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &mask_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: dirty_rect.x,
+                            y: dirty_rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: dirty_rect.width,
+                        height: dirty_rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(std::iter::once(encoder.finish()));
+                if let Some(mask) = self
+                    .layers
+                    .get_mut(layer_idx)
+                    .and_then(|l| l.mask_cpu.as_mut())
+                {
+                    dirty_rect.restore_mask_subtexture(mask, self.width, self.height, &sub_cpu);
+                }
+                Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                self.undo_stack.push(UndoAction::MaskStroke {
+                    layer_idx,
+                    dirty_rect,
+                    sub_texture: undo_sub,
+                    sub_cpu: undo_cpu,
+                });
+                true
+            }
             UndoAction::LayerAdded { layer_idx } => {
                 if layer_idx < self.layers.len() && self.layers.len() > 1 {
                     let removed = self.layers.remove(layer_idx);
@@ -2244,6 +4271,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     false
                 }
             }
+            UndoAction::LayerClippingChanged {
+                layer_idx,
+                old_clipping,
+                new_clipping,
+            } => {
+                if let Some(layer) = self.layers.get_mut(layer_idx) {
+                    layer.set_clipping(queue, new_clipping);
+                    Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                    self.undo_stack.push(UndoAction::LayerClippingChanged {
+                        layer_idx,
+                        old_clipping,
+                        new_clipping,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
             UndoAction::LayerVisibilityChanged {
                 layer_idx,
                 old_visible,
@@ -2261,6 +4306,77 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 } else {
                     false
                 }
+            }
+            UndoAction::LayerRenamed {
+                layer_idx,
+                old_name,
+                new_name,
+            } => {
+                if let Some(layer) = self.layers.get_mut(layer_idx) {
+                    layer.name = new_name.clone();
+                    Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                    self.undo_stack.push(UndoAction::LayerRenamed {
+                        layer_idx,
+                        old_name: old_name.clone(),
+                        new_name: new_name.clone(),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoAction::LayersMerged {
+                lower_idx,
+                upper_idx,
+                saved_lower: _,
+                merged_lower,
+                saved_upper_texture: _,
+                upper_name,
+                upper_opacity,
+                upper_blend_mode,
+                upper_visible,
+                upper_clipping,
+                upper_alpha_locked,
+                upper_mask,
+            } => {
+                if lower_idx >= self.layers.len() || upper_idx >= self.layers.len() {
+                    return false;
+                }
+                let Some(undo_saved_lower) = self.snapshot_layer_texture(device, queue, lower_idx)
+                else {
+                    return false;
+                };
+                let Some(undo_upper_texture) =
+                    self.snapshot_layer_texture(device, queue, upper_idx)
+                else {
+                    return false;
+                };
+                if !self.restore_layer_texture(device, queue, lower_idx, &merged_lower) {
+                    return false;
+                }
+                self.layers.remove(upper_idx);
+                self.active_layer = lower_idx;
+                self.needs_composite = true;
+                let Some(undo_merged_lower) = self.snapshot_layer_texture(device, queue, lower_idx)
+                else {
+                    return false;
+                };
+                Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                self.undo_stack.push(UndoAction::LayersMerged {
+                    lower_idx,
+                    upper_idx,
+                    saved_lower: undo_saved_lower,
+                    merged_lower: undo_merged_lower,
+                    saved_upper_texture: undo_upper_texture,
+                    upper_name: upper_name.clone(),
+                    upper_opacity,
+                    upper_blend_mode,
+                    upper_visible,
+                    upper_clipping,
+                    upper_alpha_locked,
+                    upper_mask: upper_mask.clone(),
+                });
+                true
             }
             UndoAction::LayerCleared {
                 layer_idx,
@@ -2771,13 +4887,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             drop(data);
             staging_buffer.unmap();
 
-            agd_layers.push(project::AgdLayer {
-                name: layer.name.clone(),
-                visible: layer.visible,
-                opacity: layer.opacity,
-                blend_mode: layer.blend_mode as u32,
-                pixels,
-            });
+            agd_layers.push(
+                project::AgdLayer {
+                    name: layer.name.clone(),
+                    visible: layer.visible,
+                    opacity: layer.opacity,
+                    blend_mode: layer.blend_mode as u32,
+                    pixels,
+                    mask: layer.mask_cpu.clone(),
+                }
+                .with_clipping(layer.clipping),
+            );
         }
 
         let project = project::AgdProject {
@@ -2824,6 +4944,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // Création des nouveaux calques
         let mut new_layers = Vec::with_capacity(project.layers.len());
         for agd_layer in project.layers {
+            let blend_mode = BlendMode::from_u32(agd_layer.blend_mode_id());
+            let clipping = agd_layer.clipping();
+            let opacity = agd_layer.opacity;
+            let visible = agd_layer.visible;
             let mut layer = Layer::new(
                 device,
                 queue,
@@ -2832,6 +4956,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 agd_layer.name,
                 &self.layer_blit_bind_group_layout,
                 &self.layer_sampler,
+                &self.mask_fallback_view,
                 wgpu::Color::TRANSPARENT,
             );
 
@@ -2856,14 +4981,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 },
             );
 
-            layer.set_opacity(queue, agd_layer.opacity);
-            layer.set_blend_mode(queue, BlendMode::from_u32(agd_layer.blend_mode));
-            layer.visible = agd_layer.visible;
+            layer.set_opacity(queue, opacity);
+            layer.set_blend_mode(queue, blend_mode);
+            layer.set_clipping(queue, clipping);
+            layer.visible = visible;
+
+            if let Some(mask) = agd_layer.mask {
+                let layout = self.layer_blit_bind_group_layout.clone();
+                let sampler = self.layer_sampler.clone();
+                let fallback = self.mask_fallback_view.clone();
+                layer.set_mask_from_cpu(device, queue, &layout, &sampler, &fallback, mask)?;
+            }
 
             new_layers.push(layer);
         }
 
         self.layers = new_layers;
+        self.mask_edit_layer = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.accumulated_dabs.clear();
@@ -3071,6 +5205,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             "Calque 0 (Fond)".to_string(),
             &self.layer_blit_bind_group_layout,
             &self.layer_sampler,
+            &self.mask_fallback_view,
             wgpu::Color::WHITE,
         );
 
@@ -3082,11 +5217,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             "Calque 1".to_string(),
             &self.layer_blit_bind_group_layout,
             &self.layer_sampler,
+            &self.mask_fallback_view,
             wgpu::Color::TRANSPARENT,
         );
 
         self.layers = vec![background_layer, drawing_layer];
         self.active_layer = 1;
+        self.mask_edit_layer = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.accumulated_dabs.clear();
@@ -3131,6 +5268,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 old_layer.name.clone(),
                 &self.layer_blit_bind_group_layout,
                 &self.layer_sampler,
+                &self.mask_fallback_view,
                 if i == 0 {
                     wgpu::Color::WHITE
                 } else {
@@ -3140,6 +5278,30 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             new_layer.visible = old_layer.visible;
             new_layer.set_opacity(queue, old_layer.opacity);
             new_layer.set_blend_mode(queue, old_layer.blend_mode);
+            new_layer.set_clipping(queue, old_layer.clipping);
+            new_layer.alpha_locked = old_layer.alpha_locked;
+
+            if let Some(old_mask) = old_layer.mask_cpu.as_ref() {
+                let mut resized = vec![255u8; (new_width * new_height) as usize];
+                for y in 0..copy_h {
+                    for x in 0..copy_w {
+                        let old_idx = (y * old_w + x) as usize;
+                        let new_idx = (y * new_width + x) as usize;
+                        if let (Some(src), Some(dst)) =
+                            (old_mask.get(old_idx), resized.get_mut(new_idx))
+                        {
+                            *dst = *src;
+                        }
+                    }
+                }
+                let layout = self.layer_blit_bind_group_layout.clone();
+                let sampler = self.layer_sampler.clone();
+                let fallback = self.mask_fallback_view.clone();
+                new_layer
+                    .set_mask_from_cpu(device, queue, &layout, &sampler, &fallback, resized)
+                    .map_err(|_| ())
+                    .ok();
+            }
 
             if copy_w > 0 && copy_h > 0 {
                 encoder.copy_texture_to_texture(
@@ -3166,12 +5328,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         queue.submit(std::iter::once(encoder.finish()));
 
+        let prev_selection = std::mem::take(&mut self.selection_cpu_mask);
+        let prev_has_selection = self.has_selection;
         self.reallocate_system_textures(device, queue, new_width, new_height);
-        self.layers = new_layers;
-        self.undo_stack.clear();
+        let prev_layers = std::mem::replace(&mut self.layers, new_layers);
+        self.mask_edit_layer = None;
         self.redo_stack.clear();
         self.accumulated_dabs.clear();
-        self.has_selection = false;
+        // Les actions anterieures restent valables : elles ne sont atteintes
+        // qu'apres avoir annule ce redimensionnement et retrouve leurs dimensions.
+        Self::trim_undo_stack(
+            &mut self.undo_stack,
+            old_w.max(new_width),
+            old_h.max(new_height),
+        );
+        self.undo_stack.push(UndoAction::CanvasResized {
+            prev_width: old_w,
+            prev_height: old_h,
+            prev_layers,
+            prev_selection,
+            prev_has_selection,
+        });
 
         self.composite(queue, device);
     }
@@ -3364,6 +5541,88 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         self.draw_dabs(queue, device, &[erase_dab], true);
         self.needs_composite = true;
         true
+    }
+
+    /// Copie la partie selectionnee du calque actif dans le presse-papiers interne.
+    /// Les pixels hors selection sont rendus transparents par le masque.
+    pub fn copy_selection(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Clipboard> {
+        if !self.has_selection || self.active_layer >= self.layers.len() {
+            return None;
+        }
+        let bounds = crate::selection::compute_selection_bounds(
+            &self.selection_cpu_mask,
+            self.width,
+            self.height,
+        )?;
+        let [x0, y0, w, h] = bounds;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let full = read_rgba_texture(
+            device,
+            queue,
+            &self.layers[self.active_layer].texture,
+            self.width,
+            self.height,
+        )?;
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        let mut mask = vec![0u8; w as usize * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let src_x = x0 as usize + x;
+                let src_y = y0 as usize + y;
+                let src = (src_y * self.width as usize + src_x) * 4;
+                let dst = (y * w as usize + x) * 4;
+                let alpha = self.selection_cpu_mask[src_y * self.width as usize + src_x];
+                pixels[dst..dst + 4].copy_from_slice(&full[src..src + 4]);
+                pixels[dst + 3] = ((pixels[dst + 3] as u16 * alpha as u16) / 255) as u8;
+                mask[y * w as usize + x] = alpha;
+            }
+        }
+        Some(Clipboard {
+            width: w,
+            height: h,
+            pixels,
+            mask,
+        })
+    }
+
+    /// Colle le presse-papiers dans un nouveau calque annulable.
+    /// L'origine est donnee en coordonnees canvas (coin superieur gauche).
+    pub fn paste_clipboard(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        clipboard: &Clipboard,
+        origin: [i32; 2],
+    ) -> Option<usize> {
+        let idx = self.add_layer(device, queue, "Colle".to_string());
+        let mut full = vec![0u8; self.width as usize * self.height as usize * 4];
+        for y in 0..clipboard.height as i32 {
+            let target_y = origin[1] + y;
+            if target_y < 0 || target_y >= self.height as i32 {
+                continue;
+            }
+            for x in 0..clipboard.width as i32 {
+                let target_x = origin[0] + x;
+                if target_x < 0 || target_x >= self.width as i32 {
+                    continue;
+                }
+                let src = (y as usize * clipboard.width as usize + x as usize) * 4;
+                let dst = (target_y as usize * self.width as usize + target_x as usize) * 4;
+                full[dst..dst + 4].copy_from_slice(&clipboard.pixels[src..src + 4]);
+            }
+        }
+        write_rgba_texture(
+            queue,
+            &self.layers[idx].texture,
+            self.width,
+            self.height,
+            &full,
+        );
+        self.push_undo_action(UndoAction::LayerAdded { layer_idx: idx });
+        self.needs_composite = true;
+        Some(idx)
     }
 
     pub fn canvas_to_screen(
@@ -3623,10 +5882,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
     ) -> Option<Vec<u8>> {
-        let unpadded_bytes_per_row = self.width * 4;
+        let unpadded_bytes_per_row = self.width.checked_mul(4)?;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let buffer_size = (padded_bytes_per_row * self.height) as u64;
+        let buffer_size = u64::from(padded_bytes_per_row).checked_mul(u64::from(self.height))?;
+
+        // Une lecture dépassant la limite matérielle provoquerait une erreur
+        // de validation GPU (et l'arrêt de l'application) dès que le pot de
+        // peinture échantillonne la composition. On échoue proprement.
+        if buffer_size > device.limits().max_buffer_size {
+            return None;
+        }
 
         let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Read Texture Staging Buffer"),
@@ -3673,7 +5939,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             return None;
         }
         if let Ok(data) = slice.get_mapped_range() {
-            let mut img_bytes = Vec::with_capacity((self.width * self.height * 4) as usize);
+            let pixel_bytes = u64::from(unpadded_bytes_per_row) * u64::from(self.height);
+            let mut img_bytes = Vec::with_capacity(usize::try_from(pixel_bytes).unwrap_or(0));
             for row in 0..self.height {
                 let start = (row * padded_bytes_per_row) as usize;
                 let end = start + unpadded_bytes_per_row as usize;
@@ -3711,10 +5978,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let start_x = canvas_x as u32;
         let start_y = canvas_y as u32;
 
-        // Si une sélection est active et que le clic est en dehors de la sélection, ne rien faire
-        if self.has_selection {
-            let idx = (start_y * self.width + start_x) as usize;
-            if idx >= self.selection_cpu_mask.len() || self.selection_cpu_mask[idx] == 0 {
+        // Si une sélection est active et que le clic est en dehors de la sélection, ne rien faire.
+        // Un masque désynchronisé (redimensionnement intervenu entre deux trames)
+        // est ignoré : `execute_flood_fill` applique la même validation.
+        let expected_mask_len = match (self.width as usize).checked_mul(self.height as usize) {
+            Some(len) => len,
+            None => return false,
+        };
+        let selection_valid =
+            self.has_selection && self.selection_cpu_mask.len() == expected_mask_len;
+        if selection_valid {
+            let idx = (start_y as usize) * (self.width as usize) + (start_x as usize);
+            if self.selection_cpu_mask[idx] == 0 {
                 return false;
             }
         }
@@ -3745,7 +6020,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         };
 
-        let selection_mask = if self.has_selection {
+        let selection_mask = if selection_valid {
             Some(self.selection_cpu_mask.as_slice())
         } else {
             None
@@ -3820,11 +6095,42 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         });
 
         // 2. Extraire la zone modifiée et la téléverser sur le GPU
-        let mut dirty_slice = Vec::with_capacity((dirty.width * dirty.height * 4) as usize);
-        for row in dirty.y..(dirty.y + dirty.height) {
-            let start = ((row * self.width + dirty.x) * 4) as usize;
-            let end = start + (dirty.width * 4) as usize;
-            dirty_slice.extend_from_slice(&active_pixels[start..end]);
+        let needed = match u64::from(dirty.width)
+            .checked_mul(u64::from(dirty.height))
+            .and_then(|v| v.checked_mul(4))
+        {
+            Some(v) => v,
+            None => return false,
+        };
+        let row_bytes = match usize::try_from(dirty.width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+        {
+            Some(v) => v,
+            None => return false,
+        };
+        let Some(row_end) = u64::from(dirty.y).checked_add(u64::from(dirty.height)) else {
+            return false;
+        };
+        let mut dirty_slice = Vec::with_capacity(usize::try_from(needed).unwrap_or(0));
+        for row in u64::from(dirty.y)..row_end {
+            let Some(linear) = row
+                .checked_mul(u64::from(self.width))
+                .and_then(|v| v.checked_add(u64::from(dirty.x)))
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                return false;
+            };
+            let Some(start) = linear.checked_mul(4) else {
+                return false;
+            };
+            let Some(end) = start.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(src) = active_pixels.get(start..end) else {
+                return false;
+            };
+            dirty_slice.extend_from_slice(src);
         }
 
         queue.write_texture(

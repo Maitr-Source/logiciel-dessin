@@ -65,6 +65,18 @@ fn clamp01(value: f32) -> f32 {
     }
 }
 
+/// Compense l'anti-aliasing du calque inférieur lors d'un écrêtage.
+///
+/// Un alpha de bord `c < 1` était appliqué deux fois : une fois pour composer
+/// le calque inférieur, puis une seconde fois comme masque du calque supérieur.
+/// La courbe `1 - (1 - c)^2` conserve `0 -> 0` et `1 -> 1` tout en restaurant
+/// davantage de couverture sur les bords, ce qui supprime la frange sombre.
+/// Doit rester identique à `clip_edge_coverage` dans `layer_blit.wgsl`.
+pub fn clip_edge_coverage(clip_alpha: f32) -> f32 {
+    let c = clamp01(clip_alpha);
+    1.0 - (1.0 - c) * (1.0 - c)
+}
+
 fn hard_light(cb: f32, cs: f32) -> f32 {
     if cs <= 0.5 {
         2.0 * cb * cs
@@ -149,8 +161,45 @@ pub fn composite_straight(
     source: [f32; 4],
     layer_opacity: f32,
 ) -> [f32; 4] {
+    composite_straight_clipped(mode, backdrop, source, layer_opacity, 1.0)
+}
+
+/// Variante avec écrêtage par l'alpha du calque immédiatement inférieur.
+///
+/// `clip_alpha` est l'alpha (0..=1) du calque du dessous au même pixel, tel que
+/// stocké dans la texture, sans filtre de visibilité. Il multiplie `As`
+/// exactement comme le fait `layer_blit.wgsl` lorsque `_pad0 = 1.0`. Pour un
+/// calque de fond ou non écrêté, passer `1.0` (cf. [`composite_straight`]).
+pub fn composite_straight_clipped(
+    mode: BlendMode,
+    backdrop: [f32; 4],
+    source: [f32; 4],
+    layer_opacity: f32,
+    clip_alpha: f32,
+) -> [f32; 4] {
+    composite_straight_masked(mode, backdrop, source, layer_opacity, 1.0, clip_alpha)
+}
+
+/// Variante avec masque 8 bits et écrêtage combinés.
+///
+/// `mask_alpha` (1 octet / 255) et `clip_alpha` multiplient l'alpha source
+/// exactement comme `layer_blit.wgsl` : opacité x masque x écrêtage.
+pub fn composite_straight_masked(
+    mode: BlendMode,
+    backdrop: [f32; 4],
+    source: [f32; 4],
+    layer_opacity: f32,
+    mask_alpha: f32,
+    clip_alpha: f32,
+) -> [f32; 4] {
     let ab = clamp01(backdrop[3]);
-    let as_ = clamp01(source[3]) * clamp01(layer_opacity);
+    let mut as_ = clamp01(source[3]) * clamp01(layer_opacity);
+    if mask_alpha != 1.0 {
+        as_ *= clamp01(mask_alpha);
+    }
+    if clip_alpha != 1.0 {
+        as_ *= clamp01(clip_alpha);
+    }
 
     if as_ <= ALPHA_EPS {
         return [
@@ -208,7 +257,37 @@ pub fn composite_premultiplied(
     source: [f32; 4],
     layer_opacity: f32,
 ) -> [f32; 4] {
-    let as_ = clamp01(source[3]) * clamp01(layer_opacity);
+    composite_premultiplied_clipped(mode, backdrop, source, layer_opacity, 1.0)
+}
+
+/// Équivalent CPU du shader avec écrêtage : `clip_alpha` est l'alpha du calque
+/// immédiatement inférieur (1.0 si aucun écrêtage).
+pub fn composite_premultiplied_clipped(
+    mode: BlendMode,
+    backdrop: [f32; 4],
+    source: [f32; 4],
+    layer_opacity: f32,
+    clip_alpha: f32,
+) -> [f32; 4] {
+    composite_premultiplied_masked(mode, backdrop, source, layer_opacity, 1.0, clip_alpha)
+}
+
+/// Équivalent CPU exact du shader avec masque 8 bits et écrêtage cumulés.
+pub fn composite_premultiplied_masked(
+    mode: BlendMode,
+    backdrop: [f32; 4],
+    source: [f32; 4],
+    layer_opacity: f32,
+    mask_alpha: f32,
+    clip_alpha: f32,
+) -> [f32; 4] {
+    let mut as_ = clamp01(source[3]) * clamp01(layer_opacity);
+    if mask_alpha != 1.0 {
+        as_ *= clamp01(mask_alpha);
+    }
+    if clip_alpha != 1.0 {
+        as_ *= clamp01(clip_alpha);
+    }
     if as_ <= ALPHA_EPS {
         return [
             clamp01(backdrop[0]),
@@ -218,11 +297,13 @@ pub fn composite_premultiplied(
         ];
     }
 
-    let out = composite_straight(
+    let out = composite_straight_masked(
         mode,
         unpremultiply(backdrop),
         unpremultiply(source),
         layer_opacity,
+        mask_alpha,
+        clip_alpha,
     );
     [
         clamp01(out[0] * out[3]),
@@ -240,7 +321,11 @@ pub struct LayerData {
     pub visible: bool,
     pub opacity: f32,
     pub blend_mode: BlendMode,
+    /// Même sémantique que `layer::Layer::clipping` : alpha du calque du dessous.
+    pub clipping: bool,
     pub pixels: Vec<u8>,
+    /// Masque 8 bits optionnel (1 octet par pixel, 255 = neutre).
+    pub mask: Option<Vec<u8>>,
 }
 
 /// Pile de calques composing sur CPU avec les mêmes règles W3C que le shader
@@ -270,7 +355,9 @@ impl LayerStack {
             visible: true,
             opacity,
             blend_mode,
+            clipping: false,
             pixels: vec![0u8; pixel_count],
+            mask: None,
         });
         self.layers.len() - 1
     }
@@ -308,12 +395,30 @@ impl LayerStack {
     pub fn composite(&self) -> Vec<u8> {
         let pixel_count = (self.width * self.height) as usize;
         let mut final_buf = vec![255u8; pixel_count * 4];
-        for layer in &self.layers {
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             if !layer.visible || layer.opacity <= 0.0 {
                 continue;
             }
+            // Ces choix sont invariants sur tout le calque : les tester dans
+            // la boucle de pixels coûterait deux branches par pixel.
+            let clip_pixels = if layer.clipping && layer_idx > 0 {
+                Some(self.layers[layer_idx - 1].pixels.as_slice())
+            } else {
+                None
+            };
+            let mask_pixels = layer.mask.as_deref();
             for i in 0..pixel_count {
                 let base = i * 4;
+                // Écrêtage : alpha compensé du calque immédiatement inférieur,
+                // sans test de visibilité (identique au shader).
+                let clip_alpha = match clip_pixels {
+                    Some(pixels) => clip_edge_coverage(pixels[base + 3] as f32 / 255.0),
+                    None => 1.0,
+                };
+                let mask_alpha = match mask_pixels {
+                    Some(mask) => mask[i] as f32 / 255.0,
+                    None => 1.0,
+                };
                 let dst = [
                     final_buf[base] as f32 / 255.0,
                     final_buf[base + 1] as f32 / 255.0,
@@ -326,7 +431,14 @@ impl LayerStack {
                     layer.pixels[base + 2] as f32 / 255.0,
                     layer.pixels[base + 3] as f32 / 255.0,
                 ];
-                let out = composite_straight(layer.blend_mode, dst, src, layer.opacity);
+                let out = composite_straight_masked(
+                    layer.blend_mode,
+                    dst,
+                    src,
+                    layer.opacity,
+                    mask_alpha,
+                    clip_alpha,
+                );
                 final_buf[base] = (out[0] * 255.0).round().clamp(0.0, 255.0) as u8;
                 final_buf[base + 1] = (out[1] * 255.0).round().clamp(0.0, 255.0) as u8;
                 final_buf[base + 2] = (out[2] * 255.0).round().clamp(0.0, 255.0) as u8;

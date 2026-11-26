@@ -24,7 +24,7 @@ fn test_agd_magic_and_version_constants() {
         AGD_MAGIC, b"AGD1",
         "Le magic doit être exactement b\"AGD1\""
     );
-    assert_eq!(AGD_VERSION, 1, "La version initiale doit être 1");
+    assert_eq!(AGD_VERSION, 2, "Le format courant doit être la v2");
 }
 
 // =========================================================================
@@ -54,6 +54,7 @@ fn test_agd_roundtrip_single_layer() {
             opacity: 0.85,
             blend_mode: 1, // Multiply
             pixels: pixels.clone(),
+            mask: None,
         }],
     };
 
@@ -94,6 +95,7 @@ fn test_agd_roundtrip_multi_layer() {
                 opacity: 1.0,
                 blend_mode: 0, // Normal
                 pixels: layer1_pixels.clone(),
+                mask: None,
             },
             AgdLayer {
                 name: "Esquisse".to_string(),
@@ -101,6 +103,7 @@ fn test_agd_roundtrip_multi_layer() {
                 opacity: 0.75,
                 blend_mode: 1, // Multiply
                 pixels: layer2_pixels.clone(),
+                mask: None,
             },
             AgdLayer {
                 name: "Ombrage Inactif".to_string(),
@@ -108,6 +111,7 @@ fn test_agd_roundtrip_multi_layer() {
                 opacity: 0.40,
                 blend_mode: 3, // Overlay
                 pixels: layer3_pixels.clone(),
+                mask: None,
             },
         ],
     };
@@ -157,6 +161,7 @@ fn test_agd_zlib_compression_efficiency() {
             opacity: 1.0,
             blend_mode: 0,
             pixels: uniform_pixels,
+            mask: None,
         }],
     };
 
@@ -229,12 +234,12 @@ fn test_corrupted_magic() {
 fn test_unsupported_version() {
     let mut data = Vec::new();
     data.extend_from_slice(b"AGD1");
-    data.extend_from_slice(&2u32.to_le_bytes()); // Version 2
+    data.extend_from_slice(&99u32.to_le_bytes()); // Version non supportée
     data.extend_from_slice(&100u32.to_le_bytes());
     data.extend_from_slice(&100u32.to_le_bytes());
     data.extend_from_slice(&0u32.to_le_bytes());
 
-    let err = load_agd(&data).expect_err("Version 2 doit être rejetée");
+    let err = load_agd(&data).expect_err("Version 99 doit être rejetée");
     assert!(
         err.contains("Version non supportée"),
         "Message attendu : {}",
@@ -294,6 +299,7 @@ fn test_truncated_stream_inside_zlib_payload() {
             opacity: 1.0,
             blend_mode: 0,
             pixels: vec![255; 16 * 16 * 4],
+            mask: None,
         }],
     };
     let mut bytes = save_agd(&project).expect("sérialisation");
@@ -520,6 +526,7 @@ fn test_file_io_save_and_load_from_path() {
             opacity: 0.95,
             blend_mode: 2, // Screen
             pixels: pixels.clone(),
+            mask: None,
         }],
     };
 
@@ -575,6 +582,12 @@ fn test_gpu_canvas_save_and_load_agd() {
     // Modifier le calque 1
     canvas.layers[1].set_opacity(&queue, 0.65);
     canvas.layers[1].set_blend_mode(&queue, BlendMode::Multiply);
+    let mask: Vec<u8> = (0..(64u32 * 64u32))
+        .map(|i| if i % 2 == 0 { 255 } else { 0 })
+        .collect();
+    canvas
+        .set_layer_mask(&device, &queue, 1, mask.clone())
+        .expect("set_layer_mask");
 
     // Sauvegarder via canvas.save_agd
     canvas
@@ -593,6 +606,7 @@ fn test_gpu_canvas_save_and_load_agd() {
     assert_eq!(reloaded_canvas.layers[1].name, "Calque 1");
     assert!((reloaded_canvas.layers[1].opacity - 0.65).abs() < 1e-5);
     assert_eq!(reloaded_canvas.layers[1].blend_mode, BlendMode::Multiply);
+    assert_eq!(reloaded_canvas.layer_mask(1), Some(mask.as_slice()));
     assert!(reloaded_canvas.undo_stack.is_empty());
     assert!(reloaded_canvas.redo_stack.is_empty());
 
@@ -620,6 +634,7 @@ fn test_read_project_metadata_valid_project() {
                 opacity: 1.0,
                 blend_mode: 0,
                 pixels: vec![255; (width * height * 4) as usize],
+                mask: None,
             },
             AgdLayer {
                 name: "Lineart".to_string(),
@@ -627,6 +642,7 @@ fn test_read_project_metadata_valid_project() {
                 opacity: 0.9,
                 blend_mode: 1,
                 pixels: vec![0; (width * height * 4) as usize],
+                mask: None,
             },
             AgdLayer {
                 name: "Couleur".to_string(),
@@ -634,6 +650,7 @@ fn test_read_project_metadata_valid_project() {
                 opacity: 0.5,
                 blend_mode: 0,
                 pixels: vec![128; (width * height * 4) as usize],
+                mask: None,
             },
         ],
     };
@@ -706,13 +723,13 @@ fn test_read_project_metadata_unsupported_version() {
 
     let mut header = [0u8; 20];
     header[0..4].copy_from_slice(b"AGD1");
-    header[4..8].copy_from_slice(&2u32.to_le_bytes()); // Version 2
+    header[4..8].copy_from_slice(&99u32.to_le_bytes()); // Version non supportée
     header[8..12].copy_from_slice(&100u32.to_le_bytes());
     header[12..16].copy_from_slice(&100u32.to_le_bytes());
     header[16..20].copy_from_slice(&0u32.to_le_bytes());
     std::fs::write(&test_file, header).unwrap();
 
-    let err = read_project_metadata(&test_file).expect_err("Version 2 doit être rejetée");
+    let err = read_project_metadata(&test_file).expect_err("Version 99 doit être rejetée");
     assert!(
         err.contains("Version non supportée"),
         "Erreur inattendue : {}",
@@ -947,5 +964,273 @@ fn test_recent_projects_store_default_persistence_path() {
         s.ends_with("recents.txt") || s.ends_with(".recent_projects.txt"),
         "Le chemin par défaut doit pointer vers recents.txt : {}",
         s
+    );
+}
+
+// =========================================================================
+// 8. Format .agd v2 : modes W3C 5..=12, écrêtage et compatibilité v1
+// =========================================================================
+
+fn little_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+/// Retire les deux octets v2 (`clipping`, `mask_present`) de chaque calque et
+/// réécrit l'en-tête en version 1, afin de tester la compatibilité ascendante.
+fn downgrade_v2_to_v1(bytes: &[u8]) -> Vec<u8> {
+    assert_eq!(little_u32(bytes, 4), 2);
+    let mut out = bytes[..20].to_vec();
+    out[4..8].copy_from_slice(&1u32.to_le_bytes());
+
+    let layer_count = little_u32(bytes, 16) as usize;
+    let mut cursor = 20;
+    for _ in 0..layer_count {
+        let name_len = little_u32(bytes, cursor) as usize;
+        let comp_len_at = cursor + 4 + name_len + 1 + 4 + 4;
+        let comp_len = little_u32(bytes, comp_len_at) as usize;
+        let payload_end = comp_len_at + 4 + comp_len;
+        out.extend_from_slice(&bytes[cursor..payload_end]);
+        cursor = payload_end + 2; // clipping + mask_present
+    }
+    assert_eq!(cursor, bytes.len());
+    out
+}
+
+#[test]
+fn test_agd_v2_roundtrip_all_w3c_modes_and_clipping() {
+    let width = 16u32;
+    let height = 16u32;
+    let pixels = vec![90u8, 120, 150, 200];
+    let mut full_pixels = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..(width * height) {
+        full_pixels.extend_from_slice(&pixels);
+    }
+
+    let layers: Vec<AgdLayer> = (0..=12u32)
+        .map(|mode| {
+            AgdLayer {
+                name: format!("Mode {}", mode),
+                visible: true,
+                opacity: 0.8,
+                blend_mode: mode,
+                pixels: full_pixels.clone(),
+                mask: None,
+            }
+            .with_clipping(mode >= 5)
+        })
+        .collect();
+    let project = AgdProject {
+        width,
+        height,
+        layers,
+    };
+
+    let bytes = save_agd(&project).expect("sérialisation v2");
+    assert_eq!(little_u32(&bytes, 4), 2);
+    // Dernier calque (Exclusion) : clipping=1 puis masque réservé=0.
+    assert_eq!(&bytes[bytes.len() - 2..], &[1, 0]);
+
+    let loaded = load_agd(&bytes).expect("désérialisation v2");
+    assert_eq!(loaded.layers.len(), 13);
+    for (mode, layer) in loaded.layers.iter().enumerate() {
+        assert_eq!(layer.blend_mode_id(), mode as u32);
+        assert_eq!(layer.clipping(), mode >= 5);
+        assert_eq!(layer.pixels, full_pixels);
+        assert!((layer.opacity - 0.8).abs() < 1e-6);
+    }
+
+    let temp_dir = std::env::temp_dir();
+    let file = temp_dir.join(format!("test_agd_v2_meta_{}.agd", std::process::id()));
+    std::fs::write(&file, &bytes).unwrap();
+    let meta = read_project_metadata(&file).expect("métadonnées v2");
+    assert_eq!(meta.layer_count, 13);
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn test_agd_v1_compatibility_defaults_to_no_clipping() {
+    let width = 8u32;
+    let height = 8u32;
+    let pixels = vec![255u8; (width * height * 4) as usize];
+    let project = AgdProject {
+        width,
+        height,
+        layers: vec![
+            AgdLayer {
+                name: "L0".to_string(),
+                visible: true,
+                opacity: 1.0,
+                blend_mode: 0,
+                pixels: pixels.clone(),
+                mask: None,
+            },
+            AgdLayer {
+                name: "L1".to_string(),
+                visible: true,
+                opacity: 0.5,
+                blend_mode: 9, // Hard Light
+                pixels,
+                mask: None,
+            }
+            .with_clipping(true),
+        ],
+    };
+
+    let v2 = save_agd(&project).expect("sérialisation v2");
+    let v1 = downgrade_v2_to_v1(&v2);
+    assert_eq!(little_u32(&v1, 4), 1);
+
+    let loaded = load_agd(&v1).expect("compatibilité v1");
+    assert_eq!(loaded.layers.len(), 2);
+    assert_eq!(loaded.layers[1].blend_mode_id(), 9);
+    assert!(!loaded.layers[0].clipping());
+    assert!(!loaded.layers[1].clipping());
+    assert!(loaded.layers[1].visible);
+
+    let temp_dir = std::env::temp_dir();
+    let file = temp_dir.join(format!("test_agd_v1_meta_{}.agd", std::process::id()));
+    std::fs::write(&file, &v1).unwrap();
+    let meta = read_project_metadata(&file).expect("métadonnées v1");
+    assert_eq!(meta.layer_count, 2);
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn test_agd_v2_rejects_invalid_modes_and_flags() {
+    let pixels = vec![0u8; 16]; // 2x2 RGBA
+    let base = AgdProject {
+        width: 2,
+        height: 2,
+        layers: vec![AgdLayer {
+            name: "L".to_string(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: 0,
+            pixels: pixels.clone(),
+            mask: None,
+        }],
+    };
+
+    let mut bad_save = base.clone();
+    bad_save.layers[0].blend_mode = 13;
+    assert!(save_agd(&bad_save).is_err());
+
+    let valid = save_agd(&base).expect("sérialisation de référence");
+    // 20 en-tête + 4 longueur + 1 nom = 25 ; visible(1)+opacité(4) => mode à 30.
+    let blend_at = 20 + 4 + 1 + 1 + 4;
+    let mut bad_mode = valid.clone();
+    bad_mode[blend_at..blend_at + 4].copy_from_slice(&13u32.to_le_bytes());
+    assert!(load_agd(&bad_mode).is_err());
+
+    let mut bad_mask = valid.clone();
+    let len = bad_mask.len();
+    bad_mask[len - 1] = 1;
+    assert!(load_agd(&bad_mask).is_err());
+
+    let mut bad_clipping = valid.clone();
+    let len = bad_clipping.len();
+    bad_clipping[len - 2] = 2;
+    assert!(load_agd(&bad_clipping).is_err());
+
+    // Troncature des deux attributs v2 en fin de flux.
+    assert!(load_agd(&valid[..valid.len() - 1]).is_err());
+    assert!(load_agd(&valid[..valid.len() - 2]).is_err());
+}
+
+#[test]
+fn test_agd_v2_mask_roundtrip_with_clipping() {
+    let width = 4u32;
+    let height = 3u32;
+    let pixel_count = (width * height) as usize;
+    let pixels: Vec<u8> = (0..pixel_count)
+        .flat_map(|i| [i as u8, 40, 80, 255])
+        .collect();
+    let mask: Vec<u8> = (0..pixel_count).map(|i| (i * 37) as u8).collect();
+
+    let project = AgdProject {
+        width,
+        height,
+        layers: vec![
+            AgdLayer {
+                name: "Fond".to_string(),
+                visible: true,
+                opacity: 1.0,
+                blend_mode: 0,
+                pixels: pixels.clone(),
+                mask: None,
+            },
+            AgdLayer {
+                name: "Dessin".to_string(),
+                visible: true,
+                opacity: 0.75,
+                blend_mode: 6, // Soft Light
+                pixels,
+                mask: Some(mask.clone()),
+            }
+            .with_clipping(true),
+        ],
+    };
+
+    let bytes = save_agd(&project).expect("sérialisation avec masque");
+    let loaded = load_agd(&bytes).expect("désérialisation avec masque");
+    assert_eq!(loaded.layers[0].mask, None);
+    assert_eq!(loaded.layers[1].mask.as_deref(), Some(mask.as_slice()));
+    assert!(loaded.layers[1].clipping());
+    assert_eq!(loaded.layers[1].blend_mode_id(), 6);
+}
+
+#[test]
+fn test_agd_v2_mask_length_validation_and_truncation() {
+    let width = 3u32;
+    let height = 2u32;
+    let pixels = vec![128u8; (width * height * 4) as usize];
+    let mut project = AgdProject {
+        width,
+        height,
+        layers: vec![AgdLayer {
+            name: "L".to_string(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: 0,
+            pixels: pixels.clone(),
+            mask: Some(vec![255u8; (width * height) as usize]),
+        }],
+    };
+
+    project.layers[0].mask = Some(vec![255u8; 5]);
+    assert!(save_agd(&project).is_err());
+
+    project.layers[0].mask = Some(vec![255u8; (width * height) as usize]);
+    let bytes = save_agd(&project).expect("sérialisation valide");
+    assert!(load_agd(&bytes[..bytes.len() - 1]).is_err());
+}
+
+#[test]
+fn test_agd_v2_mask_excessive_compressed_length_rejected() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(AGD_MAGIC);
+    bytes.extend_from_slice(&AGD_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // longueur du nom
+    bytes.push(b'L');
+    bytes.push(1); // visible
+    bytes.extend_from_slice(&1.0f32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&[0u8; 16]).unwrap();
+    let compressed = encoder.finish().unwrap();
+    bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&compressed);
+    bytes.push(0); // pas d'écrêtage
+    bytes.push(1); // masque présent
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // longueur impossible
+
+    assert!(
+        load_agd(&bytes)
+            .unwrap_err()
+            .contains("Longueur de masque excessive")
     );
 }

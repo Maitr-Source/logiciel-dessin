@@ -1,15 +1,44 @@
 use crate::brush::{
     BrushMode, BrushSettings, BrushType, DabInstance, StrokeInterpolator, StrokePoint,
+    SymmetryMode, SymmetrySettings, expand_symmetry,
 };
-use crate::canvas::Canvas;
-use crate::color::{DynamicPalette, hsv_color_picker, hsv_to_rgb, rgb_to_hsv};
+use crate::canvas::{Canvas, Clipboard};
+use crate::color::{
+    DynamicPalette, format_hex_color, hsv_color_picker, hsv_to_rgb, parse_hex_color,
+    parse_hsv_color, parse_rgb_color, rgb_to_hsv,
+};
 use crate::file_browser::{FileDialogAction, FileDialogKind, FileDialogState};
+use crate::icons::Icon;
 use crate::layer::BlendMode;
+use crate::shape::{
+    LineCap, LineJoin, ShapeKind, ShapeModifiers, ShapeSettings, constrain_shape_endpoints,
+    dabs_from_mask, rasterize_polyline, rasterize_shape,
+};
+use crate::shortcuts::{ShortcutAction, ShortcutKey, ShortcutTable};
 use std::sync::mpsc;
 use std::time::Instant;
 
 /// Échantillon de loupe : couleur centrale et patch RGBA 9x9.
 type LoupeSample = ([f32; 3], Vec<[u8; 4]>);
+
+/// Une saisie textuelle n'est considérée comme une utilisation qu'après
+/// validation explicite (Entrée), pas à chaque frappe.
+fn is_committed(resp: &egui::Response, ui: &egui::Ui) -> bool {
+    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+/// Arrondit un point canvas au multiple de pas le plus proche.
+/// Un pas nul ou un point hors limites est laisse tel quel par l'appelant.
+pub fn snap_to_grid(point: [f32; 2], step: u32) -> [f32; 2] {
+    if step == 0 {
+        return point;
+    }
+    let step = step as f32;
+    [
+        (point[0] / step).round() * step,
+        (point[1] / step).round() * step,
+    ]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ActiveTool {
@@ -21,6 +50,28 @@ pub enum ActiveTool {
     RectSelection,
     LassoSelection,
     Transform,
+    Line,
+    Rectangle,
+    Ellipse,
+}
+
+/// État brut des modificateurs clavier, mis à jour par winit et utilisé pour
+/// les gestures (formes, navigation) sans dépendre du frame egui courant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+impl InputModifiers {
+    pub fn new(shift: bool, alt: bool, ctrl: bool) -> Self {
+        Self { shift, alt, ctrl }
+    }
+
+    pub fn shape(&self) -> ShapeModifiers {
+        ShapeModifiers::new(self.shift, self.alt)
+    }
 }
 
 /// Actions qui détruisent le document courant et nécessitent une confirmation.
@@ -40,6 +91,117 @@ struct DocumentState {
     height: u32,
     layers: Vec<(String, bool, u32, u32)>,
     active_layer: usize,
+}
+
+/// Signature légère du document, comparée à chaque frame pendant un autosave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutosaveFingerprint {
+    pub width: u32,
+    pub height: u32,
+    pub layers: Vec<(String, bool, u32, u32)>,
+    pub active_layer: usize,
+    pub undo_len: usize,
+    pub redo_len: usize,
+    pub pending_dabs: usize,
+    pub stroke_active: bool,
+    pub project_path: Option<std::path::PathBuf>,
+}
+
+/// Phases de la machine à états d'autosave, étalée sur plusieurs frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutosavePhase {
+    Idle,
+    /// Une couche est lue par frame ; le numéro est l'index de cette couche.
+    ReadingLayer(usize),
+    /// Écriture atomique unique, sur une frame dédiée.
+    Writing,
+    Completed,
+    Failed,
+}
+
+/// Machine à états pure (sans GPU), testable indépendamment de la trame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutosaveState {
+    pub phase: AutosavePhase,
+    pub layer_count: usize,
+    pub next_layer: usize,
+}
+
+impl AutosaveState {
+    pub fn idle() -> Self {
+        Self {
+            phase: AutosavePhase::Idle,
+            layer_count: 0,
+            next_layer: 0,
+        }
+    }
+
+    pub fn start(layer_count: usize) -> Self {
+        Self {
+            phase: if layer_count == 0 {
+                AutosavePhase::Writing
+            } else {
+                AutosavePhase::ReadingLayer(0)
+            },
+            layer_count,
+            next_layer: 0,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            AutosavePhase::ReadingLayer(_) | AutosavePhase::Writing
+        )
+    }
+
+    /// Index de la couche à traiter sur cette frame, s'il y en a une.
+    pub fn current_layer(&self) -> Option<usize> {
+        match self.phase {
+            AutosavePhase::ReadingLayer(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Passe à la couche suivante, ou à l'écriture lorsque tout est collecté.
+    pub fn layer_committed(&mut self) {
+        self.next_layer = self.next_layer.saturating_add(1);
+        self.phase = if self.next_layer < self.layer_count {
+            AutosavePhase::ReadingLayer(self.next_layer)
+        } else {
+            AutosavePhase::Writing
+        };
+    }
+
+    /// Annule immédiatement la session (document modifié pendant la lecture).
+    pub fn cancel(&mut self) {
+        *self = Self::idle();
+    }
+
+    pub fn finish(&mut self) {
+        self.phase = AutosavePhase::Completed;
+    }
+
+    pub fn fail(&mut self) {
+        self.phase = AutosavePhase::Failed;
+    }
+}
+
+/// Session d'autosave en cours : une seule couche est dupliquée à la fois.
+#[derive(Debug)]
+pub struct AutosaveSession {
+    pub state: AutosaveState,
+    pub fingerprint: AutosaveFingerprint,
+    pub target: std::path::PathBuf,
+    pub project: crate::project::AgdProject,
+    pub read: Option<crate::canvas::LayerReadback>,
+}
+
+/// Candidat de récupération détecté au démarrage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutosaveCandidate {
+    pub autosave_path: std::path::PathBuf,
+    pub project_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,11 +320,218 @@ impl CanvasSizeDialogState {
     }
 }
 
+/// État de la modale de réassignation des raccourcis.
+#[derive(Debug, Default)]
+pub struct ShortcutDialogState {
+    pub open: bool,
+    pub capturing: Option<ShortcutAction>,
+    pub message: Option<String>,
+}
+
+/// Nombre maximum d'échantillons conservés par les statistiques de performance.
+pub const PERF_SAMPLE_COUNT: usize = 120;
+
+/// Temps CPU mesurés pour les phases d'une frame, en millisecondes.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PerfPhases {
+    pub dabs_ms: f32,
+    pub autosave_ms: f32,
+    pub composite_ms: f32,
+    pub ui_ms: f32,
+    pub render_ms: f32,
+    pub present_ms: f32,
+    pub poll_ms: f32,
+}
+
+/// Statistiques de rendu sans allocation par frame : ring buffer de taille fixe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerfStats {
+    frame_ms: [f32; PERF_SAMPLE_COUNT],
+    gpu_poll_ms: [f32; PERF_SAMPLE_COUNT],
+    phase_dabs_ms: [f32; PERF_SAMPLE_COUNT],
+    phase_autosave_ms: [f32; PERF_SAMPLE_COUNT],
+    phase_composite_ms: [f32; PERF_SAMPLE_COUNT],
+    phase_ui_ms: [f32; PERF_SAMPLE_COUNT],
+    phase_render_ms: [f32; PERF_SAMPLE_COUNT],
+    phase_present_ms: [f32; PERF_SAMPLE_COUNT],
+    phase_poll_ms: [f32; PERF_SAMPLE_COUNT],
+    len: usize,
+    cursor: usize,
+    dabs_last_frame: usize,
+}
+
+impl Default for PerfStats {
+    fn default() -> Self {
+        Self {
+            frame_ms: [0.0; PERF_SAMPLE_COUNT],
+            gpu_poll_ms: [0.0; PERF_SAMPLE_COUNT],
+            phase_dabs_ms: [0.0; PERF_SAMPLE_COUNT],
+            phase_autosave_ms: [0.0; PERF_SAMPLE_COUNT],
+            phase_composite_ms: [0.0; PERF_SAMPLE_COUNT],
+            phase_ui_ms: [0.0; PERF_SAMPLE_COUNT],
+            phase_render_ms: [0.0; PERF_SAMPLE_COUNT],
+            phase_present_ms: [0.0; PERF_SAMPLE_COUNT],
+            phase_poll_ms: [0.0; PERF_SAMPLE_COUNT],
+            len: 0,
+            cursor: 0,
+            dabs_last_frame: 0,
+        }
+    }
+}
+
+impl PerfStats {
+    /// Enregistre une frame. Opération O(1), sans allocation.
+    pub fn record_frame(&mut self, frame_ms: f32, gpu_poll_ms: f32, dabs: usize) {
+        self.record_frame_with_phases(frame_ms, gpu_poll_ms, dabs, PerfPhases::default());
+    }
+
+    /// Enregistre une frame avec le détail des phases pour le HUD.
+    pub fn record_frame_with_phases(
+        &mut self,
+        frame_ms: f32,
+        gpu_poll_ms: f32,
+        dabs: usize,
+        phases: PerfPhases,
+    ) {
+        let index = self.cursor;
+        self.frame_ms[index] = frame_ms;
+        self.gpu_poll_ms[index] = gpu_poll_ms;
+        self.phase_dabs_ms[index] = phases.dabs_ms;
+        self.phase_autosave_ms[index] = phases.autosave_ms;
+        self.phase_composite_ms[index] = phases.composite_ms;
+        self.phase_ui_ms[index] = phases.ui_ms;
+        self.phase_render_ms[index] = phases.render_ms;
+        self.phase_present_ms[index] = phases.present_ms;
+        self.phase_poll_ms[index] = phases.poll_ms;
+        self.cursor = (index + 1) % PERF_SAMPLE_COUNT;
+        self.len = self.len.saturating_add(1).min(PERF_SAMPLE_COUNT);
+        self.dabs_last_frame = dabs;
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.len
+    }
+
+    /// Temps de frame médian, en millisecondes.
+    pub fn median_ms(&self) -> f32 {
+        self.percentile(&self.frame_ms, 0.5)
+    }
+
+    /// 95e percentile du temps de frame, en millisecondes.
+    pub fn p95_ms(&self) -> f32 {
+        self.percentile(&self.frame_ms, 0.95)
+    }
+
+    /// 95e percentile du temps passé à soumettre les dabs.
+    pub fn dabs_p95_ms(&self) -> f32 {
+        self.percentile(&self.phase_dabs_ms, 0.95)
+    }
+
+    /// 95e percentile du temps consacré à l'autosave.
+    pub fn autosave_p95_ms(&self) -> f32 {
+        self.percentile(&self.phase_autosave_ms, 0.95)
+    }
+
+    /// 95e percentile du temps de composition des calques.
+    pub fn composite_p95_ms(&self) -> f32 {
+        self.percentile(&self.phase_composite_ms, 0.95)
+    }
+
+    /// 95e percentile du temps passé dans l'interface egui.
+    pub fn ui_p95_ms(&self) -> f32 {
+        self.percentile(&self.phase_ui_ms, 0.95)
+    }
+
+    /// 95e percentile de l'encodage du rendu GPU.
+    pub fn render_p95_ms(&self) -> f32 {
+        self.percentile(&self.phase_render_ms, 0.95)
+    }
+
+    /// 95e percentile de la soumission et de la présentation.
+    pub fn present_p95_ms(&self) -> f32 {
+        self.percentile(&self.phase_present_ms, 0.95)
+    }
+
+    /// 95e percentile du poll GPU non bloquant.
+    pub fn poll_p95_ms(&self) -> f32 {
+        self.percentile(&self.phase_poll_ms, 0.95)
+    }
+
+    /// Durée du dernier poll GPU non bloquant, en millisecondes.
+    pub fn gpu_poll_ms(&self) -> f32 {
+        if self.len == 0 {
+            0.0
+        } else {
+            let index = (self.cursor + PERF_SAMPLE_COUNT - 1) % PERF_SAMPLE_COUNT;
+            self.gpu_poll_ms[index]
+        }
+    }
+
+    pub fn dabs_last_frame(&self) -> usize {
+        self.dabs_last_frame
+    }
+
+    fn percentile(&self, samples: &[f32; PERF_SAMPLE_COUNT], fraction: f32) -> f32 {
+        if self.len == 0 {
+            return 0.0;
+        }
+        let mut scratch = [0.0f32; PERF_SAMPLE_COUNT];
+        scratch[..self.len].copy_from_slice(&samples[..self.len]);
+        scratch[..self.len].sort_by(|a, b| a.total_cmp(b));
+        let index = (((self.len - 1) as f32) * fraction).round() as usize;
+        scratch[index.min(self.len - 1)]
+    }
+}
+
+/// Variante statique du bouton icône, utilisable lorsque `DrawingApp` est déjà
+/// emprunté mutuellement (liste des calques).
+fn icon_button_from_atlas(
+    ui: &mut egui::Ui,
+    atlas: &egui::TextureHandle,
+    icon: Icon,
+    tooltip: &str,
+    active: bool,
+    enabled: bool,
+) -> bool {
+    let color = if active {
+        egui::Color32::from_rgb(95, 190, 255)
+    } else {
+        egui::Color32::from_rgb(176, 184, 200)
+    };
+    let image = egui::Image::new(atlas)
+        .uv(icon.uv())
+        .fit_to_exact_size(egui::vec2(20.0, 20.0))
+        .tint(color);
+    let button = egui::Button::image(image)
+        .selected(active)
+        .min_size(egui::vec2(34.0, 28.0));
+    ui.add_enabled(enabled, button)
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
 pub struct DrawingApp {
     pub canvas: Canvas,
     pub brush_settings: BrushSettings,
     pub interpolator: StrokeInterpolator,
     pub active_tool: ActiveTool,
+
+    // Symétrie de tracé (pinceau, gomme, édition de masque et formes)
+    pub symmetry_settings: SymmetrySettings,
+
+    // Outils de forme géométrique : aperçu pendant le clic-glisser
+    pub shape_settings: ShapeSettings,
+    pub shape_start: Option<[f32; 2]>,
+    pub shape_current: Option<[f32; 2]>,
+    /// Points d'une polyligne en cours (outil Ligne). Entrée ou double-clic
+    /// valide, Échap annule.
+    pub polyline_points: Vec<[f32; 2]>,
+    pub last_polyline_click: Option<(Instant, [f32; 2])>,
+    pub input_modifiers: InputModifiers,
+
+    // Raccourcis personnalisables et modale de réassignation
+    pub shortcuts: ShortcutTable,
+    pub shortcut_dialog: ShortcutDialogState,
 
     // File d'attente des dabs pour soumission GPU ultra fluide (60/120/144 FPS)
     pub pending_dabs: Vec<DabInstance>,
@@ -189,12 +558,27 @@ pub struct DrawingApp {
     // Teinte, Saturation, Valeur actuelles pour le sélecteur HSV
     pub current_hsv: [f32; 3],
 
+    // Saisie textuelle de la couleur courante (HEX, RGB, HSV)
+    pub color_hex_input: String,
+    pub color_rgb_input: String,
+    pub color_hsv_input: String,
+    pub color_input_error: Option<String>,
+
     // Affichage des panneaux d'interface (mode plein écran basculé par Tab)
     pub ui_visible: bool,
+
+    // Edition en place du nom du calque actif (double-clic dans le panneau)
+    pub renaming_layer: Option<(usize, String)>,
+
+    // Presse-papiers interne pour copier/couper/coller une selection.
+    pub clipboard: Option<Clipboard>,
 
     // Maintien de la touche Alt pour la loupe pipette en temps réel
     pub is_alt_pressed: bool,
     pub tool_before_alt: Option<ActiveTool>,
+
+    // Volet flottant de réglages rapides, basculé par un clic droit
+    pub brush_popup_open: bool,
     pub cursor_screen_pos: [f32; 2],
     pub physical_screen_size: [f32; 2],
     pub loupe_data: Option<LoupeSample>,
@@ -229,12 +613,20 @@ pub struct DrawingApp {
     pub recent_store: crate::project::RecentProjectsStore,
     pub show_welcome_screen: bool,
 
-    // Règles et grille de pixels (Affichage / View)
+    // Règles, grille de pixels et aides a la symetrie (Affichage / View)
     pub show_rulers: bool,
     pub show_pixel_grid: bool,
+    pub show_symmetry_guides: bool,
+    pub grid_snap_enabled: bool,
+    pub grid_snap_size: u32,
 
-    // Texture du logo de l'application
+    // Textures procédurales mises en cache (logo + atlas d'icônes)
     pub logo_texture: Option<egui::TextureHandle>,
+    pub icon_texture: Option<egui::TextureHandle>,
+
+    // HUD et métriques de rendu
+    pub hud_visible: bool,
+    pub perf: PerfStats,
 
     // Paramètres de l'outil pot de peinture (Flood Fill)
     pub flood_fill_settings: crate::flood_fill::FloodFillSettings,
@@ -251,6 +643,14 @@ pub struct DrawingApp {
     pub quit_confirmed: bool,
     pub current_project_path: Option<std::path::PathBuf>,
     saved_state: DocumentState,
+
+    // Autosave incrémental : une couche par frame, écriture atomique à la fin.
+    pub autosave_interval: std::time::Duration,
+    pub last_autosave: Instant,
+    pub autosaved_fingerprint: Option<AutosaveFingerprint>,
+    pub autosave_session: Option<AutosaveSession>,
+    pub autosave_error: Option<String>,
+    pub recovery_candidate: Option<AutosaveCandidate>,
 }
 
 impl DrawingApp {
@@ -265,9 +665,29 @@ impl DrawingApp {
             brush_settings.color[1],
             brush_settings.color[2],
         );
+        let color_hex_input = format_hex_color([
+            brush_settings.color[0],
+            brush_settings.color[1],
+            brush_settings.color[2],
+        ]);
+        let color_rgb_input = format!(
+            "{}, {}, {}",
+            (brush_settings.color[0] * 255.0).round() as u8,
+            (brush_settings.color[1] * 255.0).round() as u8,
+            (brush_settings.color[2] * 255.0).round() as u8
+        );
+        let color_hsv_input = format!(
+            "{:.0}, {:.2}, {:.2}",
+            current_hsv[0], current_hsv[1], current_hsv[2]
+        );
 
         let mut recent_store = crate::project::RecentProjectsStore::new_default();
         let _ = recent_store.load();
+        let recovery_candidate = crate::project::find_recoverable_autosave(&recent_store.projects)
+            .map(|info| AutosaveCandidate {
+                autosave_path: info.path,
+                project_path: info.project_path,
+            });
 
         let quick_palette = vec![
             [0.05, 0.05, 0.05], // Noir
@@ -287,6 +707,15 @@ impl DrawingApp {
             brush_settings,
             interpolator,
             active_tool: ActiveTool::Brush,
+            symmetry_settings: SymmetrySettings::default(),
+            shape_settings: ShapeSettings::default(),
+            shape_start: None,
+            shape_current: None,
+            polyline_points: Vec::new(),
+            last_polyline_click: None,
+            input_modifiers: InputModifiers::default(),
+            shortcuts: ShortcutTable::load(),
+            shortcut_dialog: ShortcutDialogState::default(),
             pending_dabs: Vec::with_capacity(1024),
             pending_erase: false,
             pan: [0.0, 0.0],
@@ -299,9 +728,16 @@ impl DrawingApp {
             quick_palette,
             dynamic_palette,
             current_hsv,
+            color_hex_input,
+            color_rgb_input,
+            color_hsv_input,
+            color_input_error: None,
             ui_visible: true,
+            renaming_layer: None,
+            clipboard: None,
             is_alt_pressed: false,
             tool_before_alt: None,
+            brush_popup_open: false,
             cursor_screen_pos: [0.0, 0.0],
             physical_screen_size: [1920.0, 1080.0],
             loupe_data: None,
@@ -325,7 +761,13 @@ impl DrawingApp {
             show_welcome_screen: true,
             show_rulers: true,
             show_pixel_grid: true,
+            show_symmetry_guides: true,
+            grid_snap_enabled: false,
+            grid_snap_size: 8,
             logo_texture: None,
+            icon_texture: None,
+            hud_visible: true,
+            perf: PerfStats::default(),
             flood_fill_settings: crate::flood_fill::FloodFillSettings::default(),
             visuals_configured: false,
             file_dialog: FileDialogState::default(),
@@ -336,6 +778,12 @@ impl DrawingApp {
             quit_confirmed: false,
             current_project_path: None,
             saved_state: document_state,
+            autosave_interval: std::time::Duration::from_secs(2),
+            last_autosave: Instant::now(),
+            autosaved_fingerprint: None,
+            autosave_session: None,
+            autosave_error: None,
+            recovery_candidate,
         }
     }
 
@@ -368,6 +816,203 @@ impl DrawingApp {
 
     fn mark_saved(&mut self) {
         self.saved_state = Self::capture_document_state(&self.canvas);
+        self.autosaved_fingerprint = Some(self.autosave_fingerprint());
+    }
+
+    /// Marque le document comme non enregistré (récupération d'un autosave).
+    fn mark_unsaved(&mut self) {
+        let mut state = Self::capture_document_state(&self.canvas);
+        // Largeur sentinelle : `is_dirty()` reste vraie jusqu'à un vrai .agd.
+        state.width = 0;
+        self.saved_state = state;
+        self.autosaved_fingerprint = None;
+    }
+
+    /// Signature du document utilisée pour invalider un autosave en cours.
+    pub fn autosave_fingerprint(&self) -> AutosaveFingerprint {
+        let state = Self::capture_document_state(&self.canvas);
+        AutosaveFingerprint {
+            width: state.width,
+            height: state.height,
+            layers: state.layers,
+            active_layer: state.active_layer,
+            undo_len: state.undo_len,
+            redo_len: state.redo_len,
+            pending_dabs: self.pending_dabs.len(),
+            stroke_active: self.canvas.is_stroke_active,
+            project_path: self.current_project_path.clone(),
+        }
+    }
+
+    /// Avance la machine à états d'autosave d'une seule frame.
+    ///
+    /// Au plus une couche est lue par frame, avec un sondage GPU non bloquant ;
+    /// l'écriture atomique intervient sur une frame distincte, une fois toutes
+    /// les couches collectées.
+    pub fn tick_autosave(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // Chemin chaud : la signature du document clone le nom de chaque calque
+        // et le chemin du projet. Avec un intervalle de 2 s, plus de 99 % des
+        // frames n'ont rien à faire : on teste d'abord les conditions bon marché.
+        let session_active = self.autosave_session.is_some();
+        if !session_active
+            && (self.recovery_candidate.is_some()
+                || self.last_autosave.elapsed() < self.autosave_interval)
+        {
+            return;
+        }
+
+        let fingerprint = self.autosave_fingerprint();
+        if session_active {
+            self.resume_autosave(device, queue, fingerprint);
+            return;
+        }
+        if !self.is_dirty() || self.autosaved_fingerprint.as_ref() == Some(&fingerprint) {
+            return;
+        }
+        self.start_autosave(device, queue, fingerprint);
+    }
+
+    fn start_autosave(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        fingerprint: AutosaveFingerprint,
+    ) {
+        let target = crate::project::autosave_path_for(self.current_project_path.as_deref());
+        let state = AutosaveState::start(self.canvas.layers.len());
+        let mut read = None;
+        if let Some(index) = state.current_layer() {
+            match self.canvas.begin_autosave_layer_read(device, queue, index) {
+                Ok(handle) => read = Some(handle),
+                Err(err) => {
+                    self.set_autosave_error(err);
+                    self.last_autosave = Instant::now();
+                    return;
+                }
+            }
+        }
+        let project_data = crate::project::AgdProject {
+            width: self.canvas.width,
+            height: self.canvas.height,
+            layers: Vec::with_capacity(self.canvas.layers.len()),
+        };
+        self.autosave_session = Some(AutosaveSession {
+            state,
+            fingerprint,
+            target,
+            project: project_data,
+            read,
+        });
+    }
+
+    fn resume_autosave(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        fingerprint: AutosaveFingerprint,
+    ) {
+        let Some(mut session) = self.autosave_session.take() else {
+            return;
+        };
+        if session.fingerprint != fingerprint {
+            session.state.cancel();
+            self.set_autosave_error(
+                "Autosave annule : le document a change pendant la sauvegarde".to_string(),
+            );
+            self.last_autosave = Instant::now();
+            return;
+        }
+
+        match session.state.phase {
+            AutosavePhase::ReadingLayer(index) => {
+                if session.read.is_none() {
+                    match self.canvas.begin_autosave_layer_read(device, queue, index) {
+                        Ok(handle) => session.read = Some(handle),
+                        Err(err) => {
+                            self.set_autosave_error(err);
+                            self.last_autosave = Instant::now();
+                            return;
+                        }
+                    }
+                }
+                let status = match session.read.as_mut() {
+                    Some(read) => read.poll(device),
+                    None => crate::canvas::LayerReadStatus::Failed("Lecture absente".to_string()),
+                };
+                match status {
+                    crate::canvas::LayerReadStatus::Pending => {
+                        self.autosave_session = Some(session);
+                    }
+                    crate::canvas::LayerReadStatus::Ready(layer) => {
+                        session.read = None;
+                        session.project.layers.push(layer);
+                        session.state.layer_committed();
+                        self.autosave_session = Some(session);
+                    }
+                    crate::canvas::LayerReadStatus::Failed(err) => {
+                        session.state.fail();
+                        self.set_autosave_error(err);
+                        self.last_autosave = Instant::now();
+                    }
+                }
+            }
+            AutosavePhase::Writing => {
+                match crate::project::save_to_path(&session.project, &session.target) {
+                    Ok(()) => {
+                        session.state.finish();
+                        self.autosaved_fingerprint = Some(session.fingerprint.clone());
+                        self.autosave_error = None;
+                        self.last_autosave = Instant::now();
+                    }
+                    Err(err) => {
+                        session.state.fail();
+                        self.set_autosave_error(err);
+                        self.last_autosave = Instant::now();
+                    }
+                }
+            }
+            _ => {
+                session.state.cancel();
+            }
+        }
+    }
+
+    /// Accepte la récupération de l'autosave détecté au démarrage.
+    pub fn accept_recovery(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let Some(candidate) = self.recovery_candidate.take() {
+            self.load_agd(device, queue, &candidate.autosave_path);
+            if let Some(project_path) = candidate.project_path {
+                self.current_project_path = Some(project_path);
+            }
+            self.mark_unsaved();
+            self.status_message = Some((
+                "Autosave récupéré - enregistrez-le pour le conserver".to_string(),
+                Instant::now(),
+            ));
+        }
+    }
+
+    pub fn dismiss_recovery(&mut self) {
+        self.recovery_candidate = None;
+    }
+
+    /// Saute directement à un état de l'historique (annulations ou rétablissements).
+    pub fn jump_history(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: usize,
+    ) -> bool {
+        let ok = self.canvas.jump_to_history_state(device, queue, target);
+        self.status_message = Some((
+            if ok {
+                format!("Historique : état {target}")
+            } else {
+                "Saut d'historique interrompu".to_string()
+            },
+            Instant::now(),
+        ));
+        ok
     }
 
     /// Vrai lorsqu'une modale ou un champ de saisie interdit les raccourcis.
@@ -376,7 +1021,382 @@ impl DrawingApp {
             || self.show_welcome_screen
             || self.dirty_confirm_open
             || self.file_dialog.open
+            || self.shortcut_dialog.open
+            || self.recovery_candidate.is_some()
             || ctx.egui_wants_keyboard_input()
+    }
+
+    /// Émet des dabs en appliquant immédiatement la symétrie courante.
+    fn emit_dabs(&mut self, dabs: Vec<DabInstance>) {
+        if self.symmetry_settings.mode == SymmetryMode::None {
+            // Chemin chaud : évite une copie de tous les dabs à chaque événement
+            // de souris quand aucune symétrie n'est active.
+            self.pending_dabs.extend(dabs);
+            return;
+        }
+        let expanded = expand_symmetry(
+            &dabs,
+            self.symmetry_settings.mode,
+            self.canvas.width,
+            self.canvas.height,
+        );
+        self.pending_dabs.extend(expanded);
+    }
+
+    /// Fait défiler les modes de symétrie et affiche le mode courant.
+    fn cycle_symmetry(&mut self) {
+        let mode = self.symmetry_settings.cycle();
+        self.status_message = Some((format!("Symétrie : {}", mode.name()), Instant::now()));
+    }
+
+    /// Consigne une erreur d'autosave dans le HUD et dans le journal disque.
+    fn set_autosave_error(&mut self, error: String) {
+        crate::error_log::log("ERREUR", &format!("Autosave : {}", error));
+        self.autosave_error = Some(error);
+    }
+
+    /// Exécute une action de raccourci (table personnalisable).
+    fn apply_shortcut(
+        &mut self,
+        action: ShortcutAction,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        match action {
+            ShortcutAction::NewProject => self.request_new_project(device, queue),
+            ShortcutAction::OpenProject => self.request_open_project(device, queue),
+            ShortcutAction::Save => self.file_dialog.open(
+                FileDialogKind::SaveAgd,
+                self.current_project_path.as_deref(),
+            ),
+            ShortcutAction::SaveAs => {
+                self.current_project_path = None;
+                self.file_dialog.open(FileDialogKind::SaveAgd, None);
+            }
+            ShortcutAction::ExportPng => self.file_dialog.open(
+                FileDialogKind::ExportPng,
+                self.current_project_path.as_deref(),
+            ),
+            ShortcutAction::Undo => self.undo(device, queue),
+            ShortcutAction::Redo => self.redo(device, queue),
+            ShortcutAction::SelectAll => self.canvas.select_all(queue),
+            ShortcutAction::Deselect => self.canvas.clear_selection(queue),
+            ShortcutAction::InvertSelection => self.canvas.invert_selection(queue),
+            ShortcutAction::ToggleRulers => self.show_rulers = !self.show_rulers,
+            ShortcutAction::ToggleGrid => self.show_pixel_grid = !self.show_pixel_grid,
+            ShortcutAction::ResetView => {
+                self.pan = [0.0, 0.0];
+                self.zoom = 0.65;
+            }
+            ShortcutAction::Zoom100 => self.zoom = 1.0,
+            ShortcutAction::Brush => self.active_tool = ActiveTool::Brush,
+            ShortcutAction::Eraser => self.active_tool = ActiveTool::Eraser,
+            ShortcutAction::BucketFill => self.active_tool = ActiveTool::BucketFill,
+            ShortcutAction::Pan => self.active_tool = ActiveTool::Pan,
+            ShortcutAction::Pipette => self.active_tool = ActiveTool::Pipette,
+            ShortcutAction::RectSelection => self.active_tool = ActiveTool::RectSelection,
+            ShortcutAction::LassoSelection => self.active_tool = ActiveTool::LassoSelection,
+            ShortcutAction::Transform => {
+                self.active_tool = ActiveTool::Transform;
+                if !self.canvas.transform_session.is_active {
+                    self.canvas.start_transform(device, queue);
+                }
+            }
+            ShortcutAction::Line => self.active_tool = ActiveTool::Line,
+            ShortcutAction::Rectangle => self.active_tool = ActiveTool::Rectangle,
+            ShortcutAction::Ellipse => self.active_tool = ActiveTool::Ellipse,
+            ShortcutAction::DeleteSelection => {
+                let _ = self.canvas.delete_selected_pixels(queue, device);
+            }
+            ShortcutAction::CopySelection => self.copy_selection(device, queue),
+            ShortcutAction::CutSelection => self.cut_selection(device, queue),
+            ShortcutAction::PasteSelection => self.paste_selection(device, queue),
+            ShortcutAction::Cancel => {
+                if self.shape_start.take().is_some() {
+                    self.shape_current = None;
+                } else if self.canvas.transform_session.is_active {
+                    self.canvas.cancel_transform(device, queue);
+                } else {
+                    self.canvas.clear_selection(queue);
+                }
+            }
+            ShortcutAction::CommitTransform => {
+                if self.canvas.transform_session.is_active {
+                    self.canvas.commit_transform(device, queue);
+                }
+            }
+            ShortcutAction::BrushSizeDown => {
+                self.brush_settings.size = (self.brush_settings.size * 0.8).max(1.0);
+            }
+            ShortcutAction::BrushSizeUp => {
+                self.brush_settings.size = (self.brush_settings.size * 1.25).min(150.0);
+            }
+            ShortcutAction::ToggleHud => self.hud_visible = !self.hud_visible,
+            ShortcutAction::CycleSymmetry => self.cycle_symmetry(),
+            ShortcutAction::OpenShortcuts => {
+                self.shortcut_dialog.open = true;
+                self.shortcut_dialog.capturing = None;
+                self.shortcut_dialog.message = None;
+            }
+        }
+    }
+
+    fn active_shape_kind(&self) -> Option<ShapeKind> {
+        match self.active_tool {
+            ActiveTool::Line => Some(ShapeKind::Line),
+            ActiveTool::Rectangle => Some(ShapeKind::Rectangle),
+            ActiveTool::Ellipse => Some(ShapeKind::Ellipse),
+            _ => None,
+        }
+    }
+
+    fn clear_polyline(&mut self) {
+        self.polyline_points.clear();
+        self.shape_start = None;
+        self.shape_current = None;
+        self.last_polyline_click = None;
+    }
+
+    /// Convertit l'aperçu de forme en masque 8 bits puis en dabs soumis au
+    /// pipeline existant (dirty-rect, fusion, sélection, masque, écrêtage).
+    fn commit_shape(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
+        let Some(kind) = self.active_shape_kind() else {
+            self.clear_polyline();
+            return;
+        };
+        let is_polyline = kind == ShapeKind::Line && self.polyline_points.len() >= 2;
+        let segment_note = if is_polyline {
+            format!(" ({} segments)", self.polyline_points.len() - 1)
+        } else {
+            String::new()
+        };
+
+        let mask = if is_polyline {
+            rasterize_polyline(
+                &self.polyline_points,
+                self.canvas.width,
+                self.canvas.height,
+                self.shape_settings,
+            )
+        } else {
+            let (Some(start), Some(end)) = (self.shape_start, self.shape_current) else {
+                self.clear_polyline();
+                return;
+            };
+            let (start, end) = constrain_shape_endpoints(start, end, self.input_modifiers.shape());
+            rasterize_shape(
+                kind,
+                start,
+                end,
+                self.canvas.width,
+                self.canvas.height,
+                self.shape_settings,
+            )
+        };
+        self.clear_polyline();
+        let color = [
+            self.brush_settings.color[0],
+            self.brush_settings.color[1],
+            self.brush_settings.color[2],
+            self.brush_settings.opacity,
+        ];
+        let dabs = dabs_from_mask(&mask, color);
+        self.pending_erase = false;
+
+        if dabs.is_empty() {
+            self.canvas.clear_stroke_texture(queue, device);
+            return;
+        }
+        let expanded = expand_symmetry(
+            &dabs,
+            self.symmetry_settings.mode,
+            self.canvas.width,
+            self.canvas.height,
+        );
+        self.canvas.draw_dabs(queue, device, &expanded, false);
+        self.canvas.commit_stroke(queue, device);
+        Self::record_color_usage(&mut self.dynamic_palette, [color[0], color[1], color[2]]);
+        self.status_message = Some((
+            format!(
+                "{}{} tracé(e){}",
+                kind.name(),
+                segment_note,
+                if expanded.len() > dabs.len() {
+                    " (symétrie)"
+                } else {
+                    ""
+                }
+            ),
+            Instant::now(),
+        ));
+    }
+
+    /// Peint une icône de l'atlas dans un rectangle donné, avec la teinte voulue.
+    pub fn draw_icon(&self, ui: &egui::Ui, icon: Icon, rect: egui::Rect, color: egui::Color32) {
+        if let Some(atlas) = &self.icon_texture {
+            egui::Image::new(atlas)
+                .uv(icon.uv())
+                .fit_to_exact_size(rect.size())
+                .tint(color)
+                .paint_at(ui, rect);
+        }
+    }
+
+    /// Bouton de dock icône uniquement, avec infobulle et état actif coloré.
+    fn icon_button(
+        &self,
+        ui: &mut egui::Ui,
+        icon: Icon,
+        tooltip: &str,
+        active: bool,
+        enabled: bool,
+    ) -> bool {
+        let Some(atlas) = &self.icon_texture else {
+            return false;
+        };
+        icon_button_from_atlas(ui, atlas, icon, tooltip, active, enabled)
+    }
+
+    fn add_new_layer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let count = self.canvas.layers.len();
+        let new_idx = self
+            .canvas
+            .add_layer(device, queue, format!("Calque {}", count));
+        self.canvas
+            .push_undo_action(crate::canvas::UndoAction::LayerAdded { layer_idx: new_idx });
+    }
+
+    fn remove_active_layer(&mut self) {
+        if self.canvas.layers.len() <= 1 || self.canvas.active_layer == 0 {
+            return;
+        }
+        let idx = self.canvas.active_layer;
+        if let Some(saved) = self.canvas.delete_layer_saved(idx) {
+            self.canvas
+                .push_undo_action(crate::canvas::UndoAction::LayerRemoved {
+                    layer_idx: idx,
+                    saved_layer: saved,
+                });
+        }
+    }
+
+    fn duplicate_active_layer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let active = self.canvas.active_layer;
+        if let Some(new_idx) = self.canvas.duplicate_layer(device, queue, active) {
+            self.canvas
+                .push_undo_action(crate::canvas::UndoAction::LayerAdded { layer_idx: new_idx });
+        }
+    }
+
+    fn merge_active_layer_down(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let idx = self.canvas.active_layer;
+        if idx == 0 || idx >= self.canvas.layers.len() {
+            return;
+        }
+        if self.canvas.merge_layer_down(device, queue, idx) {
+            self.status_message = Some((
+                format!("Calque {} fusionne vers le bas.", idx + 1),
+                Instant::now(),
+            ));
+        }
+    }
+
+    fn flatten_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        while self.canvas.layers.len() > 1 {
+            let idx = self.canvas.layers.len() - 1;
+            if !self.canvas.merge_layer_down(device, queue, idx) {
+                break;
+            }
+        }
+        self.status_message = Some(("Calques aplatis.".to_string(), Instant::now()));
+    }
+
+    fn clear_active_layer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let idx = self.canvas.active_layer;
+        if idx < self.canvas.layers.len() {
+            self.canvas.clear_layer_with_undo(device, queue, idx);
+        }
+    }
+
+    fn rename_layer(&mut self, idx: usize, new_name: String) {
+        let Some(layer) = self.canvas.layers.get(idx) else {
+            return;
+        };
+        let old_name = layer.name.clone();
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() || trimmed == old_name {
+            return;
+        }
+        self.canvas.layers[idx].name = trimmed.clone();
+        self.canvas
+            .push_undo_action(crate::canvas::UndoAction::LayerRenamed {
+                layer_idx: idx,
+                old_name,
+                new_name: trimmed,
+            });
+    }
+
+    /// Copie la selection du calque actif dans le presse-papiers interne.
+    fn copy_selection(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        match self.canvas.copy_selection(device, queue) {
+            Some(data) => {
+                self.status_message = Some((
+                    format!("Copie : {} x {} px", data.width, data.height),
+                    Instant::now(),
+                ));
+                self.clipboard = Some(data);
+            }
+            None => {
+                self.status_message =
+                    Some(("Aucune selection a copier".to_string(), Instant::now()));
+            }
+        }
+    }
+
+    /// Copie puis efface la selection (l'effacement reste annulable).
+    fn cut_selection(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(data) = self.canvas.copy_selection(device, queue) else {
+            self.status_message = Some(("Aucune selection a couper".to_string(), Instant::now()));
+            return;
+        };
+        if self.canvas.delete_selected_pixels(queue, device) {
+            self.clipboard = Some(data);
+            self.status_message = Some(("Selection coupee".to_string(), Instant::now()));
+        }
+    }
+
+    /// Colle le presse-papiers au centre de la selection courante, ou au centre
+    /// de la toile en l'absence de selection. Le college cree un calque annulable.
+    fn paste_selection(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(data) = self.clipboard.clone() else {
+            self.status_message = Some(("Presse-papiers vide".to_string(), Instant::now()));
+            return;
+        };
+        let center = crate::selection::compute_selection_bounds(
+            &self.canvas.selection_cpu_mask,
+            self.canvas.width,
+            self.canvas.height,
+        )
+        .map_or_else(
+            || [self.canvas.width as i32 / 2, self.canvas.height as i32 / 2],
+            |bounds| {
+                [
+                    bounds[0] as i32 + bounds[2] as i32 / 2,
+                    bounds[1] as i32 + bounds[3] as i32 / 2,
+                ]
+            },
+        );
+        let origin = [
+            center[0] - data.width as i32 / 2,
+            center[1] - data.height as i32 / 2,
+        ];
+        if self
+            .canvas
+            .paste_clipboard(device, queue, &data, origin)
+            .is_some()
+        {
+            self.status_message = Some(("Selection collee".to_string(), Instant::now()));
+        }
     }
 
     pub fn report_device_lost(&mut self, reason: wgpu::DeviceLostReason) {
@@ -415,6 +1435,7 @@ impl DrawingApp {
                 ));
             }
             Err(e) => {
+                crate::error_log::log_error("Export PNG", &e);
                 self.status_message = Some((
                     format!("Erreur lors de l'exportation : {}", e),
                     Instant::now(),
@@ -448,7 +1469,7 @@ impl DrawingApp {
         self.zoom = 0.65;
         self.show_welcome_screen = false;
         self.status_message = Some((
-            format!("Nouveau projet créé ({} × {} px)", width, height),
+            format!("Nouveau projet créé ({} x {} px)", width, height),
             Instant::now(),
         ));
     }
@@ -462,7 +1483,7 @@ impl DrawingApp {
     ) {
         self.canvas.resize_canvas(device, queue, width, height);
         self.status_message = Some((
-            format!("Toile redimensionnée à {} × {} px", width, height),
+            format!("Toile redimensionnée à {} x {} px", width, height),
             Instant::now(),
         ));
     }
@@ -496,7 +1517,9 @@ impl DrawingApp {
         match self.canvas.save_agd(device, queue, p_ref) {
             Ok(()) => {
                 self.recent_store.add(p_ref);
-                let _ = self.recent_store.save();
+                if let Err(err) = self.recent_store.save() {
+                    crate::error_log::log_error("Projets recents", &err);
+                }
                 self.current_project_path = Some(p_ref.to_path_buf());
                 self.mark_saved();
                 self.status_message = Some((
@@ -508,6 +1531,7 @@ impl DrawingApp {
                 }
             }
             Err(e) => {
+                crate::error_log::log_error("Enregistrement .agd", &e);
                 self.status_message = Some((
                     format!("Erreur lors de l'enregistrement .agd : {}", e),
                     Instant::now(),
@@ -527,7 +1551,9 @@ impl DrawingApp {
         match self.canvas.load_agd(device, queue, p_ref) {
             Ok(()) => {
                 self.recent_store.add(p_ref);
-                let _ = self.recent_store.save();
+                if let Err(err) = self.recent_store.save() {
+                    crate::error_log::log_error("Projets recents", &err);
+                }
                 self.show_welcome_screen = false;
                 self.current_project_path = Some(p_ref.to_path_buf());
                 self.mark_saved();
@@ -537,6 +1563,7 @@ impl DrawingApp {
                 ));
             }
             Err(e) => {
+                crate::error_log::log_error("Chargement .agd", &e);
                 self.status_message = Some((
                     format!("Erreur lors du chargement .agd : {}", e),
                     Instant::now(),
@@ -603,6 +1630,16 @@ impl DrawingApp {
         }
     }
 
+    /// Applique l'aimantation a la grille aux outils de tracé et de selection.
+    /// La navigation, la loupe et l'echantillonnage restent en precision libre.
+    fn snapped_canvas_pos(&self, point: [f32; 2]) -> [f32; 2] {
+        if self.grid_snap_enabled {
+            snap_to_grid(point, self.grid_snap_size)
+        } else {
+            point
+        }
+    }
+
     pub fn handle_pointer_down(
         &mut self,
         screen_pos: [f32; 2],
@@ -624,6 +1661,34 @@ impl DrawingApp {
         let canvas_pos = self
             .canvas
             .screen_to_canvas(screen_pos, screen_size, self.pan, self.zoom);
+        let draw_pos = self.snapped_canvas_pos(canvas_pos);
+
+        // Outil Ligne : chaque press ajoute un sommet ; double-clic pour finir.
+        if self.active_tool == ActiveTool::Line {
+            let now = Instant::now();
+            let is_double_click = self.last_polyline_click.is_some_and(|(when, last)| {
+                now.saturating_duration_since(when).as_millis() < 350
+                    && (last[0] - draw_pos[0]).powi(2) + (last[1] - draw_pos[1]).powi(2) < 64.0
+            });
+            if is_double_click {
+                self.commit_shape(queue, device);
+            } else {
+                self.polyline_points.push(draw_pos);
+                self.shape_start = self.polyline_points.first().copied();
+                self.shape_current = Some(draw_pos);
+                self.last_polyline_click = Some((now, draw_pos));
+            }
+            self.is_drawing = false;
+            return;
+        }
+
+        // Rectangle / Ellipse : clic-glisser avec aperçu, validation au relâchement.
+        if self.active_shape_kind().is_some() {
+            self.shape_start = Some(draw_pos);
+            self.shape_current = Some(draw_pos);
+            self.is_drawing = false;
+            return;
+        }
 
         // Outil Pipette : prélèvement immédiat de la couleur sous le pointeur
         if self.active_tool == ActiveTool::Pipette {
@@ -631,9 +1696,7 @@ impl DrawingApp {
                 self.canvas
                     .sample_composite_pixel(device, queue, canvas_pos[0], canvas_pos[1])
             {
-                self.brush_settings.color = [col[0], col[1], col[2], 1.0];
-                self.current_hsv = rgb_to_hsv(col[0], col[1], col[2]);
-                self.dynamic_palette.insert(col);
+                self.set_brush_color(col, true);
                 self.status_message = Some((
                     format!(
                         "Couleur prélevée : R:{:.0} V:{:.0} B:{:.0}",
@@ -650,21 +1713,28 @@ impl DrawingApp {
 
         // Outil Pot de peinture (Flood Fill)
         if self.active_tool == ActiveTool::BucketFill {
+            // L'opacité du pot est appliquée une seule fois, dans
+            // `execute_flood_fill` ; la multiplier ici aussi rendait le
+            // remplissage quasiment invisible aux faibles opacités.
             let fill_color = [
                 self.brush_settings.color[0],
                 self.brush_settings.color[1],
                 self.brush_settings.color[2],
-                self.brush_settings.color[3] * self.flood_fill_settings.opacity,
+                self.brush_settings.color[3],
             ];
             let filled = self.canvas.flood_fill(
                 device,
                 queue,
-                canvas_pos[0],
-                canvas_pos[1],
+                draw_pos[0],
+                draw_pos[1],
                 fill_color,
                 &self.flood_fill_settings,
             );
             if filled {
+                Self::record_color_usage(
+                    &mut self.dynamic_palette,
+                    [fill_color[0], fill_color[1], fill_color[2]],
+                );
                 self.status_message = Some(("Remplissage appliqué".to_string(), Instant::now()));
             }
             return;
@@ -672,15 +1742,15 @@ impl DrawingApp {
 
         // Outil Rectangle de sélection
         if self.active_tool == ActiveTool::RectSelection {
-            self.rect_select_start = Some(canvas_pos);
-            self.rect_select_current = Some(canvas_pos);
+            self.rect_select_start = Some(draw_pos);
+            self.rect_select_current = Some(draw_pos);
             return;
         }
 
         // Outil Lasso de sélection
         if self.active_tool == ActiveTool::LassoSelection {
             self.lasso_points.clear();
-            self.lasso_points.push(canvas_pos);
+            self.lasso_points.push(draw_pos);
             return;
         }
 
@@ -709,11 +1779,11 @@ impl DrawingApp {
         self.is_drawing = true;
         let eff_pressure = if pressure > 0.0 { pressure } else { 1.0 };
         self.last_pressure = eff_pressure;
-        self.last_canvas_pos = Some(canvas_pos);
+        self.last_canvas_pos = Some(draw_pos);
 
         let pt = StrokePoint {
-            x: canvas_pos[0],
-            y: canvas_pos[1],
+            x: draw_pos[0],
+            y: draw_pos[1],
             pressure: eff_pressure,
             tilt: self.current_tilt,
         };
@@ -728,7 +1798,7 @@ impl DrawingApp {
 
         let dabs = self.interpolator.start(pt, &settings);
         if !dabs.is_empty() {
-            self.pending_dabs.extend(dabs);
+            self.emit_dabs(dabs);
         }
     }
 
@@ -753,10 +1823,11 @@ impl DrawingApp {
         let canvas_pos = self
             .canvas
             .screen_to_canvas(screen_pos, screen_size, self.pan, self.zoom);
+        let draw_pos = self.snapped_canvas_pos(canvas_pos);
 
         if self.active_tool == ActiveTool::RectSelection {
             if self.rect_select_start.is_some() {
-                self.rect_select_current = Some(canvas_pos);
+                self.rect_select_current = Some(draw_pos);
             }
             return;
         }
@@ -765,11 +1836,11 @@ impl DrawingApp {
             if !self.lasso_points.is_empty()
                 && let Some(last) = self.lasso_points.last()
             {
-                let dx = canvas_pos[0] - last[0];
-                let dy = canvas_pos[1] - last[1];
+                let dx = draw_pos[0] - last[0];
+                let dy = draw_pos[1] - last[1];
                 let min_canvas_dist = 2.5 / self.zoom.max(0.01);
                 if dx * dx + dy * dy >= min_canvas_dist * min_canvas_dist {
-                    self.lasso_points.push(canvas_pos);
+                    self.lasso_points.push(draw_pos);
                 }
             }
             return;
@@ -824,29 +1895,39 @@ impl DrawingApp {
             return;
         }
 
+        if self.active_shape_kind().is_some() {
+            if self.shape_start.is_some() {
+                self.shape_current = Some(draw_pos);
+            }
+            return;
+        }
+
         if self.is_drawing {
             let eff_pressure = if pressure > 0.0 { pressure } else { 1.0 };
             self.last_pressure = eff_pressure;
-            self.last_canvas_pos = Some(canvas_pos);
+            self.last_canvas_pos = Some(draw_pos);
 
             let pt = StrokePoint {
-                x: canvas_pos[0],
-                y: canvas_pos[1],
+                x: draw_pos[0],
+                y: draw_pos[1],
                 pressure: eff_pressure,
                 tilt: self.current_tilt,
             };
 
-            let mut settings = self.brush_settings.clone();
             self.pending_erase = self.active_tool == ActiveTool::Eraser;
-            if self.pending_erase {
+            let dabs = if self.pending_erase {
+                // Seule la gomme a besoin d'une copie modifiée ; le pinceau
+                // emprunte les réglages directement sur le chemin chaud.
+                let mut settings = self.brush_settings.clone();
                 settings.mode = BrushMode::Erase;
                 settings.opacity = 1.0;
                 settings.pressure_opacity = false;
-            }
-
-            let dabs = self.interpolator.push_point(pt, &settings);
+                self.interpolator.push_point(pt, &settings)
+            } else {
+                self.interpolator.push_point(pt, &self.brush_settings)
+            };
             if !dabs.is_empty() {
-                self.pending_dabs.extend(dabs);
+                self.emit_dabs(dabs);
             }
         }
     }
@@ -909,6 +1990,24 @@ impl DrawingApp {
             return;
         }
 
+        if self.active_tool == ActiveTool::Line {
+            // Un glisser ajoute le point final du premier segment, puis on
+            // reste en mode polyligne jusqu'à Entrée ou double-clic.
+            if let Some(current) = self.shape_current {
+                let last = self.polyline_points.last().copied().unwrap_or(current);
+                if (last[0] - current[0]).powi(2) + (last[1] - current[1]).powi(2) > 9.0 {
+                    self.polyline_points.push(current);
+                    self.last_polyline_click = Some((Instant::now(), current));
+                }
+            }
+            return;
+        }
+
+        if self.shape_start.is_some() {
+            self.commit_shape(queue, device);
+            return;
+        }
+
         if self.is_drawing {
             self.is_drawing = false;
             self.interpolator.end();
@@ -927,10 +2026,23 @@ impl DrawingApp {
                     self.brush_settings.color[1],
                     self.brush_settings.color[2],
                 ];
-                self.dynamic_palette.insert(col);
+                Self::record_color_usage(&mut self.dynamic_palette, col);
             }
         }
         self.is_panning = false;
+    }
+
+    /// Ajuste le zoom pour que tout le canevas tienne dans la fenetre.
+    pub fn fit_view_to_window(&mut self, ctx: &egui::Context) {
+        let rect = ctx.input(|input| input.raw.screen_rect).unwrap_or_else(|| {
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0))
+        });
+        let available_width = (rect.width() - 320.0).max(64.0);
+        let available_height = (rect.height() - 140.0).max(64.0);
+        self.zoom = (available_width / self.canvas.width as f32)
+            .min(available_height / self.canvas.height as f32)
+            .clamp(0.05, 4.0);
+        self.pan = [0.0, 0.0];
     }
 
     /// Bascule l'affichage plein écran (masque / affiche tous les panneaux d'interface)
@@ -944,8 +2056,86 @@ impl DrawingApp {
         !self.ui_visible
     }
 
-    /// Met à jour l'état de la touche Alt (loupe pipette)
+    /// Aperçu d'une couleur issue de la roue : la couleur courante change,
+    /// mais le nuancier dynamique n'est pas touché. Seul un usage effectif
+    /// (tracé, forme, remplissage, validation explicite) l'enregistre.
+    pub fn preview_color_from_hsv(&mut self) {
+        let rgb = hsv_to_rgb(
+            self.current_hsv[0],
+            self.current_hsv[1],
+            self.current_hsv[2],
+        );
+        self.set_brush_color(rgb, false);
+    }
+
+    /// Enregistre une couleur dans le nuancier seulement quand elle est
+    /// réellement utilisée. Point central pour éviter que la navigation dans
+    /// la roue chromatique ne pollue les couleurs récentes.
+    fn record_color_usage(palette: &mut DynamicPalette, rgb: [f32; 3]) {
+        palette.insert(rgb);
+    }
+
+    /// Met à jour l'état des modificateurs reçus de winit.
+    pub fn set_modifiers(&mut self, modifiers: InputModifiers) {
+        self.input_modifiers = modifiers;
+    }
+
+    /// Ouvre le volet flottant Taille/Type de pinceau et annule tout
+    /// échantillonnage de loupe démarré par le simple maintien d'Alt.
+    pub fn open_brush_popup(&mut self) {
+        self.brush_popup_open = true;
+        self.loupe_data = None;
+        self.loupe_pending_coord = None;
+        self.loupe_result_rx = None;
+        self.last_loupe_canvas_coord = None;
+    }
+
+    pub fn close_brush_popup(&mut self) {
+        self.brush_popup_open = false;
+    }
+
+    /// Bascule le volet rapide au clic droit, indépendamment d'Alt.
+    pub fn toggle_brush_popup(&mut self) {
+        if self.brush_popup_open {
+            self.close_brush_popup();
+        } else {
+            self.open_brush_popup();
+        }
+    }
+
+    /// Applique une couleur RGB à tous les outils et resynchronise les champs.
+    fn set_brush_color(&mut self, rgb: [f32; 3], remember: bool) {
+        self.brush_settings.color[0] = rgb[0];
+        self.brush_settings.color[1] = rgb[1];
+        self.brush_settings.color[2] = rgb[2];
+        self.current_hsv = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+        self.color_hex_input = format_hex_color(rgb);
+        self.color_rgb_input = format!(
+            "{}, {}, {}",
+            (rgb[0] * 255.0).round() as u8,
+            (rgb[1] * 255.0).round() as u8,
+            (rgb[2] * 255.0).round() as u8
+        );
+        self.color_hsv_input = format!(
+            "{:.0}, {:.2}, {:.2}",
+            self.current_hsv[0], self.current_hsv[1], self.current_hsv[2]
+        );
+        self.color_input_error = None;
+        if remember {
+            Self::record_color_usage(&mut self.dynamic_palette, rgb);
+        }
+    }
+
+    /// Met à jour l'état de la touche Alt (loupe pipette).
+    ///
+    /// Avec un outil de forme, Alt est un modificateur géométrique (tracé
+    /// depuis le centre) : il ne doit pas basculer vers la loupe pipette.
     pub fn set_alt_pressed(&mut self, pressed: bool, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.shape_start.is_some() || self.active_shape_kind().is_some() {
+            self.is_alt_pressed = false;
+            self.tool_before_alt = None;
+            return;
+        }
         if self.is_alt_pressed == pressed {
             return;
         }
@@ -958,9 +2148,7 @@ impl DrawingApp {
             self.wait_for_loupe_result(device);
             // Relâchement d'Alt : la couleur est appliquée et l'outil d'origine est restauré.
             if let Some((color, _)) = self.loupe_data.take() {
-                self.brush_settings.color = [color[0], color[1], color[2], 1.0];
-                self.current_hsv = rgb_to_hsv(color[0], color[1], color[2]);
-                self.dynamic_palette.insert(color);
+                self.set_brush_color(color, true);
                 self.active_tool = self.tool_before_alt.unwrap_or(ActiveTool::Brush);
                 self.status_message = Some((
                     format!(
@@ -978,9 +2166,14 @@ impl DrawingApp {
     }
 
     /// Traite sans blocage les résultats GPU déjà disponibles.
+    ///
+    /// La boucle principale poll déjà le périphérique une fois par trame : on
+    /// n'ajoute un poll ici que lorsqu'un échantillon de loupe est en attente.
     pub fn poll_loupe_result(&mut self, device: &wgpu::Device) {
-        let _ = device.poll(wgpu::PollType::Poll);
-        self.take_loupe_result();
+        if self.loupe_result_rx.is_some() {
+            let _ = device.poll(wgpu::PollType::Poll);
+            self.take_loupe_result();
+        }
     }
 
     /// Attend au plus 500 ms le résultat GPU (utilisé au relâchement d'Alt).
@@ -1077,6 +2270,177 @@ impl DrawingApp {
         self.pan[1] = cursor[1] - center_y - canvas_pt_y * new_zoom;
     }
 
+    /// Déplace la vue sans changer le zoom (Ctrl + molette).
+    pub fn handle_pan(&mut self, delta_x: f32, delta_y: f32) {
+        const PIXELS_PER_LINE: f32 = 32.0;
+        self.pan[0] -= delta_x * PIXELS_PER_LINE;
+        self.pan[1] -= delta_y * PIXELS_PER_LINE;
+    }
+
+    /// Sélecteur de couleur commun à tous les outils : roue HUE, saisie
+    /// HEX/RGB/HSV et nuancier dynamique.
+    fn color_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(14.0);
+        ui.heading("Couleur");
+        ui.separator();
+
+        let hsv_resp = hsv_color_picker(ui, &mut self.current_hsv, 180.0);
+        if hsv_resp.changed() {
+            self.preview_color_from_hsv();
+        }
+
+        ui.add_space(8.0);
+        // Saisie en cours : aperçu sans toucher au nuancier. Validation par
+        // Entrée : la couleur est alors considérée comme utilisée.
+        let mut preview = None;
+        let mut committed = None;
+        ui.horizontal(|ui| {
+            ui.label("HEX :");
+            let resp = ui.text_edit_singleline(&mut self.color_hex_input);
+            if resp.changed() {
+                match parse_hex_color(&self.color_hex_input) {
+                    Ok(rgb) => preview = Some(rgb),
+                    Err(err) => {
+                        self.color_input_error =
+                            (!self.color_hex_input.trim().is_empty()).then_some(err);
+                    }
+                }
+            }
+            if is_committed(&resp, ui) {
+                committed = parse_hex_color(&self.color_hex_input).ok();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("RGB :");
+            let resp = ui.text_edit_singleline(&mut self.color_rgb_input);
+            if resp.changed() {
+                match parse_rgb_color(&self.color_rgb_input) {
+                    Ok(rgb) => preview = Some(rgb),
+                    Err(err) => {
+                        self.color_input_error =
+                            (!self.color_rgb_input.trim().is_empty()).then_some(err);
+                    }
+                }
+            }
+            if is_committed(&resp, ui) {
+                committed = parse_rgb_color(&self.color_rgb_input).ok();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("HSV :");
+            let resp = ui.text_edit_singleline(&mut self.color_hsv_input);
+            if resp.changed() {
+                match parse_hsv_color(&self.color_hsv_input) {
+                    Ok(rgb) => preview = Some(rgb),
+                    Err(err) => {
+                        self.color_input_error =
+                            (!self.color_hsv_input.trim().is_empty()).then_some(err);
+                    }
+                }
+            }
+            if is_committed(&resp, ui) {
+                committed = parse_hsv_color(&self.color_hsv_input).ok();
+            }
+        });
+        if let Some(rgb) = committed {
+            self.set_brush_color(rgb, true);
+        } else if let Some(rgb) = preview {
+            self.set_brush_color(rgb, false);
+        }
+        if let Some(error) = &self.color_input_error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+
+        ui.add_space(8.0);
+        ui.label("Nuancier dynamique (16 couleurs) :");
+        ui.horizontal_wrapped(|ui| {
+            let mut clicked_color = None;
+            for col in &self.dynamic_palette.colors {
+                let c32 = egui::Color32::from_rgb(
+                    (col[0] * 255.0).round() as u8,
+                    (col[1] * 255.0).round() as u8,
+                    (col[2] * 255.0).round() as u8,
+                );
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                ui.painter().rect_filled(rect, 4.0, c32);
+                ui.painter().rect_stroke(
+                    rect,
+                    4.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+                    egui::StrokeKind::Inside,
+                );
+                if resp.clicked() {
+                    clicked_color = Some(*col);
+                }
+            }
+            if let Some(col) = clicked_color {
+                self.set_brush_color(col, true);
+            }
+        });
+    }
+
+    /// Volet flottant Taille/Type de pinceau, ancré au curseur et affiché
+    /// tant que la bascule par clic droit est active.
+    fn brush_popup_ui(&mut self, ctx: &egui::Context, ppp: f32) {
+        if !self.brush_popup_open {
+            return;
+        }
+        let cursor = egui::pos2(
+            self.cursor_screen_pos[0] / ppp,
+            self.cursor_screen_pos[1] / ppp,
+        );
+        let screen_rect = ctx.input(|i| i.raw.screen_rect).unwrap_or_else(|| {
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))
+        });
+        let pos = egui::pos2(
+            (cursor.x + 14.0)
+                .min(screen_rect.right() - 250.0)
+                .max(screen_rect.left() + 4.0),
+            (cursor.y + 14.0)
+                .min(screen_rect.bottom() - 210.0)
+                .max(screen_rect.top() + 4.0),
+        );
+        let mut open = self.brush_popup_open;
+        egui::Window::new("Pinceau")
+            .id(egui::Id::unique("brush_quick_popup"))
+            .fixed_pos(pos)
+            .resizable(false)
+            .collapsible(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Type de pinceau :");
+                ui.horizontal_wrapped(|ui| {
+                    let presets = [
+                        BrushType::Standard,
+                        BrushType::Pencil,
+                        BrushType::InkPen,
+                        BrushType::Airbrush,
+                        BrushType::Marker,
+                    ];
+                    for preset in presets {
+                        let selected = self.brush_settings.brush_type == preset;
+                        if ui.selectable_label(selected, preset.name()).clicked() {
+                            preset.apply_preset(&mut self.brush_settings);
+                            self.status_message = Some((
+                                format!("Pinceau sélectionné : {}", preset.name()),
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label("Taille (diamètre) :");
+                ui.add(
+                    egui::Slider::new(&mut self.brush_settings.size, 1.0..=150.0)
+                        .logarithmic(true)
+                        .suffix(" px"),
+                );
+                ui.label("Raccourcis : [ reduit, ] agrandit.");
+            });
+        self.brush_popup_open = open;
+    }
+
     pub fn render_ui(
         &mut self,
         root_ui: &mut egui::Ui,
@@ -1108,7 +2472,7 @@ impl DrawingApp {
             self.visuals_configured = true;
         }
 
-        // Initialisation de la texture du logo lors de la première trame
+        // Initialisation des textures procédurales lors de la première trame
         if self.logo_texture.is_none() {
             let logo_bytes = crate::logo::generate_app_logo(64);
             let color_image = egui::ColorImage::from_rgba_unmultiplied([64, 64], &logo_bytes);
@@ -1118,207 +2482,254 @@ impl DrawingApp {
                 egui::TextureOptions::LINEAR,
             ));
         }
+        if self.icon_texture.is_none() {
+            let atlas = crate::icons::generate_icon_atlas();
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [crate::icons::ATLAS_WIDTH, crate::icons::ATLAS_HEIGHT],
+                &atlas,
+            );
+            self.icon_texture = Some(root_ui.ctx().load_texture(
+                "procedural_icon_atlas",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+
+        // Polyligne en cours : Entrée valide, Échap abandonne. Ces touches sont
+        // contextuelles et ne passent pas par la table de raccourcis.
+        if !self.are_shortcuts_blocked(root_ui.ctx())
+            && self.active_tool == ActiveTool::Line
+            && !self.polyline_points.is_empty()
+        {
+            let (mut confirm, mut cancel) = (false, false);
+            root_ui.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } = event
+                    {
+                        match key {
+                            egui::Key::Enter => confirm = true,
+                            egui::Key::Escape => cancel = true,
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            if confirm {
+                self.commit_shape(queue, device);
+            } else if cancel {
+                self.clear_polyline();
+            }
+        }
 
         // Les raccourcis ne doivent pas agir sur la toile pendant une saisie
         // ou lorsqu'une modale a le focus (technique standard des éditeurs).
+        // Toutes les combinaisons, hors Alt/Tab niveau fenêtre, passent par la
+        // table personnalisable.
         if !self.are_shortcuts_blocked(root_ui.ctx()) {
-            let (ctrl, shift) =
-                root_ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
-
-            if ctrl {
-                let n_pressed = root_ui.input(|i| i.key_pressed(egui::Key::N));
-                let z_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Z));
-                let y_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Y));
-                let s_pressed = root_ui.input(|i| i.key_pressed(egui::Key::S));
-                let o_pressed = root_ui.input(|i| i.key_pressed(egui::Key::O));
-                let a_pressed = root_ui.input(|i| i.key_pressed(egui::Key::A));
-                let d_pressed = root_ui.input(|i| i.key_pressed(egui::Key::D));
-                let i_pressed = root_ui.input(|i| i.key_pressed(egui::Key::I));
-                let r_pressed = root_ui.input(|i| i.key_pressed(egui::Key::R));
-                let g_pressed = root_ui.input(|i| i.key_pressed(egui::Key::G));
-                let num0_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Num0));
-                let num1_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Num1));
-
-                if n_pressed {
-                    self.request_new_project(device, queue);
-                } else if z_pressed {
-                    if shift {
-                        self.redo(device, queue);
-                    } else {
-                        self.undo(device, queue);
+            let actions = root_ui.input(|i| {
+                let mut actions = Vec::new();
+                for event in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        actions.extend(self.shortcuts.pressed_actions(*key, modifiers));
                     }
-                } else if y_pressed {
-                    self.redo(device, queue);
-                } else if s_pressed {
-                    if shift {
-                        self.file_dialog.open(
-                            FileDialogKind::ExportPng,
-                            self.current_project_path.as_deref(),
-                        );
-                    } else {
-                        self.file_dialog.open(
-                            FileDialogKind::SaveAgd,
-                            self.current_project_path.as_deref(),
-                        );
-                    }
-                } else if o_pressed {
-                    self.request_open_project(device, queue);
-                } else if a_pressed {
-                    self.canvas.select_all(queue);
-                } else if d_pressed {
-                    self.canvas.clear_selection(queue);
-                } else if i_pressed {
-                    self.canvas.invert_selection(queue);
-                } else if r_pressed {
-                    self.show_rulers = !self.show_rulers;
-                } else if g_pressed {
-                    self.show_pixel_grid = !self.show_pixel_grid;
-                } else if num0_pressed {
-                    self.pan = [0.0, 0.0];
-                    self.zoom = 0.65;
-                } else if num1_pressed {
-                    self.zoom = 1.0;
                 }
-            } else {
-                let b_pressed = root_ui.input(|i| i.key_pressed(egui::Key::B));
-                let e_pressed = root_ui.input(|i| i.key_pressed(egui::Key::E));
-                let f_pressed = root_ui.input(|i| i.key_pressed(egui::Key::F));
-                let h_pressed = root_ui.input(|i| i.key_pressed(egui::Key::H));
-                let i_pressed = root_ui.input(|i| i.key_pressed(egui::Key::I));
-                let m_pressed = root_ui.input(|i| i.key_pressed(egui::Key::M));
-                let l_pressed = root_ui.input(|i| i.key_pressed(egui::Key::L));
-                let t_pressed = root_ui.input(|i| i.key_pressed(egui::Key::T));
-                let del_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Delete));
-                let esc_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let enter_pressed = root_ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let bracket_open = root_ui.input(|i| i.key_pressed(egui::Key::OpenBracket));
-                let bracket_close = root_ui.input(|i| i.key_pressed(egui::Key::CloseBracket));
-
-                if b_pressed {
-                    self.active_tool = ActiveTool::Brush;
-                } else if e_pressed {
-                    self.active_tool = ActiveTool::Eraser;
-                } else if f_pressed {
-                    self.active_tool = ActiveTool::BucketFill;
-                } else if h_pressed {
-                    self.active_tool = ActiveTool::Pan;
-                } else if i_pressed {
-                    self.active_tool = ActiveTool::Pipette;
-                } else if m_pressed {
-                    self.active_tool = ActiveTool::RectSelection;
-                } else if l_pressed {
-                    self.active_tool = ActiveTool::LassoSelection;
-                } else if t_pressed {
-                    self.active_tool = ActiveTool::Transform;
-                    if !self.canvas.transform_session.is_active {
-                        self.canvas.start_transform(device, queue);
-                    }
-                } else if del_pressed {
-                    self.canvas.delete_selected_pixels(queue, device);
-                } else if esc_pressed {
-                    if self.canvas.transform_session.is_active {
-                        self.canvas.cancel_transform(device, queue);
-                    } else {
-                        self.canvas.clear_selection(queue);
-                    }
-                } else if enter_pressed && self.canvas.transform_session.is_active {
-                    self.canvas.commit_transform(device, queue);
-                }
-
-                if bracket_open {
-                    self.brush_settings.size = (self.brush_settings.size * 0.8).max(1.0);
-                }
-                if bracket_close {
-                    self.brush_settings.size = (self.brush_settings.size * 1.25).min(150.0);
-                }
+                actions
+            });
+            for action in actions {
+                self.apply_shortcut(action, device, queue);
             }
         }
 
         if self.ui_visible {
-            // Barre supérieure avec outils, historique, export et navigation
-            egui::containers::Panel::top("top_panel").show(root_ui, |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
-                    if let Some(logo) = &self.logo_texture {
-                        ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(22.0, 22.0)));
-                    }
-                    ui.strong("Atelier Dessin");
-                    ui.separator();
-
-                    // Boutons d'outils bien visibles et accessibles
-                    let is_brush = self.active_tool == ActiveTool::Brush;
-                    let is_eraser = self.active_tool == ActiveTool::Eraser;
-                    let is_fill = self.active_tool == ActiveTool::BucketFill;
-                    let is_pipette = self.active_tool == ActiveTool::Pipette;
-                    let is_pan = self.active_tool == ActiveTool::Pan;
-                    let is_rect = self.active_tool == ActiveTool::RectSelection;
-                    let is_lasso = self.active_tool == ActiveTool::LassoSelection;
-                    let is_tf = self.active_tool == ActiveTool::Transform;
-
-                    if ui.selectable_label(is_brush, "Pinceau (B)").clicked() {
-                        self.active_tool = ActiveTool::Brush;
-                    }
-                    if ui.selectable_label(is_eraser, "Gomme (E)").clicked() {
-                        self.active_tool = ActiveTool::Eraser;
-                    }
-                    if ui.selectable_label(is_fill, "Remplir (F)").clicked() {
-                        self.active_tool = ActiveTool::BucketFill;
-                    }
-                    if ui.selectable_label(is_pipette, "Pipette (I)").clicked() {
-                        self.active_tool = ActiveTool::Pipette;
-                    }
-                    if ui.selectable_label(is_pan, "Déplacement (H)").clicked() {
-                        self.active_tool = ActiveTool::Pan;
-                    }
-                    if ui.selectable_label(is_rect, "Rectangle (M)").clicked() {
-                        self.active_tool = ActiveTool::RectSelection;
-                    }
-                    if ui.selectable_label(is_lasso, "Lasso (L)").clicked() {
-                        self.active_tool = ActiveTool::LassoSelection;
-                    }
-                    if ui.selectable_label(is_tf, "Transformer (T)").clicked() {
-                        self.active_tool = ActiveTool::Transform;
-                        if !self.canvas.transform_session.is_active {
-                            self.canvas.start_transform(device, queue);
+            // Dock latéral : grille une colonne x n lignes, boutons icône uniquement.
+            egui::containers::Panel::left("tool_dock")
+                .resizable(false)
+                .exact_size(52.0)
+                .show(root_ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if let Some(logo) = &self.logo_texture {
+                            ui.add(
+                                egui::Image::new(logo).fit_to_exact_size(egui::vec2(24.0, 24.0)),
+                            );
                         }
-                    }
-
+                    });
+                    ui.add_space(4.0);
                     ui.separator();
 
-                    // Actions Annuler / Rétablir
-                    let has_undo = !self.canvas.undo_stack.is_empty();
-                    let has_redo = !self.canvas.redo_stack.is_empty();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("tool_dock_grid")
+                            .num_columns(1)
+                            .show(ui, |ui| {
+                                // Outils de dessin
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Brush,
+                                    "Pinceau (B)",
+                                    self.active_tool == ActiveTool::Brush,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::Brush;
+                                }
+                                ui.end_row();
 
-                    if ui
-                        .add_enabled(has_undo, egui::Button::new("Annuler (Ctrl+Z)"))
-                        .clicked()
-                    {
-                        self.undo(device, queue);
-                    }
-                    if ui
-                        .add_enabled(has_redo, egui::Button::new("Rétablir (Ctrl+Y)"))
-                        .clicked()
-                    {
-                        self.redo(device, queue);
-                    }
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Eraser,
+                                    "Gomme (E)",
+                                    self.active_tool == ActiveTool::Eraser,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::Eraser;
+                                }
+                                ui.end_row();
 
-                    ui.separator();
+                                if self.icon_button(
+                                    ui,
+                                    Icon::PaintBucket,
+                                    "Pot de peinture (F)",
+                                    self.active_tool == ActiveTool::BucketFill,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::BucketFill;
+                                }
+                                ui.end_row();
 
-                    // Actions Fichier & Projet
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Pan,
+                                    "Déplacement (H)",
+                                    self.active_tool == ActiveTool::Pan,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::Pan;
+                                }
+                                ui.end_row();
+
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Pipette,
+                                    "Pipette (I)",
+                                    self.active_tool == ActiveTool::Pipette,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::Pipette;
+                                }
+                                ui.end_row();
+
+                                if self.icon_button(
+                                    ui,
+                                    Icon::SelectRect,
+                                    "Sélection rectangle (M)",
+                                    self.active_tool == ActiveTool::RectSelection,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::RectSelection;
+                                }
+                                ui.end_row();
+
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Lasso,
+                                    "Lasso (L)",
+                                    self.active_tool == ActiveTool::LassoSelection,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::LassoSelection;
+                                }
+                                ui.end_row();
+
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Transform,
+                                    "Transformation (T)",
+                                    self.active_tool == ActiveTool::Transform,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::Transform;
+                                    if !self.canvas.transform_session.is_active {
+                                        self.canvas.start_transform(device, queue);
+                                    }
+                                }
+                                ui.end_row();
+
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Line,
+                                    "Ligne (U)",
+                                    self.active_tool == ActiveTool::Line,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::Line;
+                                }
+                                ui.end_row();
+
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Rectangle,
+                                    "Rectangle (R)",
+                                    self.active_tool == ActiveTool::Rectangle,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::Rectangle;
+                                }
+                                ui.end_row();
+
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Ellipse,
+                                    "Ellipse (O)",
+                                    self.active_tool == ActiveTool::Ellipse,
+                                    true,
+                                ) {
+                                    self.active_tool = ActiveTool::Ellipse;
+                                }
+                                ui.end_row();
+
+                                let symmetry_tooltip = format!(
+                                    "Symétrie : {} (S)",
+                                    self.symmetry_settings.mode.name()
+                                );
+                                if self.icon_button(
+                                    ui,
+                                    Icon::Symmetry,
+                                    &symmetry_tooltip,
+                                    self.symmetry_settings.mode != SymmetryMode::None,
+                                    true,
+                                ) {
+                                    self.cycle_symmetry();
+                                }
+                                ui.end_row();
+                            });
+                    });
+                });
+
+            // Barre de navigation : trois catégories de 3 à 4 options,
+            // menus non scrollables. Le dock latéral ne garde que les outils
+            // de dessin ; les actions de projet/affichage vivent ici.
+            egui::containers::Panel::top("nav_bar").show(root_ui, |ui| {
+                ui.horizontal(|ui| {
                     ui.menu_button("Fichier", |ui| {
-                        if ui.button("Accueil").clicked() {
-                            self.show_welcome_screen = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Nouveau projet... (Ctrl+N)").clicked() {
+                        if ui.button("Nouveau projet (Ctrl+N)").clicked() {
                             self.request_new_project(device, queue);
                             ui.close();
                         }
-                        if ui.button("Ouvrir (.agd)... (Ctrl+O)").clicked() {
+                        if ui.button("Ouvrir un projet (Ctrl+O)").clicked() {
                             self.request_open_project(device, queue);
                             ui.close();
                         }
-                        ui.menu_button("Récents", |ui| {
+                        let _ = ui.menu_button("Projets récents", |ui| {
                             let recent_list = self.recent_store.get_metadata_list();
                             if recent_list.is_empty() {
                                 ui.label("Aucun projet récent");
@@ -1329,9 +2740,9 @@ impl DrawingApp {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().to_string())
                                         .unwrap_or_else(|| meta.path.display().to_string());
-                                    let btn_label =
+                                    let label =
                                         format!("{} ({} x {})", filename, meta.width, meta.height);
-                                    if ui.button(btn_label).clicked() && meta.path.exists() {
+                                    if ui.button(label).clicked() && meta.path.exists() {
                                         self.pending_path = Some(meta.path.clone());
                                         self.request_open_project(device, queue);
                                         ui.close();
@@ -1339,105 +2750,126 @@ impl DrawingApp {
                                 }
                             }
                         });
+
+                        let _ = ui.menu_button("Enregistrer / Exporter", |ui| {
+                            if ui.button("Enregistrer (Ctrl+S)").clicked() {
+                                self.file_dialog.open(
+                                    FileDialogKind::SaveAgd,
+                                    self.current_project_path.as_deref(),
+                                );
+                                ui.close();
+                            }
+                            if ui.button("Enregistrer sous...").clicked() {
+                                self.current_project_path = None;
+                                self.file_dialog.open(FileDialogKind::SaveAgd, None);
+                                ui.close();
+                            }
+                            if ui.button("Exporter PNG (Ctrl+Shift+S)").clicked() {
+                                self.file_dialog.open(
+                                    FileDialogKind::ExportPng,
+                                    self.current_project_path.as_deref(),
+                                );
+                                ui.close();
+                            }
+                            if ui.button("Redimensionner la toile").clicked() {
+                                self.request_resize_canvas(device, queue);
+                                ui.close();
+                            }
+                        });
+                    });
+
+                    ui.menu_button("Édition", |ui| {
+                        let has_undo = !self.canvas.undo_stack.is_empty();
+                        if ui
+                            .add_enabled(has_undo, egui::Button::new("Annuler (Ctrl+Z)"))
+                            .clicked()
+                        {
+                            self.undo(device, queue);
+                            ui.close();
+                        }
+                        let has_redo = !self.canvas.redo_stack.is_empty();
+                        if ui
+                            .add_enabled(has_redo, egui::Button::new("Rétablir (Ctrl+Y)"))
+                            .clicked()
+                        {
+                            self.redo(device, queue);
+                            ui.close();
+                        }
+                        if ui.button("Inverser la sélection (Ctrl+I)").clicked() {
+                            self.canvas.invert_selection(queue);
+                            ui.close();
+                        }
+                        if ui.button("Tout sélectionner (Ctrl+A)").clicked() {
+                            self.canvas.select_all(queue);
+                            ui.close();
+                        }
                         ui.separator();
-                        if ui.button("Enregistrer (.agd) (Ctrl+S)").clicked() {
-                            self.file_dialog.open(
-                                FileDialogKind::SaveAgd,
-                                self.current_project_path.as_deref(),
-                            );
+                        if ui.button("Copier (Ctrl+C)").clicked() {
+                            self.copy_selection(device, queue);
                             ui.close();
                         }
-                        if ui.button("Enregistrer sous...").clicked() {
-                            self.current_project_path = None;
-                            self.file_dialog.open(FileDialogKind::SaveAgd, None);
+                        if ui.button("Couper (Ctrl+X)").clicked() {
+                            self.cut_selection(device, queue);
                             ui.close();
                         }
-                        if ui.button("Redimensionner la toile...").clicked() {
-                            self.request_resize_canvas(device, queue);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Exporter PNG (Ctrl+Shift+S)").clicked() {
-                            self.file_dialog.open(
-                                FileDialogKind::ExportPng,
-                                self.current_project_path.as_deref(),
-                            );
+                        if ui
+                            .add_enabled(
+                                self.clipboard.is_some(),
+                                egui::Button::new("Coller (Ctrl+V)"),
+                            )
+                            .clicked()
+                        {
+                            self.paste_selection(device, queue);
                             ui.close();
                         }
                     });
 
-                    // Menu Affichage (View)
                     ui.menu_button("Affichage", |ui| {
-                        if ui
-                            .checkbox(&mut self.show_rulers, "Règles (Ctrl+R)")
-                            .clicked()
-                        {
+                        if ui.button("Accueil").clicked() {
+                            self.show_welcome_screen = true;
                             ui.close();
                         }
-                        if ui
-                            .checkbox(&mut self.show_pixel_grid, "Grille de pixels (Ctrl+G)")
-                            .clicked()
-                        {
-                            ui.close();
-                        }
-                        ui.separator();
                         if ui.button("Recentrer la vue (Ctrl+0)").clicked() {
                             self.pan = [0.0, 0.0];
                             self.zoom = 0.65;
                             ui.close();
                         }
-                        if ui.button("Taille réelle 100% (Ctrl+1)").clicked() {
+                        if ui.button("Zoom 100 % (Ctrl+1)").clicked() {
                             self.zoom = 1.0;
                             ui.close();
                         }
-                        if ui.button("Zoom 200%").clicked() {
-                            self.zoom = 2.0;
+                        if ui.button("Ajuster a la fenetre").clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.fit_view_to_window(&ctx);
                             ui.close();
                         }
-                        if ui.button("Zoom 400% (Mode pixel)").clicked() {
-                            self.zoom = 4.0;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui
-                            .checkbox(&mut self.ui_visible, "Panneaux d'interface (Tab)")
-                            .clicked()
-                        {
-                            ui.close();
-                        }
+                        let _ = ui.menu_button("Panneaux et aides", |ui| {
+                            if ui.button("Plein écran (Tab)").clicked() {
+                                self.ui_visible = !self.ui_visible;
+                                ui.close();
+                            }
+                            if ui.button("HUD (F3)").clicked() {
+                                self.hud_visible = !self.hud_visible;
+                                ui.close();
+                            }
+                            if ui.button("Règles (Ctrl+R)").clicked() {
+                                self.show_rulers = !self.show_rulers;
+                                ui.close();
+                            }
+                            if ui.button("Grille de pixels (Ctrl+G)").clicked() {
+                                self.show_pixel_grid = !self.show_pixel_grid;
+                                ui.close();
+                            }
+                            if ui.button("Guides de symetrie").clicked() {
+                                self.show_symmetry_guides = !self.show_symmetry_guides;
+                                ui.close();
+                            }
+                            if ui.button("Aimantation grille").clicked() {
+                                self.grid_snap_enabled = !self.grid_snap_enabled;
+                                ui.close();
+                            }
+                        });
                     });
-
-                    ui.separator();
-
-                    if ui
-                        .button(format!(
-                            "Toile : {} x {} px",
-                            self.canvas.width, self.canvas.height
-                        ))
-                        .clicked()
-                    {
-                        self.open_resize_canvas_dialog();
-                    }
-                    ui.separator();
-
-                    if ui.button("Recentrer").clicked() {
-                        self.pan = [0.0, 0.0];
-                        self.zoom = 0.65;
-                    }
-
-                    ui.label(format!("Zoom : {:.0} %", self.zoom * 100.0));
-                    ui.separator();
-
-                    ui.label("S-Pen :");
-                    let progress = self.last_pressure.clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(progress).desired_width(80.0));
-
-                    if let Some((msg, time)) = &self.status_message
-                        && time.elapsed().as_secs() < 4
-                    {
-                        ui.separator();
-                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), msg);
-                    }
                 });
             });
 
@@ -1470,11 +2902,11 @@ impl DrawingApp {
                                     !self.canvas.transform_session.flip_v;
                                 self.canvas.needs_composite = true;
                             }
-                            if ui.button("-90°").clicked() {
+                            if ui.button("-90 deg").clicked() {
                                 self.canvas.transform_session.angle -= std::f32::consts::FRAC_PI_2;
                                 self.canvas.needs_composite = true;
                             }
-                            if ui.button("+90°").clicked() {
+                            if ui.button("+90 deg").clicked() {
                                 self.canvas.transform_session.angle += std::f32::consts::FRAC_PI_2;
                                 self.canvas.needs_composite = true;
                             }
@@ -1522,42 +2954,47 @@ impl DrawingApp {
             .show(root_ui, |ui| {
                 ui.add_space(8.0);
 
+                // Symétrie : une seule liste déroulante, disponible quel que
+                // soit l'outil actif (le raccourci S reste opérationnel).
+                let mut symmetry_changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Symétrie :");
+                    egui::ComboBox::from_id_salt("symmetry_mode")
+                        .selected_text(self.symmetry_settings.mode.name())
+                        .show_ui(ui, |ui| {
+                            for mode in SymmetryMode::ALL {
+                                symmetry_changed |=
+                                    ui.selectable_value(&mut self.symmetry_settings.mode, mode, mode.name())
+                                        .clicked();
+                            }
+                        });
+                });
+                if symmetry_changed {
+                    self.status_message = Some((
+                        format!("Symétrie : {}", self.symmetry_settings.mode.name()),
+                        Instant::now(),
+                    ));
+                }
+                ui.checkbox(&mut self.show_symmetry_guides, "Guides de symetrie");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.grid_snap_enabled, "Aimanter grille");
+                    ui.add(
+                        egui::DragValue::new(&mut self.grid_snap_size)
+                            .range(1..=256)
+                            .speed(0.5)
+                            .prefix("pas "),
+                    );
+                });
+                ui.separator();
+                self.color_panel(ui);
+                ui.separator();
+
                 match self.active_tool {
                     ActiveTool::Brush => {
                         ui.heading("Réglages du pinceau");
                         ui.separator();
 
-                        ui.label("Types de pinceaux :");
-                        ui.horizontal_wrapped(|ui| {
-                            let presets = [
-                                BrushType::Standard,
-                                BrushType::Pencil,
-                                BrushType::InkPen,
-                                BrushType::Airbrush,
-                                BrushType::Marker,
-                            ];
-                            for p in presets {
-                                let is_selected = self.brush_settings.brush_type == p;
-                                if ui.selectable_label(is_selected, p.name()).clicked() {
-                                    p.apply_preset(&mut self.brush_settings);
-                                    self.status_message = Some((
-                                        format!("Pinceau sélectionné : {}", p.name()),
-                                        Instant::now(),
-                                    ));
-                                }
-                            }
-                        });
-
-                        ui.add_space(8.0);
-                        ui.separator();
-
-                        ui.label("Taille (diamètre) :");
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_settings.size, 1.0..=150.0)
-                                .logarithmic(true)
-                                .suffix(" px"),
-                        );
-
+                        ui.label("Clic droit : type et taille du pinceau.");
                         ui.label("Opacité :");
                         ui.add(
                             egui::Slider::new(&mut self.brush_settings.opacity, 0.01..=1.0)
@@ -1592,55 +3029,12 @@ impl DrawingApp {
                             });
                         });
 
-                        ui.add_space(14.0);
-                        ui.heading("Couleur du pinceau");
-                        ui.separator();
-
-                        let hsv_resp = hsv_color_picker(ui, &mut self.current_hsv, 180.0);
-                        if hsv_resp.changed() {
-                            let rgb = hsv_to_rgb(self.current_hsv[0], self.current_hsv[1], self.current_hsv[2]);
-                            self.brush_settings.color[0] = rgb[0];
-                            self.brush_settings.color[1] = rgb[1];
-                            self.brush_settings.color[2] = rgb[2];
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label("Nuancier dynamique (16 couleurs) :");
-                        ui.horizontal_wrapped(|ui| {
-                            let mut clicked_color = None;
-                            for col in &self.dynamic_palette.colors {
-                                let c32 = egui::Color32::from_rgb(
-                                    (col[0] * 255.0).round() as u8,
-                                    (col[1] * 255.0).round() as u8,
-                                    (col[2] * 255.0).round() as u8,
-                                );
-                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
-                                ui.painter().rect_filled(rect, 4.0, c32);
-                                ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)), egui::StrokeKind::Inside);
-                                if resp.clicked() {
-                                    clicked_color = Some(*col);
-                                }
-                            }
-                            if let Some(col) = clicked_color {
-                                self.brush_settings.color[0] = col[0];
-                                self.brush_settings.color[1] = col[1];
-                                self.brush_settings.color[2] = col[2];
-                                self.current_hsv = rgb_to_hsv(col[0], col[1], col[2]);
-                                self.dynamic_palette.insert(col);
-                            }
-                        });
                     }
                     ActiveTool::Eraser => {
                         ui.heading("Réglages de la gomme");
                         ui.separator();
 
-                        ui.label("Taille (diamètre) :");
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_settings.size, 1.0..=150.0)
-                                .logarithmic(true)
-                                .suffix(" px"),
-                        );
-
+                        ui.label("Clic droit : taille du pinceau/gomme.");
                         ui.label("Dureté du contour :");
                         ui.add(
                             egui::Slider::new(&mut self.brush_settings.hardness, 0.0..=1.0)
@@ -1661,9 +3055,9 @@ impl DrawingApp {
 
                         ui.label("Navigation active sur la toile.");
                         ui.add_space(8.0);
-                        ui.label("• Cliquez et glissez sur la toile pour déplacer la vue.");
-                        ui.label("• Utilisez la molette pour zoomer.");
-                        ui.label("• Le clic molette permet aussi de naviguer à tout moment.");
+                        ui.label("- Cliquez et glissez sur la toile pour déplacer la vue.");
+                        ui.label("- Utilisez la molette pour zoomer, Ctrl + molette pour déplacer la vue.");
+                        ui.label("- Le clic molette permet aussi de naviguer à tout moment.");
                         ui.add_space(14.0);
                         if ui.button("Recentrer la vue").clicked() {
                             self.pan = [0.0, 0.0];
@@ -1676,11 +3070,23 @@ impl DrawingApp {
 
                         ui.label("Échantillonnage de couleur.");
                         ui.add_space(8.0);
-                        ui.label("• Cliquez sur n'importe quelle zone de la toile pour prélever sa couleur exacte.");
-                        ui.label("• Après prélèvement, le pinceau est automatiquement réactivé.");
+                        ui.label("- Cliquez sur n'importe quelle zone de la toile pour prélever sa couleur exacte.");
+                        ui.label("- Après prélèvement, le pinceau est automatiquement réactivé.");
                     }
                     ActiveTool::BucketFill => {
-                        ui.heading("🪣 Pot de peinture");
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(18.0, 18.0),
+                                egui::Sense::hover(),
+                            );
+                            self.draw_icon(
+                                ui,
+                                Icon::PaintBucket,
+                                rect,
+                                egui::Color32::from_rgb(95, 175, 255),
+                            );
+                            ui.heading("Pot de peinture");
+                        });
                         ui.separator();
 
                         ui.label("Tolérance de couleur :");
@@ -1712,10 +3118,22 @@ impl DrawingApp {
 
                         ui.add_space(14.0);
                         ui.separator();
-                        ui.label("💡 Astuces :");
-                        ui.label("• L'expansion (1-2 px) évite les contours blancs autour du trait.");
-                        ui.label("• L'adoucissement fusionne avec l'anti-aliasing.");
-                        ui.label("• Si une sélection est active, le remplissage reste confiné à celle-ci.");
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(14.0, 14.0),
+                                egui::Sense::hover(),
+                            );
+                            self.draw_icon(
+                                ui,
+                                Icon::Settings,
+                                rect,
+                                egui::Color32::from_rgb(180, 190, 205),
+                            );
+                            ui.label("Astuces :");
+                        });
+                        ui.label("- L'expansion (1-2 px) évite les contours blancs autour du trait.");
+                        ui.label("- L'adoucissement fusionne avec l'anti-aliasing.");
+                        ui.label("- Si une sélection est active, le remplissage reste confiné à celle-ci.");
                     }
                     ActiveTool::RectSelection | ActiveTool::LassoSelection => {
                         let title = if self.active_tool == ActiveTool::RectSelection {
@@ -1791,11 +3209,11 @@ impl DrawingApp {
                                 }
                             });
                             ui.horizontal(|ui| {
-                                if ui.button("-90°").clicked() {
+                                if ui.button("-90 deg").clicked() {
                                     self.canvas.transform_session.angle -= std::f32::consts::FRAC_PI_2;
                                     self.canvas.needs_composite = true;
                                 }
-                                if ui.button("+90°").clicked() {
+                                if ui.button("+90 deg").clicked() {
                                     self.canvas.transform_session.angle += std::f32::consts::FRAC_PI_2;
                                     self.canvas.needs_composite = true;
                                 }
@@ -1804,7 +3222,7 @@ impl DrawingApp {
                             ui.add_space(8.0);
                             let mut deg = self.canvas.transform_session.angle.to_degrees();
                             ui.label("Angle précis :");
-                            if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).suffix("°")).changed() {
+                            if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).suffix(" deg")).changed() {
                                 self.canvas.transform_session.angle = deg.to_radians();
                                 self.canvas.needs_composite = true;
                             }
@@ -1816,6 +3234,62 @@ impl DrawingApp {
                             }
                         }
                     }
+                    ActiveTool::Line | ActiveTool::Rectangle | ActiveTool::Ellipse => {
+                        ui.heading(format!("Outil {}", self.active_shape_kind().map_or("?", |k| k.name()).to_lowercase()));
+                        ui.separator();
+
+                        if self.active_tool == ActiveTool::Line {
+                            ui.label("Clic : ajouter un sommet. Glisser : tracer le premier segment.");
+                            ui.label("Double-clic ou Entrée : valider. Échap : annuler.");
+                        } else {
+                            ui.label("Cliquez et glissez sur la toile pour tracer la forme.");
+                            ui.label("Le tracé est validé au relâchement et annulable (Ctrl+Z).");
+                        }
+                        ui.label("Maj : carré/cercle. Alt : tracer depuis le centre. Maj+Alt : les deux.");
+                        ui.add_space(8.0);
+
+                        ui.checkbox(&mut self.shape_settings.filled, "Remplir la forme");
+                        if !self.shape_settings.filled {
+                            ui.label("Épaisseur du contour :");
+                            ui.add(
+                                egui::Slider::new(&mut self.shape_settings.stroke_width, 0.5..=64.0)
+                                    .suffix(" px"),
+                            );
+                            if self.active_tool == ActiveTool::Line {
+                                ui.horizontal(|ui| {
+                                    ui.label("Extrémité :");
+                                    egui::ComboBox::from_id_salt("line_cap")
+                                        .selected_text(self.shape_settings.line_cap.name())
+                                        .show_ui(ui, |ui| {
+                                            for cap in LineCap::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.shape_settings.line_cap,
+                                                    cap,
+                                                    cap.name(),
+                                                );
+                                            }
+                                        });
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Jonction :");
+                                    egui::ComboBox::from_id_salt("line_join")
+                                        .selected_text(self.shape_settings.line_join.name())
+                                        .show_ui(ui, |ui| {
+                                            for join in LineJoin::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.shape_settings.line_join,
+                                                    join,
+                                                    join.name(),
+                                                );
+                                            }
+                                        });
+                                });
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label("Touche S : faire défiler les modes de symétrie.");
+                    }
                 }
             });
 
@@ -1826,18 +3300,12 @@ impl DrawingApp {
                 .show(root_ui, |ui| {
                     ui.add_space(8.0);
                     ui.heading("Calques");
+                    ui.label("Double-clic sur un nom pour le renommer.");
                     ui.separator();
 
                     ui.horizontal(|ui| {
                         if ui.button("+ Nouveau calque").clicked() {
-                            let count = self.canvas.layers.len();
-                            let new_idx =
-                                self.canvas
-                                    .add_layer(device, queue, format!("Calque {}", count));
-                            self.canvas
-                                .push_undo_action(crate::canvas::UndoAction::LayerAdded {
-                                    layer_idx: new_idx,
-                                });
+                            self.add_new_layer(device, queue);
                         }
                         let can_delete =
                             self.canvas.layers.len() > 1 && self.canvas.active_layer > 0;
@@ -1845,25 +3313,18 @@ impl DrawingApp {
                             .add_enabled(can_delete, egui::Button::new("Supprimer"))
                             .clicked()
                         {
-                            let del_idx = self.canvas.active_layer;
-                            if let Some(saved) = self.canvas.delete_layer_saved(del_idx) {
-                                self.canvas.push_undo_action(
-                                    crate::canvas::UndoAction::LayerRemoved {
-                                        layer_idx: del_idx,
-                                        saved_layer: saved,
-                                    },
-                                );
-                            }
+                            self.remove_active_layer();
                         }
-                        if ui.button("Dupliquer").clicked()
-                            && let Some(new_idx) =
-                                self.canvas
-                                    .duplicate_layer(device, queue, self.canvas.active_layer)
-                        {
-                            self.canvas
-                                .push_undo_action(crate::canvas::UndoAction::LayerAdded {
-                                    layer_idx: new_idx,
-                                });
+                        if ui.button("Dupliquer").clicked() {
+                            self.duplicate_active_layer(device, queue);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Fusionner vers le bas").clicked() {
+                            self.merge_active_layer_down(device, queue);
+                        }
+                        if ui.button("Aplatir").clicked() {
+                            self.flatten_layers(device, queue);
                         }
                     });
 
@@ -1872,11 +3333,18 @@ impl DrawingApp {
 
                     let active = self.canvas.active_layer;
                     let num_layers = self.canvas.layers.len();
+                    let icon_atlas = self.icon_texture.clone();
                     let mut move_up_idx = None;
                     let mut move_down_idx = None;
                     let mut blend_mode_change = None;
                     let mut opacity_change = None;
                     let mut visibility_change = None;
+                    let mut clipping_change = None;
+                    let mut alpha_lock_change = None;
+                    let mut mask_edit_change = None;
+                    let mut rename_change = None;
+                    let mut renaming = self.renaming_layer.take();
+                    let mask_editing_idx = self.canvas.mask_edit_target();
 
                     egui::ScrollArea::vertical()
                         .max_height(420.0)
@@ -1898,33 +3366,63 @@ impl DrawingApp {
                                         }
                                         layer.visible = vis;
 
-                                        let display_title = if is_background {
-                                            format!("{} (Fond)", layer.name)
+                                        let is_renaming = renaming
+                                            .as_ref()
+                                            .is_some_and(|(target, _)| *target == idx);
+                                        if is_renaming {
+                                            if let Some((_, name)) = renaming.as_mut() {
+                                                let response = ui.text_edit_singleline(name);
+                                                let commit = is_committed(&response, ui);
+                                                let cancel =
+                                                    ui.input(|input| input.key_pressed(egui::Key::Escape));
+                                                if commit {
+                                                    rename_change = Some((idx, name.clone()));
+                                                }
+                                                if commit || cancel {
+                                                    renaming = None;
+                                                }
+                                            }
                                         } else {
-                                            layer.name.clone()
-                                        };
-
-                                        if ui.selectable_label(is_active, display_title).clicked() {
-                                            self.canvas.active_layer = idx;
+                                            let display_title = if is_background {
+                                                format!("{} (Fond)", layer.name)
+                                            } else {
+                                                layer.name.clone()
+                                            };
+                                            let response =
+                                                ui.selectable_label(is_active, display_title);
+                                            if response.clicked() {
+                                                self.canvas.active_layer = idx;
+                                            }
+                                            if response.double_clicked() {
+                                                renaming = Some((idx, layer.name.clone()));
+                                            }
                                         }
 
                                         if !is_background {
                                             let can_up = idx + 1 < num_layers;
                                             let can_down = idx > 1;
 
-                                            if ui
-                                                .add_enabled(can_up, egui::Button::new("⬆"))
-                                                .on_hover_text("Monter le calque")
-                                                .clicked()
-                                            {
-                                                move_up_idx = Some(idx);
-                                            }
-                                            if ui
-                                                .add_enabled(can_down, egui::Button::new("⬇"))
-                                                .on_hover_text("Descendre le calque")
-                                                .clicked()
-                                            {
-                                                move_down_idx = Some(idx);
+                                            if let Some(atlas) = &icon_atlas {
+                                                if icon_button_from_atlas(
+                                                    ui,
+                                                    atlas,
+                                                    Icon::LayerUp,
+                                                    "Monter le calque",
+                                                    false,
+                                                    can_up,
+                                                ) {
+                                                    move_up_idx = Some(idx);
+                                                }
+                                                if icon_button_from_atlas(
+                                                    ui,
+                                                    atlas,
+                                                    Icon::LayerDown,
+                                                    "Descendre le calque",
+                                                    false,
+                                                    can_down,
+                                                ) {
+                                                    move_down_idx = Some(idx);
+                                                }
                                             }
                                         }
                                     });
@@ -1959,6 +3457,56 @@ impl DrawingApp {
                                                     }
                                                 },
                                             );
+                                        });
+                                    }
+
+                                    if !is_background {
+                                        ui.horizontal(|ui| {
+                                            let mut locked = layer.alpha_locked;
+                                            if ui
+                                                .checkbox(&mut locked, "Verrouiller alpha")
+                                                .on_hover_text(
+                                                    "La peinture ne modifie pas l'alpha existant",
+                                                )
+                                                .changed()
+                                            {
+                                                alpha_lock_change = Some((idx, locked));
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            let mut clip = layer.clipping;
+                                            if ui
+                                                .checkbox(&mut clip, "Écrêter")
+                                                .on_hover_text(
+                                                    "Découpe ce calque avec l'alpha du calque inférieur",
+                                                )
+                                                .changed()
+                                            {
+                                                let old_clipping = layer.clipping;
+                                                layer.set_clipping(queue, clip);
+                                                self.canvas.needs_composite = true;
+                                                clipping_change = Some((idx, old_clipping, clip));
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            let has_mask = layer.mask_cpu.is_some();
+                                            let is_editing = mask_editing_idx == Some(idx);
+                                            let label = if is_editing {
+                                                "Masque : édition"
+                                            } else if has_mask {
+                                                "Masque : activer l'édition"
+                                            } else {
+                                                "Masque : ajouter"
+                                            };
+                                            if ui
+                                                .button(label)
+                                                .on_hover_text(
+                                                    "Peinture/gomme dans le masque 8 bits du calque",
+                                                )
+                                                .clicked()
+                                            {
+                                                mask_edit_change = Some((idx, !is_editing));
+                                            }
                                         });
                                     }
 
@@ -2019,6 +3567,10 @@ impl DrawingApp {
                             },
                         );
                     }
+                    self.renaming_layer = renaming;
+                    if let Some((idx, new_name)) = rename_change {
+                        self.rename_layer(idx, new_name);
+                    }
                     if let Some((idx, old_mode, new_mode)) = blend_mode_change {
                         self.canvas.layers[idx].set_blend_mode(queue, new_mode);
                         self.canvas.needs_composite = true;
@@ -2048,14 +3600,99 @@ impl DrawingApp {
                             },
                         );
                     }
+                    if let Some((idx, old_clipping, new_clipping)) = clipping_change {
+                        self.canvas.push_undo_action(
+                            crate::canvas::UndoAction::LayerClippingChanged {
+                                layer_idx: idx,
+                                old_clipping,
+                                new_clipping,
+                            },
+                        );
+                    }
+                    if let Some((idx, locked)) = alpha_lock_change {
+                        self.canvas.set_layer_alpha_lock(idx, locked);
+                    }
+                    if let Some((idx, enabled)) = mask_edit_change {
+                        self.canvas
+                            .set_mask_editing(device, queue, idx, enabled);
+                    }
 
                     ui.add_space(14.0);
                     ui.separator();
-                    if ui.button("Effacer le calque actif").clicked()
-                        && self.canvas.active_layer < self.canvas.layers.len()
-                    {
-                        let idx = self.canvas.active_layer;
-                        self.canvas.clear_layer_with_undo(device, queue, idx);
+                    if ui.button("Effacer le calque actif").clicked() {
+                        self.clear_active_layer(device, queue);
+                    }
+
+                    // Historique visible : 100 actions max, cliquables pour sauter
+                    // directement à l'état correspondant (undo ou redo). La zone
+                    // de défilement occupe toute la hauteur restante du panneau.
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.heading("Historique");
+                    let current_state = self.canvas.history_current_index();
+                    let entries = self.canvas.history_entries(Canvas::MAX_UNDO_ACTIONS);
+                    let total_states = self.canvas.history_state_count();
+                    let history_atlas = self.icon_texture.clone();
+                    let mut jump_target = None;
+                    ui.label(format!("État {current_state} / {total_states}"));
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(atlas) = &history_atlas {
+                                    ui.add(
+                                        egui::Image::new(atlas)
+                                            .uv(Icon::NewFile.uv())
+                                            .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                                            .tint(egui::Color32::from_rgb(176, 184, 200)),
+                                    );
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("État initial")
+                                            .selected(current_state == 0)
+                                            .min_size(egui::vec2(160.0, 22.0)),
+                                    )
+                                    .clicked()
+                                    && current_state != 0
+                                {
+                                    jump_target = Some(0);
+                                }
+                            });
+                            for entry in entries {
+                                ui.horizontal(|ui| {
+                                    if let Some(atlas) = &history_atlas {
+                                        ui.add(
+                                            egui::Image::new(atlas)
+                                                .uv(entry.icon.uv())
+                                                .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                                                .tint(egui::Color32::from_rgb(176, 184, 200)),
+                                        );
+                                    }
+                                    let prefix = if entry.is_redo { "R: " } else { "U: " };
+                                    let label = format!("{prefix}{}", entry.label);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(label)
+                                                .selected(entry.state_index == current_state)
+                                                .min_size(egui::vec2(160.0, 22.0)),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Aller à l'état {} ({} action{})",
+                                            entry.state_index,
+                                            entry.state_index,
+                                            if entry.state_index > 1 { "s" } else { "" }
+                                        ))
+                                        .clicked()
+                                        && entry.state_index != current_state
+                                    {
+                                        jump_target = Some(entry.state_index);
+                                    }
+                                });
+                            }
+                        });
+                    if let Some(target) = jump_target {
+                        self.jump_history(device, queue, target);
                     }
                 });
         }
@@ -2085,7 +3722,7 @@ impl DrawingApp {
                 {
                     vr.min.y += 32.0;
                 }
-                vr.min.x += 240.0;
+                vr.min.x += 292.0;
                 vr.max.x -= 240.0;
                 vr
             }
@@ -2106,7 +3743,7 @@ impl DrawingApp {
             viewport_rect
         };
 
-        if self.is_alt_pressed {
+        if self.is_alt_pressed && !self.brush_popup_open {
             let canvas_pos = self.canvas.screen_to_canvas(
                 self.cursor_screen_pos,
                 physical_screen_size,
@@ -2156,6 +3793,32 @@ impl DrawingApp {
         }
 
         let content_painter = painter.with_clip_rect(canvas_content_rect);
+
+        // 0b. Guides de symetrie : axes d'invariance du mode courant.
+        if self.show_symmetry_guides {
+            let guide_color = egui::Color32::from_rgba_premultiplied(110, 190, 255, 130);
+            for (start, end) in self
+                .symmetry_settings
+                .mode
+                .guide_segments(self.canvas.width, self.canvas.height)
+            {
+                let p0 = self.canvas.canvas_to_egui_point(
+                    start,
+                    physical_screen_size,
+                    self.pan,
+                    self.zoom,
+                    ppp,
+                );
+                let p1 = self.canvas.canvas_to_egui_point(
+                    end,
+                    physical_screen_size,
+                    self.pan,
+                    self.zoom,
+                    ppp,
+                );
+                content_painter.line_segment([p0, p1], egui::Stroke::new(1.0, guide_color));
+            }
+        }
 
         // 1. Prévisualisation rectangle de sélection en cours
         if let (Some(start), Some(curr)) = (self.rect_select_start, self.rect_select_current) {
@@ -2218,6 +3881,82 @@ impl DrawingApp {
                     [*last_egui_pos, cursor_egui_pos],
                     egui::Stroke::new(1.5, egui::Color32::from_rgb(50, 150, 255)),
                 );
+            }
+        }
+
+        // 2b. Aperçu des formes géométriques en cours de clic-glisser.
+        if let (Some(start), Some(curr)) = (self.shape_start, self.shape_current) {
+            let (start, curr) =
+                constrain_shape_endpoints(start, curr, self.input_modifiers.shape());
+            let sc_start = self.canvas.canvas_to_egui_point(
+                start,
+                physical_screen_size,
+                self.pan,
+                self.zoom,
+                ppp,
+            );
+            let sc_curr = self.canvas.canvas_to_egui_point(
+                curr,
+                physical_screen_size,
+                self.pan,
+                self.zoom,
+                ppp,
+            );
+            let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 205, 90));
+            match self.active_shape_kind() {
+                Some(ShapeKind::Line) => {
+                    let preview_width =
+                        (self.shape_settings.stroke_width * self.zoom).clamp(1.0, 64.0);
+                    let preview_stroke =
+                        egui::Stroke::new(preview_width, egui::Color32::from_rgb(255, 205, 90));
+                    let mut points: Vec<egui::Pos2> = self
+                        .polyline_points
+                        .iter()
+                        .map(|p| {
+                            self.canvas.canvas_to_egui_point(
+                                *p,
+                                physical_screen_size,
+                                self.pan,
+                                self.zoom,
+                                ppp,
+                            )
+                        })
+                        .collect();
+                    if points.is_empty() {
+                        points.push(sc_start);
+                    }
+                    points.push(sc_curr);
+                    for pair in points.windows(2) {
+                        content_painter.line_segment([pair[0], pair[1]], preview_stroke);
+                    }
+                }
+                Some(ShapeKind::Rectangle) => {
+                    let rect = egui::Rect::from_two_pos(sc_start, sc_curr);
+                    if self.shape_settings.filled {
+                        content_painter.rect_filled(
+                            rect,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(255, 205, 90, 70),
+                        );
+                    }
+                    content_painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+                }
+                Some(ShapeKind::Ellipse) => {
+                    let rect = egui::Rect::from_two_pos(sc_start, sc_curr);
+                    let center = rect.center();
+                    let rx = rect.width() * 0.5;
+                    let ry = rect.height() * 0.5;
+                    let points: Vec<egui::Pos2> = (0..=64)
+                        .map(|i| {
+                            let theta = std::f32::consts::TAU * i as f32 / 64.0;
+                            egui::pos2(center.x + rx * theta.cos(), center.y + ry * theta.sin())
+                        })
+                        .collect();
+                    for pair in points.windows(2) {
+                        content_painter.line_segment([pair[0], pair[1]], stroke);
+                    }
+                }
+                None => {}
             }
         }
 
@@ -2306,21 +4045,9 @@ impl DrawingApp {
             );
         }
 
-        // 5. Pilule HUD d'informations et de statut en bas du canevas
-        if self.ui_visible && canvas_content_rect.width() > 320.0 {
-            render_canvas_hud_pill(
-                root_ui,
-                canvas_content_rect,
-                self.active_tool,
-                self.cursor_screen_pos,
-                physical_screen_size,
-                self.pan,
-                self.zoom,
-                self.canvas.width,
-                self.canvas.height,
-                self.last_pressure,
-                &self.canvas,
-            );
+        // 5. Pilule HUD d'informations, de statut et de performance en bas du canevas
+        if self.ui_visible && self.hud_visible && canvas_content_rect.width() > 320.0 {
+            render_canvas_hud_pill(root_ui, canvas_content_rect, self);
         }
 
         // Modal de configuration de la taille de la toile (R5)
@@ -2429,6 +4156,146 @@ impl DrawingApp {
             }
             if close_dialog {
                 self.canvas_dialog.is_open = false;
+            }
+        }
+
+        // Modale de personnalisation des raccourcis : capture de la prochaine touche.
+        if self.shortcut_dialog.open {
+            let capturing_action = self.shortcut_dialog.capturing;
+            let events: Vec<(egui::Key, egui::Modifiers)> = if capturing_action.is_some() {
+                root_ui.ctx().input(|i| {
+                    i.events
+                        .iter()
+                        .filter_map(|event| match event {
+                            egui::Event::Key {
+                                key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } => Some((*key, *modifiers)),
+                            _ => None,
+                        })
+                        .collect()
+                })
+            } else {
+                Vec::new()
+            };
+
+            let mut close_shortcuts = false;
+            let response =
+                egui::Modal::new(egui::Id::unique("shortcuts_modal")).show(root_ui.ctx(), |ui| {
+                    ui.set_width(520.0);
+                    ui.set_max_height(
+                        ui.input(|i| {
+                            i.raw
+                                .screen_rect
+                                .map_or(ui.clip_rect().height(), |r| r.height())
+                        }) - 80.0,
+                    );
+                    ui.heading("Raccourcis personnalisables");
+                    ui.separator();
+
+                    if let (Some(action), Some((key, modifiers))) =
+                        (capturing_action, events.first())
+                    {
+                        if *key == egui::Key::Escape
+                            && !modifiers.ctrl
+                            && !modifiers.shift
+                            && !modifiers.alt
+                        {
+                            self.shortcut_dialog.capturing = None;
+                            self.shortcut_dialog.message = Some("Capture annulée.".to_string());
+                        } else {
+                            let shortcut = crate::shortcuts::Shortcut::from_egui(*key, modifiers);
+                            let reserved = shortcut.is_reserved()
+                                || ShortcutKey::from_egui(*key).as_str() == "Alt";
+                            if reserved {
+                                self.shortcut_dialog.message =
+                                    Some("Tab et Alt sont réservés au niveau fenêtre.".to_string());
+                            } else if let Some(conflict) =
+                                self.shortcuts.conflict_with(action, &shortcut)
+                            {
+                                self.shortcut_dialog.message =
+                                    Some(format!("Conflit avec \"{}\".", conflict.label()));
+                            } else if let Err(conflict) = self.shortcuts.set(action, shortcut) {
+                                self.shortcut_dialog.message =
+                                    Some(format!("Conflit avec \"{}\".", conflict.label()));
+                            } else {
+                                match self.shortcuts.save() {
+                                    Ok(()) => {
+                                        self.shortcut_dialog.message = Some(format!(
+                                            "Raccourci enregistré pour \"{}\".",
+                                            action.label()
+                                        ))
+                                    }
+                                    Err(error) => self.shortcut_dialog.message = Some(error),
+                                }
+                                self.shortcut_dialog.capturing = None;
+                            }
+                        }
+                    }
+
+                    if let Some(message) = &self.shortcut_dialog.message {
+                        ui.label(
+                            egui::RichText::new(message)
+                                .color(egui::Color32::from_rgb(255, 205, 90)),
+                        );
+                    }
+
+                    if let Some(action) = capturing_action {
+                        ui.label(format!(
+                            "Appuyez sur une touche pour \"{}\" (Échap pour annuler)...",
+                            action.label()
+                        ));
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("shortcut_bindings_grid")
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    for action in ShortcutAction::ALL {
+                                        let binding = self
+                                            .shortcuts
+                                            .shortcut(action)
+                                            .map_or_else(|| "-".to_string(), |s| s.label());
+                                        ui.label(action.label());
+                                        let button = egui::Button::new(binding).selected(
+                                            self.shortcut_dialog.capturing == Some(action),
+                                        );
+                                        if ui.add(button).clicked() {
+                                            self.shortcut_dialog.capturing = Some(action);
+                                            self.shortcut_dialog.message = None;
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Réinitialiser").clicked() {
+                            self.shortcuts.reset();
+                            let _ = self.shortcuts.save();
+                            self.shortcut_dialog.capturing = None;
+                            self.shortcut_dialog.message =
+                                Some("Valeurs par défaut restaurées.".to_string());
+                        }
+                        if ui.button("Fermer").clicked() {
+                            close_shortcuts = true;
+                        }
+                    });
+                });
+            if response.should_close() {
+                close_shortcuts = true;
+            }
+            if close_shortcuts {
+                self.shortcut_dialog.open = false;
+                self.shortcut_dialog.capturing = None;
+                self.shortcut_dialog.message = None;
             }
         }
 
@@ -2598,6 +4465,77 @@ impl DrawingApp {
             }
         }
 
+        // Récupération d'un autosave plus récent que le dernier .agd (démarrage).
+        if self.recovery_candidate.is_some() {
+            let recovery_atlas = self.icon_texture.clone();
+            let autosave_display = self
+                .recovery_candidate
+                .as_ref()
+                .map(|c| c.autosave_path.display().to_string())
+                .unwrap_or_default();
+            let mut recover = false;
+            let mut dismiss = false;
+            let response =
+                egui::Modal::new(egui::Id::unique("autosave_recovery_modal")).show(
+                    root_ui.ctx(),
+                    |ui| {
+                        ui.set_width(460.0);
+                        ui.horizontal(|ui| {
+                            if let Some(atlas) = &recovery_atlas {
+                                ui.add(
+                                    egui::Image::new(atlas)
+                                        .uv(Icon::Save.uv())
+                                        .fit_to_exact_size(egui::vec2(26.0, 26.0))
+                                        .tint(egui::Color32::from_rgb(95, 190, 255)),
+                                );
+                            }
+                            ui.heading("Récupérer l'autosave ?");
+                        });
+                        ui.add_space(8.0);
+                        ui.label(format!(
+                            "Un autosave plus récent que le dernier projet enregistré a été détecté : {autosave_display}"
+                        ));
+                        ui.label(
+                            "Calques, masques et écrêtage seront restaurés. Le document restera à enregistrer explicitement.",
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if let Some(atlas) = &recovery_atlas {
+                                ui.add(
+                                    egui::Image::new(atlas)
+                                        .uv(Icon::Validate.uv())
+                                        .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                                        .tint(egui::Color32::from_rgb(80, 200, 120)),
+                                );
+                            }
+                            if ui.button(egui::RichText::new("Récupérer").strong()).clicked() {
+                                recover = true;
+                            }
+                            ui.add_space(8.0);
+                            if let Some(atlas) = &recovery_atlas {
+                                ui.add(
+                                    egui::Image::new(atlas)
+                                        .uv(Icon::Cancel.uv())
+                                        .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                                        .tint(egui::Color32::from_rgb(200, 110, 110)),
+                                );
+                            }
+                            if ui.button("Ignorer").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    },
+                );
+            if response.should_close() {
+                dismiss = true;
+            }
+            if recover {
+                self.accept_recovery(device, queue);
+            } else if dismiss {
+                self.dismiss_recovery();
+            }
+        }
+
         match self.file_dialog.show(root_ui.ctx()) {
             FileDialogAction::Open(path) => self.load_agd(device, queue, &path),
             FileDialogAction::Save(path) => self.save_agd(device, queue, &path),
@@ -2607,6 +4545,15 @@ impl DrawingApp {
                 self.pending_path = None;
             }
             FileDialogAction::None => {}
+        }
+
+        // Volet flottant basculé par clic droit, dessiné en dernier pour rester au-dessus.
+        let ctx = root_ui.ctx().clone();
+        self.brush_popup_ui(&ctx, ppp);
+
+        // Changer d'outil abandonne une polyligne incomplète.
+        if self.active_tool != ActiveTool::Line && !self.polyline_points.is_empty() {
+            self.clear_polyline();
         }
     }
 }
@@ -3131,36 +5078,44 @@ fn render_pixel_grid(
     }
 }
 
-/// Rendu d'une pilule HUD moderne et semi-transparente en bas du canevas
+/// Rendu d'une pilule HUD moderne et semi-transparente en bas du canevas.
+///
+/// Tous les pictogrammes proviennent de l'atlas procédural : aucune emoji,
+/// aucun glyphe texte. Les métriques sont lues dans le ring buffer `PerfStats`.
 fn render_canvas_hud_pill(
     root_ui: &mut egui::Ui,
     canvas_content_rect: egui::Rect,
-    active_tool: ActiveTool,
-    cursor_screen_pos: [f32; 2],
-    physical_screen_size: [f32; 2],
-    pan: [f32; 2],
-    zoom: f32,
-    canvas_w: u32,
-    canvas_h: u32,
-    pressure: f32,
-    canvas: &Canvas,
+    app: &DrawingApp,
 ) {
-    let cur_canvas = canvas.screen_to_canvas(cursor_screen_pos, physical_screen_size, pan, zoom);
+    let cur_canvas = app.canvas.screen_to_canvas(
+        app.cursor_screen_pos,
+        app.physical_screen_size,
+        app.pan,
+        app.zoom,
+    );
     let is_inside_canvas = cur_canvas[0] >= 0.0
-        && cur_canvas[0] < canvas_w as f32
+        && cur_canvas[0] < app.canvas.width as f32
         && cur_canvas[1] >= 0.0
-        && cur_canvas[1] < canvas_h as f32;
+        && cur_canvas[1] < app.canvas.height as f32;
 
-    let tool_name = match active_tool {
-        ActiveTool::Brush => "🖌️ Pinceau",
-        ActiveTool::Eraser => "🧹 Gomme",
-        ActiveTool::BucketFill => "🪣 Remplir",
-        ActiveTool::Pipette => "💧 Pipette",
-        ActiveTool::Pan => "✋ Vue",
-        ActiveTool::RectSelection => "🔲 Rectangle",
-        ActiveTool::LassoSelection => "➰ Lasso",
-        ActiveTool::Transform => "🔄 Transf.",
+    let (tool_icon, tool_name) = match app.active_tool {
+        ActiveTool::Brush => (Icon::Brush, "Pinceau"),
+        ActiveTool::Eraser => (Icon::Eraser, "Gomme"),
+        ActiveTool::BucketFill => (Icon::PaintBucket, "Remplir"),
+        ActiveTool::Pipette => (Icon::Pipette, "Pipette"),
+        ActiveTool::Pan => (Icon::Pan, "Vue"),
+        ActiveTool::RectSelection => (Icon::SelectRect, "Rectangle"),
+        ActiveTool::LassoSelection => (Icon::Lasso, "Lasso"),
+        ActiveTool::Transform => (Icon::Transform, "Transf."),
+        ActiveTool::Line => (Icon::Line, "Ligne"),
+        ActiveTool::Rectangle => (Icon::Rectangle, "Rectangle"),
+        ActiveTool::Ellipse => (Icon::Ellipse, "Ellipse"),
     };
+
+    let accent = egui::Color32::from_rgb(95, 175, 255);
+    let muted = egui::Color32::from_rgb(176, 184, 200);
+    let separator = egui::Color32::from_rgb(60, 65, 75);
+    let icon_color = egui::Color32::from_rgb(120, 210, 255);
 
     let hud_pos = egui::pos2(
         canvas_content_rect.center().x,
@@ -3174,37 +5129,145 @@ fn render_canvas_hud_pill(
             egui::Color32::from_rgba_unmultiplied(75, 80, 95, 170),
         ))
         .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 4));
+        .inner_margin(egui::Margin::symmetric(12, 6));
+
+    let paint_icon = |ui: &mut egui::Ui, icon: Icon, color: egui::Color32| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+        app.draw_icon(ui, icon, rect, color);
+    };
 
     egui::Area::new(egui::Id::unique("canvas_hud_pill"))
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(hud_pos)
         .show(root_ui.ctx(), |ui| {
             hud_frame.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
 
-                    // Outil actif
-                    ui.colored_label(egui::Color32::from_rgb(95, 175, 255), tool_name);
-                    ui.colored_label(egui::Color32::from_rgb(60, 65, 75), "|");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                        paint_icon(ui, tool_icon, accent);
+                        ui.colored_label(accent, tool_name);
+                        ui.colored_label(separator, "|");
 
-                    // Coordonnées du curseur ou taille de la toile
-                    if is_inside_canvas {
-                        ui.monospace(format!("X:{:<4.0} Y:{:<4.0}", cur_canvas[0], cur_canvas[1]));
-                    } else {
-                        ui.label(format!("{} × {} px", canvas_w, canvas_h));
-                    }
-                    ui.colored_label(egui::Color32::from_rgb(60, 65, 75), "|");
+                        if is_inside_canvas {
+                            ui.monospace(format!(
+                                "X:{:<4.0} Y:{:<4.0}",
+                                cur_canvas[0], cur_canvas[1]
+                            ));
+                        } else {
+                            ui.label(format!("{} x {} px", app.canvas.width, app.canvas.height));
+                        }
+                        ui.colored_label(separator, "|");
+                        ui.monospace(format!("{:.0}%", app.zoom * 100.0));
 
-                    // Zoom
-                    ui.monospace(format!("{:.0}%", zoom * 100.0));
+                        if app.last_pressure > 0.01 {
+                            ui.colored_label(separator, "|");
+                            ui.monospace(format!("Pen: {:.0}%", app.last_pressure * 100.0));
+                        }
+                        if let Some(idx) = app.canvas.mask_edit_target() {
+                            ui.colored_label(separator, "|");
+                            ui.colored_label(
+                                egui::Color32::from_rgb(120, 210, 160),
+                                format!("Masque C{idx}"),
+                            );
+                        }
+                    });
 
-                    // Pression S-Pen si active
-                    if pressure > 0.01 {
-                        ui.colored_label(egui::Color32::from_rgb(60, 65, 75), "|");
-                        ui.monospace(format!("Pen: {:.0}%", pressure * 100.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                        paint_icon(ui, Icon::Performance, icon_color);
+                        ui.monospace(format!(
+                            "frame méd {:.1} ms | p95 {:.1} ms | poll GPU {:.2} ms",
+                            app.perf.median_ms(),
+                            app.perf.p95_ms(),
+                            app.perf.gpu_poll_ms(),
+                        ));
+                        ui.colored_label(separator, "|");
+                        paint_icon(ui, Icon::Brush, muted);
+                        ui.monospace(format!("{} dabs/frame", app.perf.dabs_last_frame()));
+                        ui.colored_label(separator, "|");
+                        paint_icon(ui, Icon::Undo, muted);
+                        ui.monospace(app.canvas.undo_stack.len().to_string());
+                        paint_icon(ui, Icon::Redo, muted);
+                        ui.monospace(app.canvas.redo_stack.len().to_string());
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                        ui.monospace(format!(
+                            "p95 phases : dabs {:.2} | autosave {:.2} | composite {:.2} | ui {:.2} | rendu {:.2} | present {:.2} | poll {:.2} ms",
+                            app.perf.dabs_p95_ms(),
+                            app.perf.autosave_p95_ms(),
+                            app.perf.composite_p95_ms(),
+                            app.perf.ui_p95_ms(),
+                            app.perf.render_p95_ms(),
+                            app.perf.present_p95_ms(),
+                            app.perf.poll_p95_ms(),
+                        ));
+                    });
+
+                    if let Some((msg, time)) = &app.status_message
+                        && time.elapsed().as_secs() < 4
+                    {
+                        ui.horizontal(|ui| {
+                            paint_icon(ui, Icon::Validate, egui::Color32::from_rgb(80, 200, 120));
+                            ui.colored_label(egui::Color32::from_rgb(80, 200, 120), msg);
+                        });
                     }
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn perf_stats_ring_buffer_is_bounded() {
+        let mut stats = PerfStats::default();
+        assert_eq!(stats.median_ms(), 0.0);
+        assert_eq!(stats.p95_ms(), 0.0);
+
+        for i in 0..(PERF_SAMPLE_COUNT * 2) {
+            stats.record_frame(i as f32, i as f32 * 0.25, i);
+        }
+        assert_eq!(stats.sample_count(), PERF_SAMPLE_COUNT);
+        assert!(stats.median_ms() > 0.0);
+        assert!(stats.p95_ms() >= stats.median_ms());
+        assert_eq!(
+            stats.gpu_poll_ms(),
+            (PERF_SAMPLE_COUNT * 2 - 1) as f32 * 0.25
+        );
+        assert_eq!(stats.dabs_last_frame(), PERF_SAMPLE_COUNT * 2 - 1);
+    }
+
+    #[test]
+    fn perf_stats_phase_percentiles_are_recorded() {
+        let mut stats = PerfStats::default();
+        for i in 0..20 {
+            stats.record_frame_with_phases(
+                10.0,
+                1.0,
+                i,
+                PerfPhases {
+                    dabs_ms: i as f32,
+                    autosave_ms: 2.0,
+                    composite_ms: 3.0,
+                    ui_ms: 4.0,
+                    render_ms: 5.0,
+                    present_ms: 6.0,
+                    poll_ms: 7.0,
+                },
+            );
+        }
+        assert_eq!(stats.dabs_p95_ms(), 18.0);
+        assert_eq!(stats.autosave_p95_ms(), 2.0);
+        assert_eq!(stats.composite_p95_ms(), 3.0);
+        assert_eq!(stats.ui_p95_ms(), 4.0);
+        assert_eq!(stats.render_p95_ms(), 5.0);
+        assert_eq!(stats.present_p95_ms(), 6.0);
+        assert_eq!(stats.poll_p95_ms(), 7.0);
+    }
 }

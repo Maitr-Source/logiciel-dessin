@@ -61,6 +61,107 @@ pub fn rgb_to_hsv(r: f32, g: f32, b: f32) -> [f32; 3] {
     [h, s, v]
 }
 
+/// Formate une couleur RGB normalisée en notation `#RRGGBB`.
+pub fn format_hex_color(rgb: [f32; 3]) -> String {
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        channel(rgb[0]),
+        channel(rgb[1]),
+        channel(rgb[2])
+    )
+}
+
+fn strip_color_prefix<'a>(input: &'a str, prefix: &str) -> Result<&'a str, String> {
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with(&format!("{}(", prefix)) && trimmed.ends_with(')') {
+        return Ok(trimmed[prefix.len() + 1..trimmed.len() - 1].trim());
+    }
+    if lower.starts_with(&format!("{}:", prefix)) {
+        return Ok(trimmed[prefix.len() + 1..].trim());
+    }
+    Ok(trimmed)
+}
+
+/// Parse une couleur hexadécimale `#RGB` ou `#RRGGBB` vers RGB normalisé.
+pub fn parse_hex_color(input: &str) -> Result<[f32; 3], String> {
+    let raw = input.trim().trim_start_matches('#');
+    let expanded: String = if raw.len() == 3 {
+        raw.chars().flat_map(|c| [c, c]).collect()
+    } else {
+        raw.to_string()
+    };
+    if expanded.len() != 6 || !expanded.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("HEX attendu : #RGB ou #RRGGBB".to_string());
+    }
+    let mut rgb = [0.0; 3];
+    for (i, channel) in rgb.iter_mut().enumerate() {
+        let byte = u8::from_str_radix(&expanded[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "HEX invalide".to_string())?;
+        *channel = byte as f32 / 255.0;
+    }
+    Ok(rgb)
+}
+
+/// Parse trois canaux décimaux `r, g, b` (0..255 ou pourcentages) vers RGB.
+pub fn parse_rgb_color(input: &str) -> Result<[f32; 3], String> {
+    let body = strip_color_prefix(input, "rgb")?;
+    let parts: Vec<&str> = body.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err("RGB attendu : r, g, b (0..255)".to_string());
+    }
+    let mut rgb = [0.0; 3];
+    for (channel, part) in rgb.iter_mut().zip(parts) {
+        *channel = parse_scalar(part, 255.0)?;
+    }
+    Ok(rgb)
+}
+
+/// Parse `h, s, v` (degrés, puis 0..1 ou pourcentages) vers RGB normalisé.
+pub fn parse_hsv_color(input: &str) -> Result<[f32; 3], String> {
+    let body = strip_color_prefix(input, "hsv")?;
+    let parts: Vec<&str> = body.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err("HSV attendu : h, s, v (0..360, 0..1)".to_string());
+    }
+    let hue: f32 = parts[0]
+        .parse()
+        .map_err(|_| "Teinte HSV invalide".to_string())?;
+    if !hue.is_finite() {
+        return Err("Teinte HSV invalide".to_string());
+    }
+    let saturation = parse_scalar(parts[1], 1.0)?;
+    let value = parse_scalar(parts[2], 1.0)?;
+    Ok(hsv_to_rgb(
+        hue,
+        saturation.clamp(0.0, 1.0),
+        value.clamp(0.0, 1.0),
+    ))
+}
+
+/// Parse un canal numérique, avec support optionnel du suffixe `%`.
+fn parse_scalar(part: &str, unit_max: f32) -> Result<f32, String> {
+    let trimmed = part.trim();
+    let (number, is_percent) = match trimmed.strip_suffix('%') {
+        Some(number) => (number.trim(), true),
+        None => (trimmed, false),
+    };
+    let value: f32 = number.parse().map_err(|_| "Valeur invalide".to_string())?;
+    if !value.is_finite() {
+        return Err("Valeur invalide".to_string());
+    }
+    let normalized = if is_percent {
+        value / 100.0
+    } else {
+        value / unit_max
+    };
+    if !(0.0..=1.0).contains(&normalized) {
+        return Err("Valeur hors limites".to_string());
+    }
+    Ok(normalized)
+}
+
 /// Décode un canal sRGB normalisé [0, 1] vers la lumière linéaire.
 ///
 /// Les couleurs de l'application sont stockées en `Rgba8Unorm` : les niveaux
@@ -242,7 +343,7 @@ enum HsvDragMode {
 }
 
 /// Custom interactive egui HSV widget:
-/// - Outer Hue circle/ring (0° to 360°)
+/// - Outer Hue circle/ring (0 deg to 360 deg)
 /// - Inner Saturation/Value square (X=Saturation 0..1, Y=Value 0..1)
 /// - Rendered via egui painter / meshes
 /// - Smooth drag interaction for both Hue ring and SV square

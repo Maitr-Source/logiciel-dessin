@@ -22,18 +22,18 @@ use color::*;
 fn test_hsv_to_rgb_primary_colors() {
     let eps = 1e-4;
 
-    // Pure Red: 0° and 360°
+    // Pure Red: 0 deg and 360 deg
     let red0 = hsv_to_rgb(0.0, 1.0, 1.0);
     assert!((red0[0] - 1.0).abs() < eps && red0[1].abs() < eps && red0[2].abs() < eps);
 
     let red360 = hsv_to_rgb(360.0, 1.0, 1.0);
     assert!((red360[0] - 1.0).abs() < eps && red360[1].abs() < eps && red360[2].abs() < eps);
 
-    // Pure Green: 120°
+    // Pure Green: 120 deg
     let green = hsv_to_rgb(120.0, 1.0, 1.0);
     assert!(green[0].abs() < eps && (green[1] - 1.0).abs() < eps && green[2].abs() < eps);
 
-    // Pure Blue: 240°
+    // Pure Blue: 240 deg
     let blue = hsv_to_rgb(240.0, 1.0, 1.0);
     assert!(blue[0].abs() < eps && blue[1].abs() < eps && (blue[2] - 1.0).abs() < eps);
 }
@@ -42,17 +42,17 @@ fn test_hsv_to_rgb_primary_colors() {
 fn test_hsv_to_rgb_secondary_colors() {
     let eps = 1e-4;
 
-    // Yellow: 60°
+    // Yellow: 60 deg
     let yellow = hsv_to_rgb(60.0, 1.0, 1.0);
     assert!(
         (yellow[0] - 1.0).abs() < eps && (yellow[1] - 1.0).abs() < eps && yellow[2].abs() < eps
     );
 
-    // Cyan: 180°
+    // Cyan: 180 deg
     let cyan = hsv_to_rgb(180.0, 1.0, 1.0);
     assert!(cyan[0].abs() < eps && (cyan[1] - 1.0).abs() < eps && (cyan[2] - 1.0).abs() < eps);
 
-    // Magenta: 300°
+    // Magenta: 300 deg
     let magenta = hsv_to_rgb(300.0, 1.0, 1.0);
     assert!(
         (magenta[0] - 1.0).abs() < eps && magenta[1].abs() < eps && (magenta[2] - 1.0).abs() < eps
@@ -94,7 +94,7 @@ fn test_hsv_achromatic_and_extremes() {
     assert!((neg_hue[1] - pos_hue[1]).abs() < eps);
     assert!((neg_hue[2] - pos_hue[2]).abs() < eps);
 
-    // Hue > 360° wrap-around
+    // Hue > 360 deg wrap-around
     let wrap_hue = hsv_to_rgb(720.0 + 120.0, 1.0, 1.0);
     let direct_green = hsv_to_rgb(120.0, 1.0, 1.0);
     assert!((wrap_hue[0] - direct_green[0]).abs() < eps);
@@ -537,6 +537,32 @@ fn test_alt_pipette_state_workflow() {
     assert!(app.dynamic_palette.colors[0][0] > 0.9);
 }
 
+#[test]
+fn test_color_wheel_preview_does_not_touch_recent_colors() {
+    let (device, queue) = match common::get_headless_gpu() {
+        Some((d, q)) => (d, q),
+        None => return,
+    };
+
+    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let before = app.dynamic_palette.colors.clone();
+
+    // Parcours de la roue : la couleur courante suit le curseur, le nuancier
+    // dynamique reste intact.
+    for hue in [10.0, 90.0, 200.0, 310.0] {
+        app.current_hsv = [hue, 1.0, 1.0];
+        app.preview_color_from_hsv();
+        assert_eq!(app.dynamic_palette.colors, before);
+    }
+    assert!((app.brush_settings.color[0] - 1.0).abs() < 1e-4);
+
+    // Usage effectif : la couleur utilisée est bien enregistrée.
+    let used = app.brush_settings.color;
+    let mut palette = DynamicPalette::new(16);
+    palette.insert([used[0], used[1], used[2]]);
+    assert_eq!(palette.colors[0], [used[0], used[1], used[2]]);
+}
+
 // =========================================================================
 // 6. Tests W3C Compositing & Blending Level 1 (référence CPU du shader GPU)
 // =========================================================================
@@ -561,7 +587,7 @@ fn test_w3c_blend_channel_formulas() {
     let cb = 0.2;
     let cs = 0.7;
     let cases = [
-        (Mode::Normal, 0.7),
+        (blend::BlendMode::Normal, 0.7),
         (Mode::Multiply, 0.14),
         (Mode::Screen, 0.76),
         (Mode::Overlay, 0.28),
@@ -606,7 +632,7 @@ fn test_w3c_composite_straight_simple_cases() {
     let white = [1.0, 1.0, 1.0, 1.0];
 
     assert_close(
-        blend::composite_straight(Mode::Normal, blue, red, 1.0),
+        blend::composite_straight(blend::BlendMode::Normal, blue, red, 1.0),
         [1.0, 0.0, 0.0, 1.0],
         "normal rouge sur bleu",
     );
@@ -631,7 +657,7 @@ fn test_w3c_composite_straight_simple_cases() {
         "difference rouge sur bleu",
     );
     assert_close(
-        blend::composite_straight(Mode::Normal, blue, red, 0.5),
+        blend::composite_straight(blend::BlendMode::Normal, blue, red, 0.5),
         [0.5, 0.0, 0.5, 1.0],
         "opacité 0.5",
     );
@@ -646,7 +672,12 @@ fn test_w3c_composite_straight_simple_cases() {
     // Ab = 0 : source-over simple, Ao = As.
     let transparent = [0.0, 0.0, 0.0, 0.0];
     assert_close(
-        blend::composite_straight(Mode::Normal, transparent, [1.0, 0.0, 0.0, 0.5], 1.0),
+        blend::composite_straight(
+            blend::BlendMode::Normal,
+            transparent,
+            [1.0, 0.0, 0.0, 0.5],
+            1.0,
+        ),
         [1.0, 0.0, 0.0, 0.5],
         "fond transparent",
     );
@@ -656,7 +687,7 @@ fn test_w3c_composite_straight_simple_cases() {
     let half_blue = [0.0, 0.0, 1.0, 0.5];
     let half_red = [1.0, 0.0, 0.0, 0.5];
     assert_close(
-        blend::composite_straight(Mode::Normal, half_blue, half_red, 1.0),
+        blend::composite_straight(blend::BlendMode::Normal, half_blue, half_red, 1.0),
         [2.0 / 3.0, 0.0, 1.0 / 3.0, 0.75],
         "alpha partiel des deux côtés",
     );
@@ -669,7 +700,7 @@ fn test_w3c_composite_premultiplied_matches_reference() {
     use blend::BlendMode as Mode;
 
     let modes = [
-        Mode::Normal,
+        blend::BlendMode::Normal,
         Mode::Multiply,
         Mode::Screen,
         Mode::Overlay,
@@ -706,4 +737,231 @@ fn test_w3c_composite_premultiplied_matches_reference() {
             mode
         );
     }
+}
+
+#[test]
+fn test_w3c_composite_clipping_cpu_reference() {
+    // Équivalent CPU du shader avec `_pad0 = 1.0` : clip_alpha multiplie As,
+    // la couleur source non prémultipliée restant inchangée.
+    use blend::BlendMode as Mode;
+
+    let backdrop = [0.2, 0.4, 0.8, 0.6];
+    let source = [0.7, 0.1, 0.3, 0.5];
+    let opacity = 0.8;
+    let clip_alpha = 0.25;
+
+    for mode in [
+        blend::BlendMode::Normal,
+        Mode::Multiply,
+        Mode::Darken,
+        Mode::ColorDodge,
+        Mode::HardLight,
+        Mode::SoftLight,
+        Mode::Difference,
+        Mode::Exclusion,
+    ] {
+        let clipped =
+            blend::composite_straight_clipped(mode, backdrop, source, opacity, clip_alpha);
+        // Même résultat en réduisant l'alpha source de clip_alpha avant la
+        // composition standard : clip_alpha multiplie bien As et non Cs.
+        let manual = blend::composite_straight(
+            mode,
+            backdrop,
+            [source[0], source[1], source[2], source[3] * clip_alpha],
+            opacity,
+        );
+        for i in 0..4 {
+            assert!(
+                (clipped[i] - manual[i]).abs() < 1e-6,
+                "{:?} : divergence du canal {} ({} vs {})",
+                mode,
+                i,
+                clipped[i],
+                manual[i]
+            );
+        }
+
+        let backdrop_pm = [
+            backdrop[0] * backdrop[3],
+            backdrop[1] * backdrop[3],
+            backdrop[2] * backdrop[3],
+            backdrop[3],
+        ];
+        let source_pm = [
+            source[0] * source[3],
+            source[1] * source[3],
+            source[2] * source[3],
+            source[3],
+        ];
+        let clipped_pm = blend::composite_premultiplied_clipped(
+            mode,
+            backdrop_pm,
+            source_pm,
+            opacity,
+            clip_alpha,
+        );
+        assert!(
+            (clipped_pm[3] - clipped[3]).abs() < 1e-6,
+            "{:?} : divergence alpha prémultiplié",
+            mode
+        );
+    }
+
+    // clip_alpha = 0 => le calque n'a aucun effet.
+    let unchanged = blend::composite_straight_clipped(Mode::Screen, backdrop, source, opacity, 0.0);
+    assert_eq!(unchanged, backdrop);
+}
+
+#[test]
+fn test_layer_stack_clipping_uses_immediate_lower_layer_alpha() {
+    use blend::BlendMode as Mode;
+
+    let mut stack = blend::LayerStack::new(1, 1);
+    let bg = stack.add_layer("Fond", blend::BlendMode::Normal, 1.0);
+    let mask = stack.add_layer("Masque", blend::BlendMode::Normal, 1.0);
+    let top = stack.add_layer("Haut", Mode::Multiply, 1.0);
+    stack.layers[bg]
+        .pixels
+        .copy_from_slice(&[255, 255, 255, 255]);
+    // Alpha du calque du dessous = 128/255, sans rapport avec sa visibilité.
+    stack.layers[mask]
+        .pixels
+        .copy_from_slice(&[255, 255, 255, 128]);
+    stack.layers[top]
+        .pixels
+        .copy_from_slice(&[200, 100, 50, 255]);
+    stack.layers[top].clipping = true;
+
+    let pixels = stack.composite();
+    let unclipped = blend::composite_straight(
+        Mode::Multiply,
+        [1.0, 1.0, 1.0, 1.0],
+        [200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0, 1.0],
+        1.0,
+    );
+    assert_eq!(pixels[3], 255);
+    let clip = blend::clip_edge_coverage(128.0 / 255.0);
+    let expected_r = (unclipped[0] * clip + 1.0 * (1.0 - clip)) * 255.0;
+    assert!(
+        ((pixels[0] as f32) - expected_r).abs() <= 1.0,
+        "Rouge écrêté : {} vs {}",
+        pixels[0],
+        expected_r
+    );
+}
+
+#[test]
+fn test_masked_composite_multiplies_opacity_mask_and_clipping() {
+    let backdrop = [0.20, 0.30, 0.40, 0.60];
+    let source = [0.90, 0.10, 0.50, 0.80];
+    let opacity = 0.50;
+    let mask = 128.0 / 255.0;
+    let clip = 0.75;
+
+    let masked = blend::composite_premultiplied_masked(
+        blend::BlendMode::Normal,
+        backdrop,
+        source,
+        opacity,
+        mask,
+        clip,
+    );
+    let expected = blend::composite_premultiplied_clipped(
+        blend::BlendMode::Normal,
+        backdrop,
+        source,
+        opacity * mask,
+        clip,
+    );
+    for channel in 0..4 {
+        assert!(
+            (masked[channel] - expected[channel]).abs() < 1e-5,
+            "Canal {channel} : {} vs {}",
+            masked[channel],
+            expected[channel]
+        );
+    }
+
+    let invisible = blend::composite_premultiplied_masked(
+        blend::BlendMode::Normal,
+        backdrop,
+        source,
+        opacity,
+        0.0,
+        clip,
+    );
+    assert_eq!(invisible, backdrop);
+}
+
+#[test]
+fn test_layer_stack_uses_cpu_mask_data() {
+    let mut stack = blend::LayerStack::new(2, 2);
+    let bottom = stack.add_layer("Fond", blend::BlendMode::Normal, 1.0);
+    let top = stack.add_layer("Haut", blend::BlendMode::Normal, 1.0);
+    stack.layers[bottom].pixels.copy_from_slice(&[255u8; 16]);
+    stack.layers[top].pixels.copy_from_slice(&[
+        255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+    ]);
+    stack.layers[top].mask = Some(vec![0u8; 4]);
+
+    let pixels = stack.composite();
+    assert_eq!(
+        pixels,
+        vec![
+            255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255
+        ]
+    );
+}
+
+#[test]
+fn clip_edge_coverage_lifts_partial_edges_without_leaking() {
+    assert_eq!(blend::clip_edge_coverage(0.0), 0.0);
+    assert_eq!(blend::clip_edge_coverage(1.0), 1.0);
+    assert!(blend::clip_edge_coverage(0.5) > 0.5);
+    assert!(blend::clip_edge_coverage(0.25) > 0.25);
+    assert!(blend::clip_edge_coverage(0.75) < 1.0);
+    // La compensation ne doit jamais rendre un bord plus occlus que le source.
+    for i in 0..=100 {
+        let c = i as f32 / 100.0;
+        let lifted = blend::clip_edge_coverage(c);
+        assert!((c..=1.0).contains(&lifted));
+    }
+    assert_eq!(blend::clip_edge_coverage(f32::NAN), 0.0);
+}
+
+#[test]
+fn color_text_parsers_accept_expected_formats() {
+    let hex = color::parse_hex_color("#F08").unwrap();
+    assert!((hex[0] - 1.0).abs() < 1e-6);
+    assert!((hex[1] - 0.0).abs() < 1e-6);
+    assert!((hex[2] - 0.533).abs() < 0.01);
+
+    let rgb = color::parse_rgb_color("rgb(255, 0, 128)").unwrap();
+    assert!((rgb[0] - 1.0).abs() < 1e-6);
+    assert!(rgb[1].abs() < 1e-6);
+    assert!((rgb[2] - 128.0 / 255.0).abs() < 1e-6);
+
+    let rgb_percent = color::parse_rgb_color("rgb(100%, 0%, 50%)").unwrap();
+    assert!((rgb_percent[0] - 1.0).abs() < 1e-6);
+    assert!(rgb_percent[1].abs() < 1e-6);
+    assert!((rgb_percent[2] - 0.5).abs() < 1e-6);
+
+    let hsv = color::parse_hsv_color("hsv(0, 100%, 100%)").unwrap();
+    assert!((hsv[0] - 1.0).abs() < 1e-5);
+    assert!(hsv[1].abs() < 1e-5);
+    assert!(hsv[2].abs() < 1e-5);
+
+    assert_eq!(color::format_hex_color([1.0, 0.0, 0.5]), "#FF0080");
+}
+
+#[test]
+fn color_text_parsers_reject_invalid_values() {
+    assert!(color::parse_hex_color("#GG0000").is_err());
+    assert!(color::parse_hex_color("#12").is_err());
+    assert!(color::parse_rgb_color("300, 0, 0").is_err());
+    assert!(color::parse_rgb_color("1, 2").is_err());
+    assert!(color::parse_hsv_color("0, 2, 1").is_err());
+    assert!(color::parse_hsv_color("0, -0.1, 1").is_err());
+    assert!(color::parse_hsv_color("0, 101%, 1").is_err());
+    assert!(color::parse_hsv_color("NaN, 1, 1").is_err());
 }

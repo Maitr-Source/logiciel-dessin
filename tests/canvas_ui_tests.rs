@@ -13,7 +13,7 @@ use logiciel_dessin::{
 
 mod common;
 
-use app::{CanvasDialogContext, CanvasPreset, CanvasSizeDialogState};
+use app::{CanvasDialogContext, CanvasPreset, CanvasSizeDialogState, InputModifiers};
 use canvas::Canvas;
 use viewport::SelectionOverlayRenderer;
 
@@ -529,4 +529,28 @@ fn test_multi_res_ico_generation() {
 
     // Écrit le fichier app.ico pour s'assurer qu'il est à jour pour la compilation des ressources Windows
     std::fs::write("app.ico", &ico_bytes).expect("Écriture app.ico");
+}
+
+#[test]
+fn test_ctrl_wheel_pan_moves_view_without_changing_zoom() {
+    let Some((device, queue)) = common::get_headless_gpu() else {
+        return;
+    };
+    let mut app = app::DrawingApp::new(device, queue, 128, 128);
+    let zoom = app.zoom;
+    app.handle_pan(1.0, -2.0);
+    assert_eq!(app.pan, [-32.0, 64.0]);
+    assert_eq!(app.zoom, zoom);
+}
+
+#[test]
+fn test_input_modifiers_drive_shape_constraints() {
+    let modifiers = InputModifiers::new(true, true, true);
+    assert!(modifiers.shape().uniform);
+    assert!(modifiers.shape().from_center);
+    assert!(modifiers.ctrl);
+
+    let defaults = InputModifiers::default();
+    assert!(!defaults.shape().uniform);
+    assert!(!defaults.shape().from_center);
 }

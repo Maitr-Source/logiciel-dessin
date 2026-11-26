@@ -10,6 +10,11 @@ struct LayerUniform {
 @group(0) @binding(1) var t_dst: texture_2d<f32>;
 @group(0) @binding(2) var t_src: texture_2d<f32>;
 @group(0) @binding(3) var s_layer: sampler;
+// Alpha du calque immédiatement inférieur, utilisé uniquement si _pad0 = 1.0.
+@group(0) @binding(4) var t_clip: texture_2d<f32>;
+// Masque 8 bits du calque (R8Unorm, 1.0 = neutre). L'absence de masque est
+// représentée par une texture 1x1 blanche.
+@group(0) @binding(5) var t_mask: texture_2d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -123,11 +128,38 @@ fn blend_channel(mode: u32, cb_in: f32, cs_in: f32) -> f32 {
     return clamp(b, 0.0, 1.0);
 }
 
+// Compensation du bord écrêté, strictement identique à
+// `blend::clip_edge_coverage` côté CPU. Sans cela l'alpha anti-aliasé du
+// calque inférieur est appliqué deux fois et assombrit la frange du calque
+// supérieur.
+fn clip_edge_coverage(clip_in: f32) -> f32 {
+    let c = clamp(clip_in, 0.0, 1.0);
+    return 1.0 - (1.0 - c) * (1.0 - c);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let dst_col = textureSample(t_dst, s_layer, in.uv);
     let src_col = textureSample(t_src, s_layer, in.uv);
-    let src_alpha = clamp(src_col.a * u_layer.opacity, 0.0, 1.0);
+    // Écrêtage : multiplier l'alpha source effectif par l'alpha compensé du
+    // backdrop (calque du dessous) quand _pad0 est positionné. La courbe évite
+    // la double atténuation des bords anti-aliasés. Aucun filtre de visibilité
+    // n'est appliqué : c'est le compositeur qui fournit la vue.
+    var clip_alpha = 1.0;
+    if (u_layer._pad0 >= 0.5) {
+        clip_alpha = clip_edge_coverage(textureSample(t_clip, s_layer, in.uv).a);
+    }
+    // Ordre effectif : opacité x masque x écrêtage (produit commutatif).
+    // Le masque n'est échantillonné que lorsqu'il existe (_pad1 = 1).
+    var mask_alpha = 1.0;
+    if (u_layer._pad1 >= 0.5) {
+        mask_alpha = clamp(textureSample(t_mask, s_layer, in.uv).r, 0.0, 1.0);
+    }
+    let src_alpha = clamp(
+        src_col.a * u_layer.opacity * mask_alpha * clip_alpha,
+        0.0,
+        1.0
+    );
     let dst_alpha = clamp(dst_col.a, 0.0, 1.0);
 
     // Un calque totalement transparent ne modifie pas l'accumulateur.

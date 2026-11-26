@@ -103,7 +103,7 @@ pub fn generate_multi_res_ico() -> Vec<u8> {
     ico
 }
 
-/// Génère les octets RGBA8 d'un logo carré de taille `size × size` avec super-échantillonnage 2×2
+/// Génère les octets RGBA8 d'un logo carré de taille `size x size` avec super-échantillonnage 2x2
 pub fn generate_app_logo(size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let ss = 2; // Super-échantillonnage 2x2 pour lissage anti-aliasing parfait

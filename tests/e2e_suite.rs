@@ -596,13 +596,14 @@ fn tier1_r6_agd_magic_header() {
             opacity: 1.0,
             blend_mode: 0,
             pixels: vec![255; 100 * 100 * 4],
+            mask: None,
         }],
     };
 
     let serialized = save_agd(&project).expect("Sérialisation AGD");
     assert_eq!(&serialized[0..4], b"AGD1");
     let version = u32::from_le_bytes(serialized[4..8].try_into().unwrap());
-    assert_eq!(version, 1);
+    assert_eq!(version, project::AGD_VERSION);
 }
 
 #[test]
@@ -619,6 +620,7 @@ fn tier1_r6_agd_zlib_compression() {
             opacity: 1.0,
             blend_mode: 0,
             pixels: raw_pixels,
+            mask: None,
         }],
     };
 
@@ -642,6 +644,7 @@ fn tier1_r6_agd_layer_metadata_preservation() {
                 opacity: 0.85,
                 blend_mode: 1, // Multiply
                 pixels: vec![128; 64 * 64 * 4],
+                mask: None,
             },
             AgdLayer {
                 name: "Couleurs".to_string(),
@@ -649,6 +652,7 @@ fn tier1_r6_agd_layer_metadata_preservation() {
                 opacity: 0.60,
                 blend_mode: 3, // Overlay
                 pixels: vec![200; 64 * 64 * 4],
+                mask: None,
             },
         ],
     };
@@ -1151,6 +1155,7 @@ fn tier2_r6_agd_truncated_stream() {
             opacity: 1.0,
             blend_mode: 0,
             pixels: vec![128; 10 * 10 * 4],
+            mask: None,
         }],
     };
     let mut bytes = save_agd(&project).expect("Sérialisation AGD");
@@ -1394,6 +1399,7 @@ fn tier3_pairwise_r4_r6_multi_layer_blend_modes_agd_roundtrip() {
                 opacity: 1.0,
                 blend_mode: BlendMode::Normal.as_u32(),
                 pixels: vec![255; 32 * 32 * 4],
+                mask: None,
             },
             AgdLayer {
                 name: "Ombres".to_string(),
@@ -1401,6 +1407,7 @@ fn tier3_pairwise_r4_r6_multi_layer_blend_modes_agd_roundtrip() {
                 opacity: 0.75,
                 blend_mode: BlendMode::Multiply.as_u32(),
                 pixels: vec![100; 32 * 32 * 4],
+                mask: None,
             },
             AgdLayer {
                 name: "Lumières".to_string(),
@@ -1408,6 +1415,7 @@ fn tier3_pairwise_r4_r6_multi_layer_blend_modes_agd_roundtrip() {
                 opacity: 0.50,
                 blend_mode: BlendMode::Screen.as_u32(),
                 pixels: vec![180; 32 * 32 * 4],
+                mask: None,
             },
             AgdLayer {
                 name: "Contraste".to_string(),
@@ -1415,6 +1423,7 @@ fn tier3_pairwise_r4_r6_multi_layer_blend_modes_agd_roundtrip() {
                 opacity: 0.90,
                 blend_mode: BlendMode::Overlay.as_u32(),
                 pixels: vec![140; 32 * 32 * 4],
+                mask: None,
             },
         ],
     };
@@ -1587,6 +1596,7 @@ fn tier4_scenario_multi_layer_project_lifecycle() {
                 opacity: l.opacity,
                 blend_mode: l.blend_mode.as_u32(),
                 pixels: l.pixels.clone(),
+                mask: None,
             })
             .collect(),
     };
@@ -1727,10 +1737,211 @@ fn tier4_scenario_full_production_resilience_test() {
                 opacity: l.opacity,
                 blend_mode: l.blend_mode.as_u32(),
                 pixels: l.pixels.clone(),
+                mask: None,
             })
             .collect(),
     };
     let saved = save_agd(&valid_proj).expect("Sérialisation AGD");
     let loaded = load_agd(&saved).expect("Chargement réussi");
     assert_eq!(loaded.layers.len(), 5);
+}
+
+// --- Phase 2a : cohérence CPU / GPU du fusion + écrêtage ---
+
+#[test]
+fn tier2_r4_phase2a_gpu_cpu_blend_and_clipping_match() {
+    let (device, queue) = match pollster::block_on(async {
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            })
+            .await
+            .ok()?;
+        adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .ok()
+    }) {
+        Some(pair) => pair,
+        None => {
+            eprintln!("[SKIP] pas de contexte WGPU headless pour la cohérence CPU/GPU");
+            return;
+        }
+    };
+
+    const W: u32 = 64; // 64 * 4 = 256 : alignement write_texture
+    const H: u32 = 8;
+
+    let mut canvas = canvas::Canvas::new(&device, &queue, W, H);
+    canvas.add_layer(&device, &queue, "Masque".to_string());
+
+    let mut background = vec![255u8; (W * H * 4) as usize];
+    let mut mask = vec![0u8; (W * H * 4) as usize];
+    let mut top = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let at = ((y * W + x) * 4) as usize;
+            mask[at..at + 4].copy_from_slice(&[255, 255, 255, if x < W / 2 { 255 } else { 0 }]);
+            top[at..at + 4].copy_from_slice(&[220, 40, 30, 255]);
+        }
+    }
+
+    let upload = |layer: &layer::Layer, pixels: &[u8], queue: &wgpu::Queue| {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &layer.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(W * 4),
+                rows_per_image: Some(H),
+            },
+            wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+        );
+    };
+    upload(&canvas.layers[0], &background, &queue);
+    upload(&canvas.layers[1], &mask, &queue);
+    upload(&canvas.layers[2], &top, &queue);
+    background.fill(0);
+    mask.fill(0);
+    top.fill(0);
+
+    for mode_id in 0..=12u32 {
+        let mode = BlendMode::from_u32(mode_id);
+        canvas.layers[2].set_blend_mode(&queue, LayerBlendMode::from_u32(mode_id));
+        canvas.layers[2].set_clipping(&queue, true);
+        canvas.composite(&queue, &device);
+        let gpu = canvas
+            .read_texture_pixels(&device, &queue, &canvas.composite_texture)
+            .expect("lecture du composite GPU");
+
+        let mut stack = LayerStack::new(W, H);
+        stack.add_layer("Fond", BlendMode::Normal, 1.0);
+        stack.add_layer("Masque", BlendMode::Normal, 1.0);
+        stack.add_layer("Haut", mode, 1.0);
+        stack.layers[0].pixels = vec![255u8; (W * H * 4) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                let at = ((y * W + x) * 4) as usize;
+                stack.layers[1].pixels[at..at + 4].copy_from_slice(&[
+                    255,
+                    255,
+                    255,
+                    if x < W / 2 { 255 } else { 0 },
+                ]);
+                stack.layers[2].pixels[at..at + 4].copy_from_slice(&[220, 40, 30, 255]);
+            }
+        }
+        stack.layers[2].clipping = true;
+        let cpu = stack.composite();
+
+        for (i, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert!(
+                i % 4 == 3 || (i32::from(*g) - i32::from(*c)).abs() <= 3,
+                "mode {:?}, canal {} : GPU {} vs CPU {}",
+                mode,
+                i,
+                g,
+                c
+            );
+        }
+    }
+}
+
+#[test]
+fn clipped_antialiased_edge_stays_bright_and_matches_cpu() {
+    let Some((device, queue)) = common::get_headless_gpu() else {
+        eprintln!("[SKIP] pas de contexte WGPU headless pour le bord écrêté");
+        return;
+    };
+
+    const W: u32 = 64;
+    const H: u32 = 8;
+    let mut canvas = Canvas::new(device, queue, W, H);
+    canvas.add_layer(device, queue, "Bord antialiased".to_string());
+
+    let mut lower = vec![0u8; (W * H * 4) as usize];
+    let mut top = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let at = ((y * W + x) * 4) as usize;
+            lower[at..at + 4].copy_from_slice(&[255, 255, 255, 128]);
+            top[at..at + 4].copy_from_slice(&[220, 40, 30, 255]);
+        }
+    }
+
+    let upload = |layer: &layer::Layer, pixels: &[u8]| {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &layer.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(W * 4),
+                rows_per_image: Some(H),
+            },
+            wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+        );
+    };
+    upload(&canvas.layers[1], &lower);
+    upload(&canvas.layers[2], &top);
+    canvas.layers[2].set_clipping(queue, true);
+    canvas.composite(queue, device);
+
+    let gpu = canvas
+        .read_texture_pixels(device, queue, &canvas.composite_texture)
+        .expect("lecture du composite GPU");
+
+    let mut stack = LayerStack::new(W, H);
+    stack.add_layer("Fond", BlendMode::Normal, 1.0);
+    stack.add_layer("Bord antialiased", BlendMode::Normal, 1.0);
+    stack.add_layer("Haut", BlendMode::Normal, 1.0);
+    stack.layers[0].pixels.fill(255);
+    stack.layers[1].pixels = lower;
+    stack.layers[2].pixels = top;
+    stack.layers[2].clipping = true;
+    let cpu = stack.composite();
+
+    // Sans compensation, le vert du bord montait à ~147 et le Rouge restait
+    // dilué par le fond blanc. Avec la courbe, le bord reste bien rouge (~93).
+    const EXPECTED_GREEN: u8 = 93;
+    for i in 0..(W * H) as usize {
+        let at = i * 4;
+        assert!(
+            (i32::from(gpu[at + 1]) - i32::from(EXPECTED_GREEN)).abs() <= 4,
+            "bord GPU mal compensé : vert {} au lieu de {}",
+            gpu[at + 1],
+            EXPECTED_GREEN
+        );
+        for channel in 0..3 {
+            assert!(
+                (i32::from(gpu[at + channel]) - i32::from(cpu[at + channel])).abs() <= 3,
+                "pixel {}, canal {} : GPU {} vs CPU {}",
+                i,
+                channel,
+                gpu[at + channel],
+                cpu[at + channel]
+            );
+        }
+    }
 }

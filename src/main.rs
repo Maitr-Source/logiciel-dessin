@@ -6,9 +6,11 @@ use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
+#[cfg(windows)]
+use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use winit::window::{Window, WindowId};
 
-use logiciel_dessin::app::DrawingApp;
+use logiciel_dessin::app::{DrawingApp, InputModifiers, PerfPhases};
 use logiciel_dessin::viewport::{SelectionOverlayRenderer, ViewportRenderer};
 
 struct WgpuContext {
@@ -29,6 +31,7 @@ struct App {
     egui_renderer: Option<egui_wgpu::Renderer>,
 
     cursor_pos: [f32; 2],
+    modifiers: winit::keyboard::ModifiersState,
     is_left_pressed: bool,
     current_pressure: f32,
     is_touch_active: bool,
@@ -50,6 +53,7 @@ impl App {
             egui_state: None,
             egui_renderer: None,
             cursor_pos: [0.0, 0.0],
+            modifiers: winit::keyboard::ModifiersState::empty(),
             is_left_pressed: false,
             current_pressure: 1.0,
             is_touch_active: false,
@@ -71,6 +75,15 @@ impl ApplicationHandler for App {
         let logo_bytes = logiciel_dessin::logo::generate_app_logo(32);
         let window_icon = winit::window::Icon::from_rgba(logo_bytes, 32, 32).ok();
 
+        // Winit n'applique l'icône qu'à ICON_SMALL (barre de titre). La
+        // barre des tâches Windows lit ICON_BIG : il faut donc fournir la
+        // même image via l'extension Windows, sinon elle affiche l'icône
+        // générique du processus.
+        #[cfg(windows)]
+        let taskbar_bytes = logiciel_dessin::logo::generate_app_logo(64);
+        #[cfg(windows)]
+        let taskbar_icon = winit::window::Icon::from_rgba(taskbar_bytes, 64, 64).ok();
+
         let mut win_attr = Window::default_attributes()
             .with_title("Atelier Dessin Rust - Studio Réactif")
             .with_inner_size(PhysicalSize::new(1280, 800));
@@ -78,10 +91,15 @@ impl ApplicationHandler for App {
         if let Some(ref icon) = window_icon {
             win_attr = win_attr.with_window_icon(Some(icon.clone()));
         }
+        #[cfg(windows)]
+        if let Some(ref icon) = taskbar_icon {
+            win_attr = win_attr.with_taskbar_icon(Some(icon.clone()));
+        }
 
         let window = Arc::new(match event_loop.create_window(win_attr) {
             Ok(window) => window,
             Err(err) => {
+                logiciel_dessin::error_log::log_error("Creation de la fenetre", &err);
                 eprintln!("Impossible de créer la fenêtre : {}", err);
                 event_loop.exit();
                 return;
@@ -90,11 +108,16 @@ impl ApplicationHandler for App {
         if let Some(ref icon) = window_icon {
             window.set_window_icon(Some(icon.clone()));
         }
+        #[cfg(windows)]
+        if let Some(ref icon) = taskbar_icon {
+            window.set_taskbar_icon(Some(icon.clone()));
+        }
 
         let instance = wgpu::Instance::default();
         let surface = match instance.create_surface(window.clone()) {
             Ok(surface) => surface,
             Err(err) => {
+                logiciel_dessin::error_log::log_error("Creation de la surface GPU", &err);
                 eprintln!("Impossible de créer la surface GPU : {}", err);
                 event_loop.exit();
                 return;
@@ -110,6 +133,7 @@ impl ApplicationHandler for App {
             })) {
                 Ok(adapter) => adapter,
                 Err(err) => {
+                    logiciel_dessin::error_log::log_error("Adaptateur GPU", &err);
                     eprintln!(
                         "Impossible de trouver un adaptateur GPU compatible : {}",
                         err
@@ -130,6 +154,10 @@ impl ApplicationHandler for App {
             })) {
                 Ok(device) => device,
                 Err(err) => {
+                    logiciel_dessin::error_log::log_error(
+                        "Initialisation du peripherique GPU",
+                        &err,
+                    );
                     eprintln!("Échec d'initialisation du périphérique GPU : {}", err);
                     event_loop.exit();
                     return;
@@ -149,12 +177,26 @@ impl ApplicationHandler for App {
         let mut surface_config = match surface.get_default_config(&adapter, width, height) {
             Some(config) => config,
             None => {
+                logiciel_dessin::error_log::log(
+                    "ERREUR",
+                    "Configuration de la surface : aucun format disponible",
+                );
                 eprintln!("Impossible de configurer la surface : aucun format disponible");
                 event_loop.exit();
                 return;
             }
         };
-        surface_config.present_mode = wgpu::PresentMode::AutoVsync;
+        // `AutoVsync` choose Fifo/FifoRelaxed : `get_current_texture()` peut
+        // attendre une place dans une file de 3 images, ce qui ajoute une
+        // latence perceptible au tracé. Mailbox (DX12/Vulkan) garde une seule
+        // image en attente, sans déchirure ni blocage ; on retombe sur le
+        // mode auto si le pilote ne le propose pas.
+        let present_modes = surface.get_capabilities(&adapter).present_modes;
+        surface_config.present_mode = if present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
         surface.configure(&device, &surface_config);
 
         let viewport_renderer = ViewportRenderer::new(&device, surface_config.format);
@@ -257,6 +299,17 @@ impl ApplicationHandler for App {
                     wgpu_ctx.window.request_redraw();
                 }
 
+                if app_state.brush_popup_open {
+                    // Le volet flottant suit le curseur sans lancer de tracé.
+                    app_state.update_cursor_hover(
+                        self.cursor_pos,
+                        screen_size,
+                        &wgpu_ctx.device,
+                        &wgpu_ctx.queue,
+                    );
+                    wgpu_ctx.window.request_redraw();
+                }
+
                 if self.is_left_pressed || app_state.is_panning {
                     app_state.handle_pointer_move(
                         self.cursor_pos,
@@ -265,6 +318,14 @@ impl ApplicationHandler for App {
                     );
                     wgpu_ctx.window.request_redraw();
                 }
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+                app_state.set_modifiers(InputModifiers::new(
+                    self.modifiers.shift_key(),
+                    self.modifiers.alt_key(),
+                    self.modifiers.control_key(),
+                ));
             }
             WindowEvent::KeyboardInput { event, .. }
                 if !app_state.are_shortcuts_blocked(&self.egui_ctx) =>
@@ -315,14 +376,22 @@ impl ApplicationHandler for App {
                                     &wgpu_ctx.queue,
                                 );
                                 wgpu_ctx.window.request_redraw();
+                            } else if button == MouseButton::Right {
+                                // Clic droit : bascule du volet Taille/Type de pinceau.
+                                app_state.toggle_brush_popup();
+                                wgpu_ctx.window.request_redraw();
                             }
                         }
                     }
                     ElementState::Released => {
-                        if button == MouseButton::Left {
-                            self.is_left_pressed = false;
+                        // Le relâchement droit ne cloture jamais un tracé et ne ferme
+                        // pas le volet : la bascule se fait au prochain clic droit.
+                        if button != MouseButton::Right {
+                            if button == MouseButton::Left {
+                                self.is_left_pressed = false;
+                            }
+                            app_state.handle_pointer_up(&wgpu_ctx.queue, &wgpu_ctx.device);
                         }
-                        app_state.handle_pointer_up(&wgpu_ctx.queue, &wgpu_ctx.device);
                         wgpu_ctx.window.request_redraw();
                     }
                 }
@@ -373,18 +442,31 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } if !is_over_egui => {
-                let y_delta = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
-                    winit::event::MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
+                let (dx, dy) = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(x, y) => (x, y),
+                    winit::event::MouseScrollDelta::PixelDelta(p) => {
+                        (p.x as f32 / 40.0, p.y as f32 / 40.0)
+                    }
                 };
-                app_state.handle_zoom(y_delta, self.cursor_pos, screen_size);
+                if self.modifiers.control_key() {
+                    app_state.handle_pan(dx, dy);
+                } else {
+                    app_state.handle_zoom(dy, self.cursor_pos, screen_size);
+                }
                 wgpu_ctx.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                let frame_start = std::time::Instant::now();
+                let mut dabs_this_frame = 0usize;
+
                 if !self.device_lost_reported
                     && let Some(Ok((reason, _message))) =
                         self.device_lost_rx.as_ref().map(|rx| rx.try_recv())
                 {
+                    logiciel_dessin::error_log::log(
+                        "ERREUR",
+                        &format!("Peripherique GPU perdu : {:?}", reason),
+                    );
                     app_state.report_device_lost(reason);
                     self.device_lost_reported = true;
                     wgpu_ctx.window.request_redraw();
@@ -394,8 +476,12 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                let mut phases = PerfPhases::default();
+                let mut mark = std::time::Instant::now();
+
                 // 1. Soumettre tous les dabs accumulés en une SEULE passe GPU fluide
                 if !app_state.pending_dabs.is_empty() {
+                    dabs_this_frame = app_state.pending_dabs.len();
                     let is_erase = app_state.pending_erase;
                     app_state.canvas.draw_dabs(
                         &wgpu_ctx.queue,
@@ -405,6 +491,8 @@ impl ApplicationHandler for App {
                     );
                     app_state.pending_dabs.clear();
                 }
+                phases.dabs_ms = mark.elapsed().as_secs_f32() * 1000.0;
+                mark = std::time::Instant::now();
 
                 // 2. Composition unique par trame
                 if app_state.canvas.needs_composite {
@@ -412,6 +500,14 @@ impl ApplicationHandler for App {
                         .canvas
                         .composite(&wgpu_ctx.queue, &wgpu_ctx.device);
                 }
+                phases.composite_ms = mark.elapsed().as_secs_f32() * 1000.0;
+                mark = std::time::Instant::now();
+
+                // 2.5 Autosave : une couche lue par frame, écriture atomique à la fin.
+                // Le sondage GPU est non bloquant et ne retarde pas le rendu.
+                app_state.tick_autosave(&wgpu_ctx.device, &wgpu_ctx.queue);
+                phases.autosave_ms = mark.elapsed().as_secs_f32() * 1000.0;
+                mark = std::time::Instant::now();
 
                 let surface_texture = match wgpu_ctx.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex)
@@ -487,9 +583,11 @@ impl ApplicationHandler for App {
 
                 // 4. Rendu de l'UI egui
                 let raw_input = egui_state.take_egui_input(&wgpu_ctx.window);
+                let ui_start = std::time::Instant::now();
                 let mut egui_output = self.egui_ctx.run_ui(raw_input, |ui| {
                     app_state.render_ui(ui, &wgpu_ctx.device, &wgpu_ctx.queue);
                 });
+                phases.ui_ms = ui_start.elapsed().as_secs_f32() * 1000.0;
 
                 egui_state.handle_platform_output(&wgpu_ctx.window, egui_output.platform_output);
 
@@ -554,8 +652,25 @@ impl ApplicationHandler for App {
                 }
                 egui_output.textures_delta.clear();
 
+                phases.render_ms = mark.elapsed().as_secs_f32() * 1000.0;
+                mark = std::time::Instant::now();
+
                 wgpu_ctx.queue.submit(std::iter::once(encoder.finish()));
                 wgpu_ctx.queue.present(surface_texture);
+                phases.present_ms = mark.elapsed().as_secs_f32() * 1000.0;
+
+                // Métriques après rendu : frame complète et poll GPU non bloquant.
+                let poll_start = std::time::Instant::now();
+                let _ = wgpu_ctx.device.poll(wgpu::PollType::Poll);
+                let gpu_poll_ms = poll_start.elapsed().as_secs_f32() * 1000.0;
+                phases.poll_ms = gpu_poll_ms;
+                let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+                app_state.perf.record_frame_with_phases(
+                    frame_ms,
+                    gpu_poll_ms,
+                    dabs_this_frame,
+                    phases,
+                );
 
                 if app_state.loupe_pending_coord.is_some()
                     && self.last_animated_redraw.elapsed() >= std::time::Duration::from_millis(33)
@@ -580,9 +695,11 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    logiciel_dessin::error_log::install();
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
         Err(err) => {
+            logiciel_dessin::error_log::log_error("Creation de l'EventLoop", &err);
             eprintln!("Échec de création de l'EventLoop : {}", err);
             return;
         }
@@ -591,6 +708,8 @@ fn main() {
 
     let mut app = App::new();
     if let Err(err) = event_loop.run_app(&mut app) {
+        logiciel_dessin::error_log::log_error("Boucle principale", &err);
         eprintln!("Erreur dans la boucle principale : {}", err);
     }
+    logiciel_dessin::error_log::log("INFO", "arret normal");
 }

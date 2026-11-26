@@ -151,6 +151,208 @@ pub struct DabInstance {
     pub _pad: [u32; 3],     // 12 octets - Offset 52 (Padding à 64 octets)
 }
 
+/// Modes de symétrie appliqués au moment de l'émission des dabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SymmetryMode {
+    #[default]
+    None,
+    Horizontal,
+    Vertical,
+    Quad,
+    Radial2,
+    Radial4,
+    Radial8,
+}
+
+impl SymmetryMode {
+    /// Toutes les variantes, dans l'ordre de défilement de la touche `S`.
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Horizontal,
+        Self::Vertical,
+        Self::Quad,
+        Self::Radial2,
+        Self::Radial4,
+        Self::Radial8,
+    ];
+
+    pub fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "Aucune",
+            Self::Horizontal => "Horizontal",
+            Self::Vertical => "Vertical",
+            Self::Quad => "Quadruple",
+            Self::Radial2 => "Radial 2",
+            Self::Radial4 => "Radial 4",
+            Self::Radial8 => "Radial 8",
+        }
+    }
+
+    /// Segments de guide a superposer sur la toile, en coordonnees canvas.
+    /// Les axes passes par le centre representent exactement les invariances
+    /// utilisees par [`transform_dab`]. Les segments sont bornes a la toile.
+    pub fn guide_segments(self, width: u32, height: u32) -> Vec<([f32; 2], [f32; 2])> {
+        if self == Self::None {
+            return Vec::new();
+        }
+        let cx = width as f32 * 0.5;
+        let cy = height as f32 * 0.5;
+        let mut segments = Vec::new();
+        let vertical_axes = matches!(
+            self,
+            Self::Vertical | Self::Quad | Self::Radial4 | Self::Radial8
+        );
+        let horizontal_axes = matches!(
+            self,
+            Self::Horizontal | Self::Quad | Self::Radial2 | Self::Radial4 | Self::Radial8
+        );
+        if horizontal_axes {
+            segments.push(([0.0, cy], [width as f32, cy]));
+        }
+        if vertical_axes {
+            segments.push(([cx, 0.0], [cx, height as f32]));
+        }
+        if self == Self::Radial8 {
+            let radius = cx.min(cy);
+            for offset in [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
+                let dx = radius * offset.cos();
+                let dy = radius * offset.sin();
+                segments.push(([cx - dx, cy - dy], [cx + dx, cy + dy]));
+            }
+        }
+        segments
+    }
+
+    /// Nombre de dabs émis pour un dab source (le mode `None` émet l'original).
+    pub fn count(self) -> usize {
+        match self {
+            Self::None => 1,
+            Self::Horizontal | Self::Vertical | Self::Radial2 => 2,
+            Self::Quad | Self::Radial4 => 4,
+            Self::Radial8 => 8,
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|mode| mode.name().eq_ignore_ascii_case(name))
+            .copied()
+            .or_else(|| match name.trim().to_ascii_lowercase().as_str() {
+                "none" | "off" => Some(Self::None),
+                "h" => Some(Self::Horizontal),
+                "v" => Some(Self::Vertical),
+                "quad" => Some(Self::Quad),
+                "r2" => Some(Self::Radial2),
+                "r4" => Some(Self::Radial4),
+                "r8" => Some(Self::Radial8),
+                _ => None,
+            })
+    }
+}
+
+/// Réglage de symétrie conservé dans `DrawingApp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SymmetrySettings {
+    pub mode: SymmetryMode,
+}
+
+impl SymmetrySettings {
+    pub fn cycle(&mut self) -> SymmetryMode {
+        self.mode = self.mode.next();
+        self.mode
+    }
+}
+
+/// Applique une symétrie à un dab source. L'index 0 est toujours le dab
+/// original : les positions, angles et inclinaisons sont transformés ensemble.
+pub fn transform_dab(
+    dab: DabInstance,
+    mode: SymmetryMode,
+    index: usize,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> DabInstance {
+    if index == 0 || mode == SymmetryMode::None {
+        return dab;
+    }
+
+    let cx = canvas_width as f32 * 0.5;
+    let cy = canvas_height as f32 * 0.5;
+    let mut out = dab;
+
+    match mode {
+        SymmetryMode::None => {}
+        SymmetryMode::Horizontal => {
+            out.position[1] = canvas_height as f32 - dab.position[1];
+            out.angle = -dab.angle;
+            out.tilt = [dab.tilt[0], -dab.tilt[1]];
+        }
+        SymmetryMode::Vertical => {
+            out.position[0] = canvas_width as f32 - dab.position[0];
+            out.angle = std::f32::consts::PI - dab.angle;
+            out.tilt = [-dab.tilt[0], dab.tilt[1]];
+        }
+        SymmetryMode::Quad => {
+            let mirror_h = index & 1 != 0;
+            let mirror_v = index & 2 != 0;
+            if mirror_h {
+                out.position[0] = canvas_width as f32 - dab.position[0];
+                out.angle = std::f32::consts::PI - out.angle;
+                out.tilt[0] = -out.tilt[0];
+            }
+            if mirror_v {
+                out.position[1] = canvas_height as f32 - dab.position[1];
+                out.angle = -out.angle;
+                out.tilt[1] = -out.tilt[1];
+            }
+        }
+        SymmetryMode::Radial2 | SymmetryMode::Radial4 | SymmetryMode::Radial8 => {
+            let steps = mode.count();
+            let theta = -2.0 * std::f32::consts::PI * (index as f32 / steps as f32);
+            let cos_t = theta.cos();
+            let sin_t = theta.sin();
+            let dx = dab.position[0] - cx;
+            let dy = dab.position[1] - cy;
+            out.position = [cx + dx * cos_t - dy * sin_t, cy + dx * sin_t + dy * cos_t];
+            out.angle = dab.angle + theta;
+            out.tilt = rotate_2d(dab.tilt, theta);
+        }
+    }
+
+    out
+}
+
+/// Étend une liste de dabs avec toutes les variantes de symétrie demandées.
+pub fn expand_symmetry(
+    dabs: &[DabInstance],
+    mode: SymmetryMode,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Vec<DabInstance> {
+    if mode == SymmetryMode::None {
+        return dabs.to_vec();
+    }
+    let mut out = Vec::with_capacity(dabs.len() * mode.count());
+    for dab in dabs {
+        for index in 0..mode.count() {
+            out.push(transform_dab(
+                *dab,
+                mode,
+                index,
+                canvas_width,
+                canvas_height,
+            ));
+        }
+    }
+    out
+}
+
 /// Angle tangent d'une trajectoire : `atan2(dy, dx)`, avec conservation de
 /// l'angle précédent lorsque le déplacement est nul (évite les sauts brutaux).
 pub fn compute_tangent_angle(dx: f32, dy: f32, prev_angle: f32) -> f32 {
@@ -408,11 +610,15 @@ impl StrokeInterpolator {
         let p1_pt = self.points[n - 2];
         let p2_pt = self.points[n - 1];
 
-        let mut dabs = Vec::new();
-        let step = (settings.size * settings.spacing).max(1.0);
+        let mut dabs = Vec::with_capacity(16);
 
-        // Sous-division fine du segment cubique pour un échantillonnage régulier
-        let num_steps = ((chord_dist * 2.0).ceil() as usize).clamp(32, 256);
+        // Sous-division du segment cubique : il suffit de descendre sous la
+        // distance entre dabs (`step`) pour un espacement régulier. L'ancien
+        // minimum de 32 évaluations gaspillait ~31 calculs de spline par
+        // événement souris pour un déplacement d'un pixel.
+        let step = (settings.size * settings.spacing).max(1.0);
+        let num_steps = ((chord_dist / step) * 2.0).ceil() as usize;
+        let num_steps = num_steps.clamp(4, 256);
         let mut prev_pos = p1;
         let mut prev_t = 0.0;
 

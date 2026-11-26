@@ -3,7 +3,7 @@
 
 #![allow(dead_code, unused_imports)]
 
-use logiciel_dessin::{brush, canvas, layer, project, selection, transform};
+use logiciel_dessin::{blend, brush, canvas, layer, project, selection, transform};
 
 use brush::DabInstance;
 use canvas::{DirtyRect, UndoAction};
@@ -53,9 +53,21 @@ fn test_blend_mode_enum_values_and_representations() {
     assert_eq!(BlendMode::Screen as u32, 2);
     assert_eq!(BlendMode::Overlay as u32, 3);
     assert_eq!(BlendMode::Add as u32, 4);
+    assert_eq!(BlendMode::Darken as u32, 5);
+    assert_eq!(BlendMode::Lighten as u32, 6);
+    assert_eq!(BlendMode::ColorDodge as u32, 7);
+    assert_eq!(BlendMode::ColorBurn as u32, 8);
+    assert_eq!(BlendMode::HardLight as u32, 9);
+    assert_eq!(BlendMode::SoftLight as u32, 10);
+    assert_eq!(BlendMode::Difference as u32, 11);
+    assert_eq!(BlendMode::Exclusion as u32, 12);
 
     assert_eq!(BlendMode::default(), BlendMode::Normal);
-    assert_eq!(BlendMode::ALL.len(), 5);
+    assert_eq!(BlendMode::ALL.len(), 13);
+    for (i, mode) in BlendMode::ALL.iter().enumerate() {
+        assert_eq!(*mode as u32, i as u32);
+        assert_eq!(*mode as u32, blend::BlendMode::from_u32(i as u32).as_u32());
+    }
 
     assert_eq!(BlendMode::Normal.as_str(), "Normal");
     assert_eq!(BlendMode::Multiply.as_str(), "Produit (Multiply)");
@@ -68,6 +80,14 @@ fn test_blend_mode_enum_values_and_representations() {
     assert_eq!(BlendMode::from_u32(2), BlendMode::Screen);
     assert_eq!(BlendMode::from_u32(3), BlendMode::Overlay);
     assert_eq!(BlendMode::from_u32(4), BlendMode::Add);
+    assert_eq!(BlendMode::from_u32(5), BlendMode::Darken);
+    assert_eq!(BlendMode::from_u32(6), BlendMode::Lighten);
+    assert_eq!(BlendMode::from_u32(7), BlendMode::ColorDodge);
+    assert_eq!(BlendMode::from_u32(8), BlendMode::ColorBurn);
+    assert_eq!(BlendMode::from_u32(9), BlendMode::HardLight);
+    assert_eq!(BlendMode::from_u32(10), BlendMode::SoftLight);
+    assert_eq!(BlendMode::from_u32(11), BlendMode::Difference);
+    assert_eq!(BlendMode::from_u32(12), BlendMode::Exclusion);
     assert_eq!(BlendMode::from_u32(99), BlendMode::Normal); // fallback
 
     assert_eq!(format!("{}", BlendMode::Normal), "Normal");
@@ -78,21 +98,9 @@ fn test_blend_mode_enum_values_and_representations() {
 // =========================================================================
 
 fn blend_channel_reference(mode: BlendMode, dst: f32, src: f32) -> f32 {
-    let d = dst.clamp(0.0, 1.0);
-    let s = src.clamp(0.0, 1.0);
-    match mode {
-        BlendMode::Normal => s,
-        BlendMode::Multiply => d * s,
-        BlendMode::Screen => 1.0 - (1.0 - d) * (1.0 - s),
-        BlendMode::Overlay => {
-            if d < 0.5 {
-                2.0 * d * s
-            } else {
-                1.0 - 2.0 * (1.0 - d) * (1.0 - s)
-            }
-        }
-        BlendMode::Add => (d + s).min(1.0),
-    }
+    // Les 13 discriminants sont alignés : la référence CPU est partagée avec
+    // le shader et le moteur, sans dupliquer les formules dans les tests.
+    blend::blend_channel(blend::BlendMode::from_u32(mode as u32), dst, src)
 }
 
 fn composite_channel_reference(mode: BlendMode, dst: f32, src: f32, opacity: f32) -> f32 {
@@ -1126,4 +1134,145 @@ fn test_gpu_canvas_undo_redo_if_supported() {
     // Redo BlendMode -> remet Multiply
     assert!(canvas.redo(&device, &queue));
     assert_eq!(canvas.layers[2].blend_mode, BlendMode::Multiply);
+}
+
+#[test]
+fn test_undo_redo_layer_clipping_symmetry() {
+    let (device, queue) = match pollster::block_on(async {
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            })
+            .await
+            .ok()?;
+        adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .ok()
+    }) {
+        Some(pair) => pair,
+        None => {
+            eprintln!("[SKIP] pas de contexte WGPU headless pour l'annulation d'écrêtage");
+            return;
+        }
+    };
+
+    let mut canvas = canvas::Canvas::new(&device, &queue, 64, 64);
+    assert!(!canvas.layers[1].clipping);
+
+    canvas.set_layer_clipping(&queue, 1, true);
+    canvas.push_undo_action(UndoAction::LayerClippingChanged {
+        layer_idx: 1,
+        old_clipping: false,
+        new_clipping: true,
+    });
+    assert!(canvas.layers[1].clipping);
+
+    assert!(canvas.undo(&device, &queue));
+    assert!(!canvas.layers[1].clipping);
+
+    assert!(canvas.redo(&device, &queue));
+    assert!(canvas.layers[1].clipping);
+}
+
+#[test]
+fn test_mask_dirty_rect_extract_and_restore() {
+    let width = 4u32;
+    let height = 3u32;
+    let mut mask: Vec<u8> = (0..(width * height) as u8).collect();
+    let original = mask.clone();
+    let rect = DirtyRect::new(1, 1, 2, 2);
+    let snapshot = rect.extract_mask_subtexture(&mask, width, height);
+    assert_eq!(snapshot, vec![5, 6, 9, 10]);
+
+    for value in mask.iter_mut() {
+        *value = 0;
+    }
+    rect.restore_mask_subtexture(&mut mask, width, height, &snapshot);
+    let stride = width as usize;
+    assert_eq!(mask[stride + 1], original[stride + 1]);
+    assert_eq!(mask[stride + 2], original[stride + 2]);
+    assert_eq!(mask[2 * stride + 1], original[2 * stride + 1]);
+    assert_eq!(mask[2 * stride + 2], original[2 * stride + 2]);
+}
+
+#[test]
+fn test_gpu_mask_stroke_undo_redo_if_supported() {
+    let Some((device, queue)) = pollster::block_on(async {
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            })
+            .await
+            .ok()?;
+        adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .ok()
+    }) else {
+        eprintln!("Aucun adaptateur WGPU disponible en environnement CI, test GPU passé");
+        return;
+    };
+
+    let mut canvas = canvas::Canvas::new(&device, &queue, 64, 64);
+    assert!(canvas.set_mask_editing(&device, &queue, 1, true));
+    let neutral = vec![255u8; 64 * 64];
+    assert_eq!(canvas.layer_mask(1), Some(neutral.as_slice()));
+
+    let dab = DabInstance {
+        position: [32.0, 32.0],
+        radius: 8.0,
+        hardness: 1.0,
+        color: [0.0, 0.0, 0.0, 1.0],
+        angle: 0.0,
+        brush_type: 0,
+        tilt: [0.0, 0.0],
+        erase: 0,
+        _pad: [0, 0, 0],
+    };
+    canvas.draw_dabs(&queue, &device, &[dab], false);
+    canvas.commit_stroke(&queue, &device);
+
+    let painted = canvas
+        .layer_mask(1)
+        .expect("masque après peinture")
+        .to_vec();
+    assert!(
+        painted.iter().any(|&v| v < 255),
+        "le masque doit être modifié"
+    );
+    assert_eq!(canvas.undo_stack.len(), 1);
+
+    assert!(canvas.undo(&device, &queue));
+    assert_eq!(canvas.layer_mask(1), Some(neutral.as_slice()));
+
+    assert!(canvas.redo(&device, &queue));
+    assert_eq!(canvas.layer_mask(1), Some(painted.as_slice()));
+
+    // La gomme restaure l'opacité du masque (255), elle ne le vide pas.
+    let eraser = DabInstance {
+        position: [32.0, 32.0],
+        radius: 8.0,
+        hardness: 1.0,
+        color: [1.0, 1.0, 1.0, 1.0],
+        angle: 0.0,
+        brush_type: 0,
+        tilt: [0.0, 0.0],
+        erase: 1,
+        _pad: [0, 0, 0],
+    };
+    canvas.draw_dabs(&queue, &device, &[eraser], true);
+    let erased = canvas.layer_mask(1).expect("masque après gomme").to_vec();
+    assert_eq!(erased[32 * 64 + 32], 255);
+    assert_eq!(canvas.undo_stack.len(), 2);
+    assert!(canvas.undo(&device, &queue));
+    assert_eq!(canvas.layer_mask(1), Some(painted.as_slice()));
 }
