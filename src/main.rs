@@ -11,7 +11,8 @@ use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use winit::window::{Window, WindowId};
 
 use logiciel_dessin::app::{
-    DrawingApp, InputModifiers, PerfPhases, clear_keyboard_focus, should_consume_tab,
+    DrawingApp, InputModifiers, PerfPhases, clear_keyboard_focus, should_activate_loupe,
+    should_consume_tab,
 };
 use logiciel_dessin::viewport::{SelectionOverlayRenderer, ViewportRenderer};
 
@@ -282,6 +283,7 @@ impl ApplicationHandler for App {
 
         let is_over_egui =
             self.egui_ctx.is_pointer_over_egui() || self.egui_ctx.egui_wants_pointer_input();
+        let pointer_over_canvas = app_state.is_pointer_over_canvas(self.cursor_pos, ppp);
 
         let screen_size = [
             wgpu_ctx.surface_config.width as f32,
@@ -315,7 +317,9 @@ impl ApplicationHandler for App {
                     return;
                 }
 
-                if app_state.is_alt_pressed {
+                if app_state.is_alt_pressed
+                    && app_state.is_pointer_over_canvas(self.cursor_pos, ppp)
+                {
                     app_state.update_cursor_hover(
                         self.cursor_pos,
                         screen_size,
@@ -342,10 +346,16 @@ impl ApplicationHandler for App {
                     self.modifiers.control_key(),
                 ));
             }
-            WindowEvent::KeyboardInput { event, .. } if !shortcuts_blocked => {
+            WindowEvent::KeyboardInput { event, .. } => {
                 if let Key::Named(NamedKey::Alt) = event.logical_key.as_ref() {
                     let pressed = event.state == ElementState::Pressed;
-                    if app_state.is_alt_pressed != pressed {
+                    let activate = should_activate_loupe(
+                        pressed,
+                        pointer_over_canvas,
+                        is_over_egui,
+                        shortcuts_blocked,
+                    );
+                    if activate || (!pressed && app_state.is_alt_pressed) {
                         app_state.set_alt_pressed(pressed, &wgpu_ctx.device, &wgpu_ctx.queue);
                         wgpu_ctx.window.request_redraw();
                     }

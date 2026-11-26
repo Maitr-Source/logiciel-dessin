@@ -132,6 +132,17 @@ pub const fn should_consume_tab(pressed: bool, repeat: bool, shortcuts_blocked: 
     pressed && !repeat && !shortcuts_blocked
 }
 
+/// La loupe pipette n'est active que sur le canevas. Les raccourcis Alt+clic
+/// du panneau Calques restent disponibles hors de cette zone.
+pub const fn should_activate_loupe(
+    pressed: bool,
+    pointer_over_canvas: bool,
+    over_egui: bool,
+    shortcuts_blocked: bool,
+) -> bool {
+    pressed && pointer_over_canvas && !over_egui && !shortcuts_blocked
+}
+
 /// Retire le focus clavier egui pour qu'un Tab suivant ne sélectionne pas un
 /// bouton du dock latéral.
 pub fn clear_keyboard_focus(ctx: &egui::Context) {
@@ -1421,13 +1432,28 @@ impl DrawingApp {
     }
 
     fn flatten_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        while self.canvas.layers.len() > 1 {
-            let idx = self.canvas.layers.len() - 1;
-            if !self.canvas.merge_layer_down(device, queue, idx) {
-                break;
-            }
+        if self.canvas.flatten_layers(device, queue) {
+            self.status_message = Some((
+                "Calques aplatis (une seule etape d'annulation).".to_string(),
+                Instant::now(),
+            ));
         }
-        self.status_message = Some(("Calques aplatis.".to_string(), Instant::now()));
+    }
+
+    /// Bascule l'ecretrage d'un calque avec une seule entree d'historique.
+    fn toggle_layer_clipping(&mut self, queue: &wgpu::Queue, idx: usize) {
+        let Some(layer) = self.canvas.layers.get_mut(idx) else {
+            return;
+        };
+        let old_clipping = layer.clipping;
+        layer.set_clipping(queue, !old_clipping);
+        self.canvas.needs_composite = true;
+        self.canvas
+            .push_undo_action(crate::canvas::UndoAction::LayerClippingChanged {
+                layer_idx: idx,
+                old_clipping,
+                new_clipping: !old_clipping,
+            });
     }
 
     fn clear_active_layer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -3560,7 +3586,7 @@ impl DrawingApp {
                     let mut blend_mode_change = None;
                     let mut opacity_change = None;
                     let mut visibility_change = None;
-                    let mut clipping_change = None;
+                    let mut clip_toggle_idx = None;
                     let mut alpha_lock_change = None;
                     let mut mask_edit_change = None;
                     let mut rename_change = None;
@@ -3725,10 +3751,7 @@ impl DrawingApp {
                                 .on_hover_text("Ecreter avec le calque inferieur direct")
                                 .clicked()
                             {
-                                let old = layer.clipping;
-                                layer.set_clipping(queue, !clipping);
-                                self.canvas.needs_composite = true;
-                                clipping_change = Some((active, old, !clipping));
+                                clip_toggle_idx = Some(active);
                             }
                             let has_mask = layer.mask_cpu.is_some();
                             let is_editing = mask_editing_idx == Some(active);
@@ -3801,10 +3824,16 @@ impl DrawingApp {
                                         } else {
                                             layer.name.clone()
                                         };
-                                        let response =
-                                            ui.selectable_label(is_active, display_title);
+                                        let alt_held = ui.input(|input| input.modifiers.alt);
+                                        let response = ui
+                                            .selectable_label(is_active, display_title)
+                                            .on_hover_text("Alt+clic : basculer l'ecretrate");
                                         if response.clicked() {
-                                            active_change = Some(idx);
+                                            if alt_held && !is_background {
+                                                clip_toggle_idx = Some(idx);
+                                            } else {
+                                                active_change = Some(idx);
+                                            }
                                         }
                                         if response.double_clicked() {
                                             renaming = Some((idx, layer.name.clone()));
@@ -3928,14 +3957,8 @@ impl DrawingApp {
                             },
                         );
                     }
-                    if let Some((idx, old_clipping, new_clipping)) = clipping_change {
-                        self.canvas.push_undo_action(
-                            crate::canvas::UndoAction::LayerClippingChanged {
-                                layer_idx: idx,
-                                old_clipping,
-                                new_clipping,
-                            },
-                        );
+                    if let Some(idx) = clip_toggle_idx {
+                        self.toggle_layer_clipping(queue, idx);
                     }
                     if let Some((idx, locked)) = alpha_lock_change {
                         self.canvas.set_layer_alpha_lock(idx, locked);
@@ -4079,7 +4102,11 @@ impl DrawingApp {
         };
         self.canvas_content_rect = Some(canvas_content_rect);
 
-        if self.is_alt_pressed && !self.brush_popup_open {
+        let loupe_ppp = root_ui.ctx().pixels_per_point();
+        if self.is_alt_pressed
+            && !self.brush_popup_open
+            && self.is_pointer_over_canvas(self.cursor_screen_pos, loupe_ppp)
+        {
             let canvas_pos = self.canvas.screen_to_canvas(
                 self.cursor_screen_pos,
                 physical_screen_size,

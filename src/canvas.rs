@@ -387,6 +387,10 @@ impl DirtyRect {
     }
 }
 
+// Une fusion doit conserver les reglages complets des deux calques dans une
+// seule entree d'historique ; le leger surcout de taille evite une allocation
+// supplementaire pour chaque action de la pile.
+#[allow(clippy::large_enum_variant)]
 pub enum UndoAction {
     PaintStroke {
         layer_idx: usize,
@@ -459,6 +463,12 @@ pub enum UndoAction {
         saved_lower: wgpu::Texture,
         merged_lower: wgpu::Texture,
         saved_upper_texture: wgpu::Texture,
+        lower_opacity: f32,
+        lower_blend_mode: BlendMode,
+        lower_visible: bool,
+        lower_clipping: bool,
+        lower_alpha_locked: bool,
+        lower_mask: Option<Vec<u8>>,
         upper_name: String,
         upper_opacity: f32,
         upper_blend_mode: BlendMode,
@@ -466,6 +476,13 @@ pub enum UndoAction {
         upper_clipping: bool,
         upper_alpha_locked: bool,
         upper_mask: Option<Vec<u8>>,
+    },
+    /// Aplatissement complet en une seule étape : la pile conserve ici est
+    /// celle qui etait active avant l'operation.
+    LayersFlattened {
+        prev_layers: Vec<Layer>,
+        prev_active: usize,
+        layer_count: usize,
     },
     LayerCleared {
         layer_idx: usize,
@@ -532,6 +549,9 @@ impl UndoAction {
                 upper_name,
                 lower_idx.saturating_add(1)
             ),
+            Self::LayersFlattened { layer_count, .. } => {
+                format!("Aplatir - {} calques", layer_count)
+            }
             Self::CanvasResized {
                 prev_width,
                 prev_height,
@@ -563,7 +583,7 @@ impl UndoAction {
             Self::LayerClippingChanged { .. } => Icon::SelectRect,
             Self::LayerVisibilityChanged { .. } => Icon::Eye,
             Self::LayerRenamed { .. } => Icon::Layer,
-            Self::LayersMerged { .. } => Icon::Layer,
+            Self::LayersMerged { .. } | Self::LayersFlattened { .. } => Icon::Layer,
             Self::CanvasResized { .. } => Icon::Resize,
             Self::LayerAlphaLockChanged { .. } => Icon::Layer,
             Self::LayerCleared { .. } => Icon::ClearLayer,
@@ -1833,6 +1853,9 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             UndoAction::LayerRemoved { .. }
             | UndoAction::LayerCleared { .. }
             | UndoAction::LayersMerged { .. } => u64::from(width) * u64::from(height) * 4,
+            UndoAction::LayersFlattened { prev_layers, .. } => {
+                (u64::from(width) * u64::from(height) * 4).saturating_mul(prev_layers.len() as u64)
+            }
             UndoAction::CanvasResized {
                 prev_width,
                 prev_height,
@@ -2340,8 +2363,185 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         Some(layer)
     }
 
+    /// Applique un jeu complet de reglages a un calque, masque compris.
+    fn apply_layer_appearance(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+        opacity: f32,
+        blend_mode: BlendMode,
+        visible: bool,
+        clipping: bool,
+        alpha_locked: bool,
+        mask: Option<&Vec<u8>>,
+    ) -> bool {
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return false;
+        };
+        layer.visible = visible;
+        layer.set_opacity(queue, opacity);
+        layer.set_blend_mode(queue, blend_mode);
+        layer.set_clipping(queue, clipping);
+        layer.alpha_locked = alpha_locked;
+        if let Some(mask) = mask {
+            let layout = self.layer_blit_bind_group_layout.clone();
+            let sampler = self.layer_sampler.clone();
+            let fallback = self.mask_fallback_view.clone();
+            if layer
+                .set_mask_from_cpu(device, queue, &layout, &sampler, &fallback, mask.clone())
+                .is_err()
+            {
+                return false;
+            }
+        } else {
+            layer.clear_mask(
+                device,
+                queue,
+                &self.layer_blit_bind_group_layout,
+                &self.layer_sampler,
+                &self.mask_fallback_view,
+            );
+        }
+        true
+    }
+
+    /// Compose deux calques sur un fond transparent avec le shader utilise par
+    /// l'affichage. Le resultat est identique a la somme des deux passes de
+    /// `composite()` pour ces calques, sans melange CPU prémultiplie/droit.
+    fn composite_pair_on_transparent(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lower_idx: usize,
+        upper_idx: usize,
+    ) -> Option<(wgpu::Texture, bool)> {
+        let lower = self.layers.get(lower_idx)?;
+        let upper = self.layers.get(upper_idx)?;
+        let descriptor = wgpu::TextureDescriptor {
+            label: Some("Merge Pair Target"),
+            size: wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        };
+        let first = device.create_texture(&descriptor);
+        let second = device.create_texture(&descriptor);
+        let first_view = first.create_view(&wgpu::TextureViewDescriptor::default());
+        let second_view = second.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let make_group =
+            |layer: &Layer, src_view: &wgpu::TextureView, clip_view: &wgpu::TextureView| {
+                let mask_view = layer.mask_view.as_ref().unwrap_or(&self.mask_fallback_view);
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Merge Pair Blit Bind Group"),
+                    layout: &self.layer_blit_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: layer.uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&layer.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(clip_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(mask_view),
+                        },
+                    ],
+                })
+            };
+
+        let lower_clip = if lower.clipping && lower_idx > 0 {
+            &self.layers[lower_idx - 1].view
+        } else {
+            &self.clip_fallback_view
+        };
+        let upper_clip = if upper.clipping {
+            &lower.view
+        } else {
+            &self.clip_fallback_view
+        };
+        let lower_group = make_group(lower, &self.clip_fallback_view, lower_clip);
+        let upper_group = make_group(upper, &first_view, upper_clip);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Merge Pair Encoder"),
+        });
+        if lower.visible {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Merge Pair Lower Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &first_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.layer_blit_pipeline);
+            pass.set_bind_group(0, &lower_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if upper.visible {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Merge Pair Upper Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &second_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.layer_blit_pipeline);
+            pass.set_bind_group(0, &upper_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let result = if upper.visible { second } else { first };
+        Some((result, lower.visible || upper.visible))
+    }
+
     /// Fuse le calque `index` dans le calque immediatement inferieur.
-    /// Le resultat est annulable et conserve les reglages du calque du dessous.
+    /// Le resultat visuel est identique a l'affichage avant fusion ; les
+    /// reglages effectifs sont cuits dans le calque inferieur puis normalises.
     pub fn merge_layer_down(
         &mut self,
         device: &wgpu::Device,
@@ -2354,20 +2554,6 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         let lower_idx = index - 1;
         let width = self.width;
         let height = self.height;
-        let Some(upper_pixels) =
-            read_rgba_texture(device, queue, &self.layers[index].texture, width, height)
-        else {
-            return false;
-        };
-        let Some(lower_pixels) = read_rgba_texture(
-            device,
-            queue,
-            &self.layers[lower_idx].texture,
-            width,
-            height,
-        ) else {
-            return false;
-        };
         let Some(saved_lower) = self.snapshot_layer_texture(device, queue, lower_idx) else {
             return false;
         };
@@ -2375,60 +2561,72 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             return false;
         };
 
+        let lower = &self.layers[lower_idx];
+        let lower_opacity = lower.opacity;
+        let lower_blend_mode = lower.blend_mode;
+        let lower_visible = lower.visible;
+        let lower_clipping = lower.clipping;
+        let lower_alpha_locked = lower.alpha_locked;
+        let lower_mask = lower.mask_cpu.clone();
         let upper = &self.layers[index];
-        let blend_mode = crate::blend::BlendMode::from_u32(upper.blend_mode as u32);
         let upper_blend_mode = upper.blend_mode;
-        let opacity = upper.opacity;
-        let clipping = upper.clipping;
+        let upper_opacity = upper.opacity;
+        let upper_clipping = upper.clipping;
         let upper_alpha_locked = upper.alpha_locked;
         let upper_name = upper.name.clone();
         let upper_visible = upper.visible;
         let upper_mask = upper.mask_cpu.clone();
 
-        let mut merged = Vec::with_capacity(lower_pixels.len());
-        let pixel_count = width as usize * height as usize;
-        for pixel in 0..pixel_count {
-            let offset = pixel * 4;
-            let backdrop = [
-                lower_pixels[offset] as f32 / 255.0,
-                lower_pixels[offset + 1] as f32 / 255.0,
-                lower_pixels[offset + 2] as f32 / 255.0,
-                lower_pixels[offset + 3] as f32 / 255.0,
-            ];
-            let source = [
-                upper_pixels[offset] as f32 / 255.0,
-                upper_pixels[offset + 1] as f32 / 255.0,
-                upper_pixels[offset + 2] as f32 / 255.0,
-                upper_pixels[offset + 3] as f32 / 255.0,
-            ];
-            let mask_alpha = upper_mask.as_ref().map_or(1.0, |mask| {
-                mask.get(pixel).copied().unwrap_or(255) as f32 / 255.0
-            });
-            let clip_alpha = if clipping {
-                crate::blend::clip_edge_coverage(backdrop[3])
-            } else {
-                1.0
-            };
-            let composited = crate::blend::composite_straight_masked(
-                blend_mode, backdrop, source, opacity, mask_alpha, clip_alpha,
-            );
-            for channel in composited {
-                merged.push((channel.clamp(0.0, 1.0) * 255.0).round() as u8);
-            }
-        }
-
-        write_rgba_texture(
-            queue,
-            &self.layers[lower_idx].texture,
-            width,
-            height,
-            &merged,
+        let Some((merged_texture, merged_visible)) =
+            self.composite_pair_on_transparent(device, queue, lower_idx, index)
+        else {
+            return false;
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Merge Result Encoder"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &merged_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.layers[lower_idx].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        if !self.apply_layer_appearance(
+            device,
+            queue,
+            lower_idx,
+            1.0,
+            BlendMode::Normal,
+            merged_visible,
+            false,
+            lower_alpha_locked,
+            None,
+        ) {
+            return false;
+        }
         let Some(merged_lower) = self.snapshot_layer_texture(device, queue, lower_idx) else {
             return false;
         };
         self.layers.remove(index);
         self.active_layer = lower_idx;
+        if self.mask_edit_layer == Some(index) {
+            self.mask_edit_layer = Some(lower_idx);
+        }
         self.needs_composite = true;
         Self::trim_undo_stack(&mut self.undo_stack, width, height);
         self.undo_stack.push(UndoAction::LayersMerged {
@@ -2437,13 +2635,79 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             saved_lower,
             merged_lower,
             saved_upper_texture,
+            lower_opacity,
+            lower_blend_mode,
+            lower_visible,
+            lower_clipping,
+            lower_alpha_locked,
+            lower_mask,
             upper_name,
-            upper_opacity: opacity,
+            upper_opacity,
             upper_blend_mode,
             upper_visible,
-            upper_clipping: clipping,
+            upper_clipping,
             upper_alpha_locked,
             upper_mask,
+        });
+        true
+    }
+
+    /// Aplatit la pile en un seul calque, en une seule entree d'historique.
+    pub fn flatten_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.layers.len() <= 1 {
+            return false;
+        }
+        self.commit_stroke(queue, device);
+        if self.needs_composite {
+            self.composite(queue, device);
+        }
+        let name = self.layers[0].name.clone();
+        let merged = Layer::new(
+            device,
+            queue,
+            self.width,
+            self.height,
+            name,
+            &self.layer_blit_bind_group_layout,
+            &self.layer_sampler,
+            &self.mask_fallback_view,
+            wgpu::Color::TRANSPARENT,
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Flatten Encoder"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.composite_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &merged.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let layer_count = self.layers.len();
+        let prev_layers = std::mem::replace(&mut self.layers, vec![merged]);
+        let prev_active = self.active_layer;
+        self.active_layer = 0;
+        self.mask_edit_layer = None;
+        self.needs_composite = true;
+        Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+        self.undo_stack.push(UndoAction::LayersFlattened {
+            prev_layers,
+            prev_active,
+            layer_count,
         });
         true
     }
@@ -3886,6 +4150,12 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 saved_lower,
                 merged_lower,
                 saved_upper_texture,
+                lower_opacity,
+                lower_blend_mode,
+                lower_visible,
+                lower_clipping,
+                lower_alpha_locked,
+                lower_mask,
                 upper_name,
                 upper_opacity,
                 upper_blend_mode,
@@ -3898,6 +4168,19 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                     return false;
                 }
                 if !self.restore_layer_texture(device, queue, lower_idx, &saved_lower) {
+                    return false;
+                }
+                if !self.apply_layer_appearance(
+                    device,
+                    queue,
+                    lower_idx,
+                    lower_opacity,
+                    lower_blend_mode,
+                    lower_visible,
+                    lower_clipping,
+                    lower_alpha_locked,
+                    lower_mask.as_ref(),
+                ) {
                     return false;
                 }
                 let Some(restored_upper) = self.rebuild_layer_from_merge_data(
@@ -3933,6 +4216,12 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                     saved_lower: redo_saved_lower,
                     merged_lower,
                     saved_upper_texture: redo_upper_texture,
+                    lower_opacity,
+                    lower_blend_mode,
+                    lower_visible,
+                    lower_clipping,
+                    lower_alpha_locked,
+                    lower_mask: lower_mask.clone(),
                     upper_name: upper_name.clone(),
                     upper_opacity,
                     upper_blend_mode,
@@ -3940,6 +4229,23 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                     upper_clipping,
                     upper_alpha_locked,
                     upper_mask: upper_mask.clone(),
+                });
+                true
+            }
+            UndoAction::LayersFlattened {
+                mut prev_layers,
+                mut prev_active,
+                layer_count,
+            } => {
+                std::mem::swap(&mut prev_layers, &mut self.layers);
+                std::mem::swap(&mut prev_active, &mut self.active_layer);
+                self.mask_edit_layer = None;
+                self.needs_composite = true;
+                Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                self.redo_stack.push(UndoAction::LayersFlattened {
+                    prev_layers,
+                    prev_active,
+                    layer_count,
                 });
                 true
             }
@@ -4331,6 +4637,12 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 saved_lower: _,
                 merged_lower,
                 saved_upper_texture: _,
+                lower_opacity,
+                lower_blend_mode,
+                lower_visible,
+                lower_clipping,
+                lower_alpha_locked,
+                lower_mask,
                 upper_name,
                 upper_opacity,
                 upper_blend_mode,
@@ -4354,8 +4666,24 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 if !self.restore_layer_texture(device, queue, lower_idx, &merged_lower) {
                     return false;
                 }
+                if !self.apply_layer_appearance(
+                    device,
+                    queue,
+                    lower_idx,
+                    1.0,
+                    BlendMode::Normal,
+                    lower_visible || upper_visible,
+                    false,
+                    lower_alpha_locked,
+                    None,
+                ) {
+                    return false;
+                }
                 self.layers.remove(upper_idx);
                 self.active_layer = lower_idx;
+                if self.mask_edit_layer == Some(upper_idx) {
+                    self.mask_edit_layer = Some(lower_idx);
+                }
                 self.needs_composite = true;
                 let Some(undo_merged_lower) = self.snapshot_layer_texture(device, queue, lower_idx)
                 else {
@@ -4368,6 +4696,12 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                     saved_lower: undo_saved_lower,
                     merged_lower: undo_merged_lower,
                     saved_upper_texture: undo_upper_texture,
+                    lower_opacity,
+                    lower_blend_mode,
+                    lower_visible,
+                    lower_clipping,
+                    lower_alpha_locked,
+                    lower_mask: lower_mask.clone(),
                     upper_name: upper_name.clone(),
                     upper_opacity,
                     upper_blend_mode,
@@ -4375,6 +4709,23 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                     upper_clipping,
                     upper_alpha_locked,
                     upper_mask: upper_mask.clone(),
+                });
+                true
+            }
+            UndoAction::LayersFlattened {
+                mut prev_layers,
+                mut prev_active,
+                layer_count,
+            } => {
+                std::mem::swap(&mut prev_layers, &mut self.layers);
+                std::mem::swap(&mut prev_active, &mut self.active_layer);
+                self.mask_edit_layer = None;
+                self.needs_composite = true;
+                Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                self.undo_stack.push(UndoAction::LayersFlattened {
+                    prev_layers,
+                    prev_active,
+                    layer_count,
                 });
                 true
             }

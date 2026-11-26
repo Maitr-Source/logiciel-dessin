@@ -290,6 +290,22 @@ impl Layer {
         self.write_uniform(queue);
     }
 
+    /// Retire le masque 8 bits et rebinde la texture blanche neutre.
+    pub fn clear_mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        fallback: &wgpu::TextureView,
+    ) {
+        self.mask_cpu = None;
+        self.mask_texture = None;
+        self.mask_view = None;
+        self.rebuild_blit_bind_group(device, layout, sampler, fallback);
+        self.write_uniform(queue);
+    }
+
     fn rebuild_blit_bind_group(
         &mut self,
         device: &wgpu::Device,
