@@ -3,7 +3,7 @@
 //! converti en dabs afin de réutiliser intégralement le pipeline de blit,
 //! les modes de fusion, les masques de calque et l'écrêtage existants.
 
-use crate::brush::{BrushType, DabInstance};
+use crate::brush::{BrushType, DabInstance, SymmetryMode, rotate_2d, transform_point};
 
 /// Types de formes dessinables par clic-glisser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +266,24 @@ fn inside_shape(
 /// Rasterise une forme avec un sur-échantillonnage 4x4 produisant une
 /// couverture 8 bits antialiased. Les entrées non finies et les dimensions
 /// nulles produisent un masque vide.
+///
+/// Cette fonction est l'équivalent de [`rasterize_shape_rotated`] avec une
+/// rotation nulle : elle conserve donc exactement le comportement historique.
 pub fn rasterize_shape(
+    kind: ShapeKind,
+    start: [f32; 2],
+    end: [f32; 2],
+    canvas_width: u32,
+    canvas_height: u32,
+    settings: ShapeSettings,
+) -> ShapeMask {
+    rasterize_shape_rotated(kind, start, end, canvas_width, canvas_height, settings, 0.0)
+}
+
+/// Rastérisation historique, sans rotation. Utilisée par
+/// [`rasterize_shape_rotated`] lorsque l'angle est nul, ce qui garantit un
+/// résultat identique au pixel près dans ce cas.
+fn rasterize_shape_unrotated(
     kind: ShapeKind,
     start: [f32; 2],
     end: [f32; 2],
@@ -312,6 +329,150 @@ pub fn rasterize_shape(
                 for sx in 0..SAMPLES {
                     let px = (min_x + col) as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
                     if inside_shape(kind, px, py, start, end, half, settings.filled) {
+                        hits += 1;
+                    }
+                }
+            }
+            coverage[(row * width + col) as usize] =
+                ((hits * 255 + SAMPLE_COUNT / 2) / SAMPLE_COUNT) as u8;
+        }
+    }
+
+    ShapeMask {
+        x: min_x,
+        y: min_y,
+        width,
+        height,
+        coverage,
+    }
+}
+
+/// Fait tourner un point autour d'un centre arbitraire avec la convention de
+/// [`rotate_2d`].
+fn rotate_around(point: [f32; 2], center: [f32; 2], theta: f32) -> [f32; 2] {
+    let rotated = rotate_2d([point[0] - center[0], point[1] - center[1]], theta);
+    [center[0] + rotated[0], center[1] + rotated[1]]
+}
+
+/// Calcule la boîte englobante écran d'un rectangle tourné autour du centre de
+/// la toile, puis la rogne sur les dimensions du canevas. Renvoie `None` si le
+/// résultat est vide.
+fn rotated_bounds(
+    corners: [[f32; 2]; 4],
+    center: [f32; 2],
+    rotation: f32,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for corner in corners {
+        let p = rotate_around(corner, center, rotation);
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    let min_x = min_x.floor().max(0.0) as u32;
+    let min_y = min_y.floor().max(0.0) as u32;
+    let max_x = max_x.ceil().min(canvas_width as f32) as u32;
+    let max_y = max_y.ceil().min(canvas_height as f32) as u32;
+    if min_x >= max_x || min_y >= max_y {
+        None
+    } else {
+        Some((min_x, min_y, max_x, max_y))
+    }
+}
+
+/// Rasterise une forme tournée autour du centre de la toile.
+///
+/// `rotation` est l'angle direct (dans la convention de [`rotate_2d`], l'axe
+/// `y` descendant) appliqué à la géométrie d'origine : un point `q` de la
+/// forme devient `centre + R(rotation) * (q - centre)`. La rastérisation
+/// applique donc la rotation inverse `-rotation` à chaque échantillon 4x4
+/// avant de tester `inside_shape`. La boîte englobante est celle du rectangle
+/// d'origine (élargi du demi-trait) tourné, ce qui évite toute troncature.
+///
+/// Une rotation nulle délègue au chemin historique utilisé par
+/// [`rasterize_shape`] et produit un masque strictement identique. Une
+/// rotation non finie produit un masque vide.
+pub fn rasterize_shape_rotated(
+    kind: ShapeKind,
+    start: [f32; 2],
+    end: [f32; 2],
+    canvas_width: u32,
+    canvas_height: u32,
+    settings: ShapeSettings,
+    rotation: f32,
+) -> ShapeMask {
+    if !rotation.is_finite() {
+        return ShapeMask::empty();
+    }
+    if rotation == 0.0 {
+        return rasterize_shape_unrotated(kind, start, end, canvas_width, canvas_height, settings);
+    }
+    if !start.iter().all(|v| v.is_finite()) || !end.iter().all(|v| v.is_finite()) {
+        return ShapeMask::empty();
+    }
+    if canvas_width == 0 || canvas_height == 0 {
+        return ShapeMask::empty();
+    }
+    if kind == ShapeKind::Line {
+        return rasterize_polyline_rotated(
+            &[start, end],
+            canvas_width,
+            canvas_height,
+            settings,
+            rotation,
+        );
+    }
+
+    let half = if settings.filled {
+        0.5
+    } else {
+        (settings.stroke_width.max(0.5) * 0.5).min(256.0)
+    };
+    let pad = half + 2.0;
+    let center = [canvas_width as f32 * 0.5, canvas_height as f32 * 0.5];
+    let bounds = rotated_bounds(
+        [
+            [start[0].min(end[0]) - pad, start[1].min(end[1]) - pad],
+            [start[0].max(end[0]) + pad, start[1].min(end[1]) - pad],
+            [start[0].max(end[0]) + pad, start[1].max(end[1]) + pad],
+            [start[0].min(end[0]) - pad, start[1].max(end[1]) + pad],
+        ],
+        center,
+        rotation,
+        canvas_width,
+        canvas_height,
+    );
+    let Some((min_x, min_y, max_x, max_y)) = bounds else {
+        return ShapeMask::empty();
+    };
+
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    let mut coverage = vec![0u8; (width as usize) * (height as usize)];
+
+    for row in 0..height {
+        for col in 0..width {
+            let mut hits = 0u32;
+            for sy in 0..SAMPLES {
+                let py = (min_y + row) as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
+                for sx in 0..SAMPLES {
+                    let px = (min_x + col) as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
+                    let sample = rotate_around([px, py], center, -rotation);
+                    if inside_shape(
+                        kind,
+                        sample[0],
+                        sample[1],
+                        start,
+                        end,
+                        half,
+                        settings.filled,
+                    ) {
                         hits += 1;
                     }
                 }
@@ -463,7 +624,19 @@ fn inside_polyline(
 /// Rasterise une polyligne avec extrémités et jonctions configurables.
 /// Le même chemin sert au segment unique : avec les réglages par défaut
 /// (`Round`/`Round`) le résultat reste identique à `rasterize_shape`.
+///
+/// Équivalent de [`rasterize_polyline_rotated`] avec une rotation nulle.
 pub fn rasterize_polyline(
+    points: &[[f32; 2]],
+    canvas_width: u32,
+    canvas_height: u32,
+    settings: ShapeSettings,
+) -> ShapeMask {
+    rasterize_polyline_rotated(points, canvas_width, canvas_height, settings, 0.0)
+}
+
+/// Rastérisation historique d'une polyligne, sans rotation.
+fn rasterize_polyline_unrotated(
     points: &[[f32; 2]],
     canvas_width: u32,
     canvas_height: u32,
@@ -541,6 +714,229 @@ pub fn rasterize_polyline(
         height,
         coverage,
     }
+}
+
+/// Rasterise une polyligne tournée autour du centre de la toile.
+///
+/// La convention est identique à [`rasterize_shape_rotated`] : `rotation` est
+/// l'angle direct appliqué à la géométrie, et chaque échantillon 4x4 subit la
+/// rotation inverse avant le test d'appartenance. Les extrémités et jonctions
+/// (`LineCap` / `LineJoin`) sont donc préservées dans la copie tournée.
+///
+/// Une rotation nulle délègue au chemin historique utilisé par
+/// [`rasterize_polyline`] et produit un masque strictement identique. Une
+/// rotation non finie produit un masque vide.
+pub fn rasterize_polyline_rotated(
+    points: &[[f32; 2]],
+    canvas_width: u32,
+    canvas_height: u32,
+    settings: ShapeSettings,
+    rotation: f32,
+) -> ShapeMask {
+    if !rotation.is_finite() {
+        return ShapeMask::empty();
+    }
+    if rotation == 0.0 {
+        return rasterize_polyline_unrotated(points, canvas_width, canvas_height, settings);
+    }
+    if points.is_empty() || canvas_width == 0 || canvas_height == 0 {
+        return ShapeMask::empty();
+    }
+    if !points.iter().all(|p| p.iter().all(|v| v.is_finite())) {
+        return ShapeMask::empty();
+    }
+
+    let mut filtered: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+    for point in points {
+        if filtered.last().is_none_or(|last: &[f32; 2]| {
+            (point[0] - last[0]).powi(2) + (point[1] - last[1]).powi(2) > 1e-6
+        }) {
+            filtered.push(*point);
+        }
+    }
+    if filtered.is_empty() {
+        return ShapeMask::empty();
+    }
+
+    let half = (settings.stroke_width.max(0.5) * 0.5).min(256.0);
+    let pad = half + 2.0;
+    let bounds = points.iter().fold(
+        [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ],
+        |acc, p| {
+            [
+                acc[0].min(p[0]),
+                acc[1].min(p[1]),
+                acc[2].max(p[0]),
+                acc[3].max(p[1]),
+            ]
+        },
+    );
+    let center = [canvas_width as f32 * 0.5, canvas_height as f32 * 0.5];
+    let rotated = rotated_bounds(
+        [
+            [bounds[0] - pad, bounds[1] - pad],
+            [bounds[2] + pad, bounds[1] - pad],
+            [bounds[2] + pad, bounds[3] + pad],
+            [bounds[0] - pad, bounds[3] + pad],
+        ],
+        center,
+        rotation,
+        canvas_width,
+        canvas_height,
+    );
+    let Some((min_x, min_y, max_x, max_y)) = rotated else {
+        return ShapeMask::empty();
+    };
+
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    let mut coverage = vec![0u8; (width as usize) * (height as usize)];
+    for row in 0..height {
+        for col in 0..width {
+            let mut hits = 0u32;
+            for sy in 0..SAMPLES {
+                let py = (min_y + row) as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
+                for sx in 0..SAMPLES {
+                    let px = (min_x + col) as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
+                    let sample = rotate_around([px, py], center, -rotation);
+                    if inside_polyline(sample[0], sample[1], &filtered, half, settings) {
+                        hits += 1;
+                    }
+                }
+            }
+            coverage[(row * width + col) as usize] =
+                ((hits * 255 + SAMPLE_COUNT / 2) / SAMPLE_COUNT) as u8;
+        }
+    }
+
+    ShapeMask {
+        x: min_x,
+        y: min_y,
+        width,
+        height,
+        coverage,
+    }
+}
+
+/// Rotation directe associée à un index de symétrie radiale, ou `None` pour
+/// les miroirs et le mode `None`.
+fn symmetry_rotation(mode: SymmetryMode, index: usize) -> Option<f32> {
+    match mode {
+        SymmetryMode::Radial2 | SymmetryMode::Radial4 | SymmetryMode::Radial8 => {
+            Some(-2.0 * std::f32::consts::PI * (index as f32 / mode.count() as f32))
+        }
+        _ => None,
+    }
+}
+
+/// Produit un masque par copie de symétrie d'une forme (rectangle, ellipse ou
+/// segment), dans l'ordre des index de [`SymmetryMode::count`].
+///
+/// Convention géométrique, identique à [`transform_point`] :
+/// - `None` renvoie exactement un masque, la forme d'origine ;
+/// - `Horizontal`, `Vertical` et `Quad` transforment les deux extrémités par
+///   miroir autour des axes médians de la toile, puis rastérisent sans
+///   rotation (les rectangles et ellipses restent donc exacts) ;
+/// - `Radial2`, `Radial4` et `Radial8` conservent les extrémités d'origine et
+///   passent à [`rasterize_shape_rotated`] l'angle
+///   `-2 * PI * index / steps`, qui est exactement la rotation appliquée par
+///   [`transform_point`]. Le masque d'index `k` couvre donc
+///   `{ transform_point(q, mode, k) : q dans la forme d'origine }`.
+///
+/// Les extrémités doivent déjà avoir reçu les contraintes `Maj` / `Alt`
+/// (voir [`constrain_shape_endpoints`]) : la symétrie s'applique à la forme
+/// effectivement dessinée.
+pub fn rasterize_shape_symmetry(
+    kind: ShapeKind,
+    start: [f32; 2],
+    end: [f32; 2],
+    canvas_width: u32,
+    canvas_height: u32,
+    settings: ShapeSettings,
+    mode: SymmetryMode,
+) -> Vec<ShapeMask> {
+    if mode == SymmetryMode::None {
+        return vec![rasterize_shape(
+            kind,
+            start,
+            end,
+            canvas_width,
+            canvas_height,
+            settings,
+        )];
+    }
+
+    (0..mode.count())
+        .map(|index| {
+            if let Some(rotation) = symmetry_rotation(mode, index) {
+                rasterize_shape_rotated(
+                    kind,
+                    start,
+                    end,
+                    canvas_width,
+                    canvas_height,
+                    settings,
+                    rotation,
+                )
+            } else {
+                let mirrored_start =
+                    transform_point(start, mode, index, canvas_width, canvas_height);
+                let mirrored_end = transform_point(end, mode, index, canvas_width, canvas_height);
+                rasterize_shape(
+                    kind,
+                    mirrored_start,
+                    mirrored_end,
+                    canvas_width,
+                    canvas_height,
+                    settings,
+                )
+            }
+        })
+        .collect()
+}
+
+/// Produit un masque par copie de symétrie d'une polyligne, dans l'ordre des
+/// index de [`SymmetryMode::count`].
+///
+/// Même convention que [`rasterize_shape_symmetry`] : les miroirs transforment
+/// chaque sommet par [`transform_point`], les modes radiaux conservent la
+/// polyligne d'origine et tournent la rastérisation de
+/// `-2 * PI * index / steps` autour du centre de la toile. Le mode `None`
+/// renvoie exactement un masque.
+pub fn rasterize_polyline_symmetry(
+    points: &[[f32; 2]],
+    canvas_width: u32,
+    canvas_height: u32,
+    settings: ShapeSettings,
+    mode: SymmetryMode,
+) -> Vec<ShapeMask> {
+    if mode == SymmetryMode::None {
+        return vec![rasterize_polyline(
+            points,
+            canvas_width,
+            canvas_height,
+            settings,
+        )];
+    }
+
+    (0..mode.count())
+        .map(|index| {
+            if let Some(rotation) = symmetry_rotation(mode, index) {
+                rasterize_polyline_rotated(points, canvas_width, canvas_height, settings, rotation)
+            } else {
+                let mirrored: Vec<[f32; 2]> = points
+                    .iter()
+                    .map(|point| transform_point(*point, mode, index, canvas_width, canvas_height))
+                    .collect();
+                rasterize_polyline(&mirrored, canvas_width, canvas_height, settings)
+            }
+        })
+        .collect()
 }
 
 /// Convertit le masque en dabs groupés par plages horizontales de couverture

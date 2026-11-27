@@ -18,9 +18,18 @@ FONCTIONNALITES
     Affichage) pour les actions projet et les utilitaires ; dock lateral en
     grille 1 colonne x n lignes reserve aux outils de dessin et a la symetrie,
     boutons icone uniquement (atlas proceduraire 8x6, aucun emoji), infobulle
-    et etat actif colore. Le volet Taille/Type s'ouvre par clic droit sur le
-    canevas, reste ancre au point du clic, et se ferme au choix d'un preset,
-    avec Echap ou par un clic a l'exterieur (sans tracer).
+    et etat actif colore.
+  - Panneaux : Couleur, Reglages, Calques et Pinceau sont quatre fenetres
+    ancrables a gauche, a droite, en bas ou flottantes. Deplacement par la
+    barre de titre ou une zone libre du corps (les widgets gardent la priorite),
+    depot dans une bande pour changer de zone, redimensionnement par separateur
+    ou par les bords de la fenetre flottante. La disposition est sauvegardee dans
+    %APPDATA%\logiciel-dessin\layout.txt ($HOME/.config/logiciel-dessin/
+    layout.txt ailleurs) ; un fichier absent ou invalide redonne le defaut.
+    La fenetre "Reglages du pinceau" reste toujours accessible via le panneau
+    Pinceau, quel que soit l'outil actif. Le volet Taille/Type du clic droit
+    reste disponible en plus : il s'ancre au point du clic et se ferme au choix
+    d'un preset, avec Echap ou par un clic a l'exterieur (sans tracer).
     Le logo procedural est le meme dans l'app, la barre de titre et la barre
     des taches Windows (ICON_SMALL et ICON_BIG).
     HUD : outil, coordonnees ou dimensions, zoom, pression si fournie,
@@ -44,9 +53,19 @@ FONCTIONNALITES
     reassignment (Ctrl+K), conflits detectes. Tab et Alt sont reserves.
   - Calques : panneau droit compact avec vignettes en cache asynchrone,
     badges A/C/M, reglages du calque actif et zones de defilement separees
-    pour la liste et l'historique. Double-clic sur le nom pour renommer (undo),
-    fusion vers le calque inferieur ou aplatissement avec undo, redimensionnement du canevas
-    annulable qui garde l'historique precedent, verrouillage alpha par calque.
+    pour la liste et l'historique. Double-clic sur le nom pour renommer (undo).
+    Fusion vers le calque inferieur : le rendu reste identique au composite,
+    meme a opacite < 100 %, et le resultat est normalise (100 %, mode Normal).
+    Aplatissement : une seule entree d'historique, un seul Ctrl+Z restaure
+    toute la pile de calques. Alt+clic gauche sur une ligne bascule l'ecretrate
+    du calque vise, sans loupe ni changement de selection.
+    Selection multiple : Maj+clic ajoute ou retire un calque de la selection,
+    un clic simple n'en garde qu'un. Le calque actif reste unique pour peindre.
+    Visibilite, opacite, ecritage, verrouillage alpha, mode de fusion, ordre et
+    suppression s'appliquent a la selection en une seule entree d'historique
+    (Batch) ; le changement de selection est annulable (SelectionChanged).
+    Redimensionnement du canevas annulable qui garde l'historique precedent,
+    verrouillage alpha par calque.
     Presse-papiers interne : Ctrl+C/X/V copie/coupe/coller la selection dans
     un nouveau calque annulable.
   - Vue et guides : "Ajuster a la fenetre" (menu Affichage) cadre la toile ;
@@ -54,7 +73,7 @@ FONCTIONNALITES
   - Projet .agd v2 (signature AGD1), compatible v1, compression zlib ;
     masques 8 bits et ecritage en v2. 15 projets recents maximum,
     ouverture par glisser-deposer, export PNG au chemin choisi.
-  - Historique annuler/retablir : tracés, masques, calques, fusion, renommage,
+  - Historique annuler/retablir : tracés, masques, calques, fusion, aplatissement, renommage,
     verrouillage alpha, copier/coller et redimensionnement ; 100 actions maximum,
     budget estime 512 Mio.
     Panneau "Historique" : 100 derniers etats dans une zone defilante qui
@@ -63,13 +82,26 @@ FONCTIONNALITES
     adjacent au projet, une couche par frame, ecriture atomique, recuperation
     proposee au demarrage si l'autosave est plus recent que le projet.
 
+CORRECTIONS RECENTES
+  - Formes : ligne, rectangle, ellipse et polyligne suivent les sept modes de
+    symetrie avec la meme transformation des points que les dabs ; les modes
+    radiaux tournent reellement la geometrie, sans barres parasites. La
+    rasterisation sans symetrie reste identique au pixel pres.
+  - Cache de composition : les bind groups sont reconstruits des que la
+    structure des calques change (composition_generation), apres deplacement,
+    fusion, aplatissement ou redimensionnement.
+
 RACCOURCIS PRINCIPAUX (identiques a ceux du README.md)
   B pinceau, E gomme, F remplissage, I pipette, H deplacement,
   M rectangle, L lasso, T transformation, U ligne, R rectangle, O ellipse.
   S : symetrie suivante. F3 : afficher/masquer le HUD. Ctrl+K : raccourcis.
-  Alt maintenu : loupe pipette (sauf outils forme : tracé depuis le centre).
-  Clic droit sur le canevas : ouvre le volet Taille/Type au point du clic ;
-    un second clic droit le referme, Echap aussi, ou un clic a l'exterieur.
+  Alt maintenu sur le canevas : loupe pipette (sauf outils forme : tracé
+    depuis le centre). Hors canevas, Alt ne declenche pas la loupe ;
+    Alt+clic sur un calque bascule son ecretrate.
+  Maj+clic sur un calque : ajoute ou retire le calque de la selection multiple.
+  Clic droit sur le canevas : ouvre le volet Taille/Type au point du clic, en
+    plus de la fenetre "Reglages du pinceau" ; un second clic droit le referme,
+    Echap aussi, ou un clic a l'exterieur.
   Tab : plein ecran, consomme avant egui sans selectionner un outil du dock.
   Ctrl+N / Ctrl+O / Ctrl+S : nouveau / ouvrir / enregistrer un .agd.
   Ctrl+Shift+S : exporter un PNG au chemin choisi.

@@ -11,10 +11,12 @@ use crate::file_browser::{FileDialogAction, FileDialogKind, FileDialogState};
 use crate::icons::Icon;
 use crate::layer::BlendMode;
 use crate::shape::{
-    LineCap, LineJoin, ShapeKind, ShapeModifiers, ShapeSettings, constrain_shape_endpoints,
-    dabs_from_mask, rasterize_polyline, rasterize_shape,
+    LineCap, LineJoin, ShapeKind, ShapeMask, ShapeModifiers, ShapeSettings,
+    constrain_shape_endpoints, dabs_from_mask, rasterize_polyline_symmetry,
+    rasterize_shape_symmetry,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutKey, ShortcutTable};
+use crate::ui_layout::{DockLayout, DockZone, MIN_BOTTOM_HEIGHT, PanelId};
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -25,12 +27,25 @@ type LoupeSample = ([f32; 3], Vec<[u8; 4]>);
 const THUMBNAIL_SIZE: usize = 48;
 const THUMBNAIL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(90);
 
+/// Plafond de dabs en attente avant commit : evite une croissance
+/// illimitee de la RAM pendant un long trait (notamment en symetrie Radial8).
+const PENDING_DABS_CAP: usize = 65_536;
+
 /// Lecture GPU en cours pour la vignette d'un calque.
 struct ThumbnailRead {
     layer_id: usize,
     width: u32,
     height: u32,
     read: crate::canvas::LayerReadback,
+}
+
+/// État observé d'une fenêtre de panneau, utilisé pour le glisser-déposer.
+#[derive(Debug, Clone, Copy)]
+struct DockPanelFeedback {
+    rect: egui::Rect,
+    dragged: bool,
+    drag_stopped: bool,
+    pointer: Option<egui::Pos2>,
 }
 
 /// Cache de vignettes 48 x 48, rafraichi au plus une couche par intervalle.
@@ -130,6 +145,17 @@ fn paint_thumbnail(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>) {
 /// aucun champ de texte ni modale ne le réclame.
 pub const fn should_consume_tab(pressed: bool, repeat: bool, shortcuts_blocked: bool) -> bool {
     pressed && !repeat && !shortcuts_blocked
+}
+
+/// La loupe pipette n'est active que sur le canevas. Les raccourcis Alt+clic
+/// du panneau Calques restent disponibles hors de cette zone.
+pub const fn should_activate_loupe(
+    pressed: bool,
+    pointer_over_canvas: bool,
+    over_egui: bool,
+    shortcuts_blocked: bool,
+) -> bool {
+    pressed && pointer_over_canvas && !over_egui && !shortcuts_blocked
 }
 
 /// Retire le focus clavier egui pour qu'un Tab suivant ne sélectionne pas un
@@ -678,6 +704,13 @@ pub struct DrawingApp {
     // Affichage des panneaux d'interface (mode plein écran basculé par Tab)
     pub ui_visible: bool,
 
+    // Disposition ancrable des panneaux (persistée sur disque)
+    pub ui_layout: DockLayout,
+    /// Derniers rectangles connus des fenêtres, pour calculer les index de dépôt.
+    panel_rects: HashMap<PanelId, egui::Rect>,
+    /// Fenêtre en cours de glisser ; suspend `current_pos` le temps du geste.
+    dragging_panel: Option<PanelId>,
+
     // Edition en place du nom du calque actif (double-clic dans le panneau)
     pub renaming_layer: Option<(usize, String)>,
 
@@ -796,6 +829,16 @@ impl DrawingApp {
             current_hsv[0], current_hsv[1], current_hsv[2]
         );
 
+        let mut ui_layout = DockLayout::load();
+        if ui_layout.bottom_height <= 0.0
+            && ui_layout
+                .panels_in_zone(DockZone::Bottom)
+                .iter()
+                .any(|id| ui_layout.panel(*id).is_some_and(|panel| panel.open))
+        {
+            ui_layout.bottom_height = MIN_BOTTOM_HEIGHT;
+        }
+
         let mut recent_store = crate::project::RecentProjectsStore::new_default();
         let _ = recent_store.load();
         let recovery_candidate = crate::project::find_recoverable_autosave(&recent_store.projects)
@@ -848,6 +891,9 @@ impl DrawingApp {
             color_hsv_input,
             color_input_error: None,
             ui_visible: true,
+            ui_layout,
+            panel_rects: HashMap::new(),
+            dragging_panel: None,
             renaming_layer: None,
             clipboard: None,
             is_alt_pressed: false,
@@ -1151,6 +1197,7 @@ impl DrawingApp {
             // Chemin chaud : évite une copie de tous les dabs à chaque événement
             // de souris quand aucune symétrie n'est active.
             self.pending_dabs.extend(dabs);
+            self.pending_dabs.truncate(PENDING_DABS_CAP);
             return;
         }
         let expanded = expand_symmetry(
@@ -1160,6 +1207,7 @@ impl DrawingApp {
             self.canvas.height,
         );
         self.pending_dabs.extend(expanded);
+        self.pending_dabs.truncate(PENDING_DABS_CAP);
     }
 
     /// Fait défiler les modes de symétrie et affiche le mode courant.
@@ -1278,7 +1326,7 @@ impl DrawingApp {
 
     /// Convertit l'aperçu de forme en masque 8 bits puis en dabs soumis au
     /// pipeline existant (dirty-rect, fusion, sélection, masque, écrêtage).
-    fn commit_shape(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
+    pub fn commit_shape(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
         let Some(kind) = self.active_shape_kind() else {
             self.clear_polyline();
             return;
@@ -1290,12 +1338,14 @@ impl DrawingApp {
             String::new()
         };
 
-        let mask = if is_polyline {
-            rasterize_polyline(
+        let mode = self.symmetry_settings.mode;
+        let masks: Vec<ShapeMask> = if is_polyline {
+            rasterize_polyline_symmetry(
                 &self.polyline_points,
                 self.canvas.width,
                 self.canvas.height,
                 self.shape_settings,
+                mode,
             )
         } else {
             let (Some(start), Some(end)) = (self.shape_start, self.shape_current) else {
@@ -1303,13 +1353,14 @@ impl DrawingApp {
                 return;
             };
             let (start, end) = constrain_shape_endpoints(start, end, self.input_modifiers.shape());
-            rasterize_shape(
+            rasterize_shape_symmetry(
                 kind,
                 start,
                 end,
                 self.canvas.width,
                 self.canvas.height,
                 self.shape_settings,
+                mode,
             )
         };
         self.clear_polyline();
@@ -1319,20 +1370,22 @@ impl DrawingApp {
             self.brush_settings.color[2],
             self.brush_settings.opacity,
         ];
-        let dabs = dabs_from_mask(&mask, color);
+        // Le premier masque est la forme d'origine : il sert de référence pour
+        // décider si un message de symétrie doit accompagner le tracé.
+        let single_len = masks
+            .first()
+            .map_or(0, |mask| dabs_from_mask(mask, color).len());
+        let mut dabs = Vec::new();
+        for mask in &masks {
+            dabs.extend(dabs_from_mask(mask, color));
+        }
         self.pending_erase = false;
 
         if dabs.is_empty() {
             self.canvas.clear_stroke_texture(queue, device);
             return;
         }
-        let expanded = expand_symmetry(
-            &dabs,
-            self.symmetry_settings.mode,
-            self.canvas.width,
-            self.canvas.height,
-        );
-        self.canvas.draw_dabs(queue, device, &expanded, false);
+        self.canvas.draw_dabs(queue, device, &dabs, false);
         self.canvas.commit_stroke(queue, device);
         Self::record_color_usage(&mut self.dynamic_palette, [color[0], color[1], color[2]]);
         self.status_message = Some((
@@ -1340,7 +1393,7 @@ impl DrawingApp {
                 "{}{} tracé(e){}",
                 kind.name(),
                 segment_note,
-                if expanded.len() > dabs.len() {
+                if dabs.len() > single_len {
                     " (symétrie)"
                 } else {
                     ""
@@ -1376,6 +1429,322 @@ impl DrawingApp {
         icon_button_from_atlas(ui, atlas, icon, tooltip, active, enabled)
     }
 
+    /// Sauvegarde la disposition, en ignorant silencieusement un disque
+    /// inaccessible (l'interface reste utilisable dans ce cas).
+    fn save_layout(&mut self) {
+        if let Err(error) = self.ui_layout.save() {
+            crate::error_log::log("ERREUR", &format!("Disposition : {error}"));
+        }
+    }
+
+    /// Poids relatif d'un panneau dans sa zone (hauteur ou largeur).
+    fn panel_weight(id: PanelId) -> f32 {
+        match id {
+            PanelId::Color => 0.38,
+            PanelId::Settings => 0.62,
+            PanelId::Layers | PanelId::Brush => 1.0,
+        }
+    }
+
+    /// Rectangles des panneaux ancrés dans leurs zones respectives.
+    fn docked_panel_rects(&self, zones: [egui::Rect; 3]) -> HashMap<PanelId, egui::Rect> {
+        const MARGIN: f32 = 6.0;
+        const GAP: f32 = 6.0;
+        let mut result = HashMap::new();
+        for zone in [DockZone::Left, DockZone::Right, DockZone::Bottom] {
+            let base = match zone {
+                DockZone::Left => zones[0],
+                DockZone::Right => zones[1],
+                DockZone::Bottom => zones[2],
+                DockZone::Floating => continue,
+            };
+            let ids: Vec<PanelId> = self
+                .ui_layout
+                .panels_in_zone(zone)
+                .into_iter()
+                .filter(|id| self.ui_layout.panel(*id).is_some_and(|p| p.open))
+                .collect();
+            if ids.is_empty() || !base.is_positive() {
+                continue;
+            }
+            let vertical = zone != DockZone::Bottom;
+            let available = if vertical {
+                base.height() - 2.0 * MARGIN - GAP * (ids.len() - 1) as f32
+            } else {
+                base.width() - 2.0 * MARGIN - GAP * (ids.len() - 1) as f32
+            };
+            let total_weight: f32 = ids.iter().map(|id| Self::panel_weight(*id)).sum();
+            if available <= 0.0 || total_weight <= 0.0 {
+                continue;
+            }
+            let mut cursor = if vertical {
+                base.top() + MARGIN
+            } else {
+                base.left() + MARGIN
+            };
+            for id in ids {
+                let extent = available * Self::panel_weight(id) / total_weight;
+                let rect = if vertical {
+                    egui::Rect::from_min_max(
+                        egui::pos2(base.left() + MARGIN, cursor),
+                        egui::pos2(base.right() - MARGIN, cursor + extent),
+                    )
+                } else {
+                    egui::Rect::from_min_max(
+                        egui::pos2(cursor, base.top() + MARGIN),
+                        egui::pos2(cursor + extent, base.bottom() - MARGIN),
+                    )
+                };
+                if rect.is_positive() {
+                    result.insert(id, rect);
+                }
+                cursor += extent + GAP;
+            }
+        }
+        result
+    }
+
+    /// Index d'insertion dans une zone à partir de la position du pointeur.
+    fn drop_index(&self, zone: DockZone, pos: egui::Pos2) -> Option<usize> {
+        let ids = self.ui_layout.panels_in_zone(zone);
+        let mut index = 0;
+        for id in ids {
+            let Some(rect) = self.panel_rects.get(&id) else {
+                continue;
+            };
+            let is_before = if zone == DockZone::Bottom {
+                pos.x < rect.center().x
+            } else {
+                pos.y < rect.center().y
+            };
+            if is_before {
+                break;
+            }
+            index += 1;
+        }
+        Some(index)
+    }
+
+    /// Affiche une fenêtre de panneau ancrée ou flottante. Fonction statique :
+    /// le contenu peut donc emprunter `self` sans conflit de borrow.
+    fn show_dock_panel<F>(
+        ctx: &egui::Context,
+        id: PanelId,
+        rect: egui::Rect,
+        floating: bool,
+        sync_pos: bool,
+        open: &mut bool,
+        content: F,
+    ) -> Option<DockPanelFeedback>
+    where
+        F: FnOnce(&mut egui::Ui),
+    {
+        if !*open {
+            return None;
+        }
+        let mut window = egui::Window::new(id.title())
+            .id(egui::Id::unique(("dock_panel", id.as_str())))
+            .open(open)
+            .collapsible(false)
+            // Le mode par defaut (barre de titre) deplace la fenetre via un
+            // widget interne : `inner.response.dragged()` reste alors faux et
+            // le glisser-déposer n'est jamais déclenché. `Anywhere` fait porter
+            // le geste par la réponse de la fenêtre elle-même ; les widgets
+            // interactifs du contenu gardent la priorité au test de collision.
+            .drag_area(egui::WindowDrag::Anywhere)
+            .default_pos(rect.min)
+            .default_size(rect.size());
+        // `current_pos` doit etre suspendu pendant le glisser et sur l'image du
+        // relachement : sinon egui replace la fenetre a son ancienne position
+        // avant que la disposition ne soit mise a jour.
+        if sync_pos {
+            window = window.current_pos(rect.min);
+        }
+        window = if floating {
+            window.resizable(true).min_size(egui::vec2(180.0, 120.0))
+        } else {
+            window.resizable(false).fixed_size(rect.size())
+        };
+        let shown = window.show(ctx, |ui| {
+            content(ui);
+            if !floating {
+                // egui 0.37 dimensionne une fenetre non redimensionnable sur son
+                // contenu, ignore `fixed_size`. Allouer l'espace restant force le
+                // panneau ancre a remplir exactement le rectangle de sa zone.
+                let remaining = ui.available_size();
+                if remaining.x > 0.0 && remaining.y > 0.0 {
+                    ui.allocate_space(remaining);
+                }
+            }
+        });
+        shown.map(|inner| {
+            let response = inner.response;
+            DockPanelFeedback {
+                rect: response.rect,
+                dragged: response.dragged(),
+                drag_stopped: response.drag_stopped(),
+                pointer: ctx.input(|input| input.pointer.latest_pos()),
+            }
+        })
+    }
+
+    /// Enregistre l'état observé d'une fenêtre et sauvegarde si nécessaire.
+    fn record_dock_panel(
+        &mut self,
+        id: PanelId,
+        feedback: Option<DockPanelFeedback>,
+        floating: bool,
+        open: bool,
+    ) {
+        let mut changed = false;
+        if let Some(panel) = self.ui_layout.panel_mut(id)
+            && panel.open != open
+        {
+            panel.open = open;
+            changed = true;
+        }
+        if floating
+            && let Some(feedback) = &feedback
+            && let Some(panel) = self.ui_layout.panel_mut(id)
+        {
+            // Pendant un glisser, `current_pos` réapplique la position de la
+            // disposition à chaque image. Réinjecter la position observée ferait
+            // additionner le delta total egui et provoquerait une fuite du
+            // panneau. La position n'est enregistrée qu'au relâchement, via le
+            // dépôt, et la taille reste toujours synchronisée.
+            if !feedback.dragged {
+                let pos = [feedback.rect.min.x, feedback.rect.min.y];
+                if panel.floating_pos != Some(pos) {
+                    panel.floating_pos = Some(pos);
+                    changed = true;
+                }
+            }
+            let size = [feedback.rect.width(), feedback.rect.height()];
+            if panel.floating_size != Some(size) {
+                panel.floating_size = Some(size);
+                changed = true;
+            }
+        }
+        if let Some(feedback) = feedback {
+            self.panel_rects.insert(id, feedback.rect);
+        }
+        if changed {
+            self.save_layout();
+        }
+    }
+
+    /// Regroupe toutes les actions poussées par `op` en une seule entrée
+    /// d'historique, sans laisser les actions individuelles dans la pile.
+    fn with_batched_undo<F>(&mut self, op: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        let before = self.canvas.undo_stack.len();
+        op(self);
+        if self.canvas.undo_stack.len() > before {
+            let actions: Vec<_> = self.canvas.undo_stack.drain(before..).collect();
+            self.canvas.push_batch(actions);
+        }
+    }
+
+    /// Efface tous les calques sélectionnés en une seule étape d'annulation.
+    pub fn clear_selected_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let indices = self.canvas.selected_layer_indices();
+        self.with_batched_undo(|app| {
+            for idx in indices {
+                app.canvas.clear_layer_with_undo(device, queue, idx);
+            }
+        });
+    }
+
+    /// Supprime les calques sélectionnés (hors fond) en une seule étape.
+    fn remove_selected_layers(&mut self) {
+        let mut indices: Vec<usize> = self
+            .canvas
+            .selected_layer_indices()
+            .into_iter()
+            .filter(|idx| *idx > 0)
+            .collect();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        while indices.len() >= self.canvas.layers.len() {
+            indices.pop();
+        }
+        self.with_batched_undo(|app| {
+            for idx in indices {
+                if let Some(saved) = app.canvas.delete_layer_saved(idx) {
+                    app.canvas
+                        .push_undo_action(crate::canvas::UndoAction::LayerRemoved {
+                            layer_idx: idx,
+                            saved_layer: saved,
+                        });
+                }
+            }
+        });
+        self.canvas.reconcile_layer_selection();
+    }
+
+    /// Monte ou descend tous les calques sélectionnés en une seule étape.
+    pub fn move_selected_layers(&mut self, up: bool) {
+        let mut indices = self.canvas.selected_layer_indices();
+        if up {
+            indices.sort_unstable_by(|a, b| b.cmp(a));
+        } else {
+            indices.sort_unstable();
+        }
+        self.with_batched_undo(|app| {
+            for idx in indices {
+                let moved = if up {
+                    app.canvas.move_layer_up(idx)
+                } else {
+                    app.canvas.move_layer_down(idx)
+                };
+                if moved {
+                    app.canvas
+                        .push_undo_action(crate::canvas::UndoAction::LayerOrderChanged {
+                            from_idx: idx,
+                            to_idx: if up { idx + 1 } else { idx - 1 },
+                        });
+                }
+            }
+        });
+    }
+
+    /// Bascule l'écrêtage pour tous les calques sélectionnés.
+    fn toggle_clipping_for_selected(&mut self, queue: &wgpu::Queue, idx: usize) {
+        let enabled = !self
+            .canvas
+            .layers
+            .get(idx)
+            .is_some_and(|layer| layer.clipping);
+        let indices = self.canvas.selected_layer_indices();
+        self.with_batched_undo(|app| {
+            for idx in indices {
+                if let Some(layer) = app.canvas.layers.get(idx)
+                    && layer.clipping != enabled
+                {
+                    let old_clipping = layer.clipping;
+                    app.canvas.set_layer_clipping(queue, idx, enabled);
+                    app.canvas
+                        .push_undo_action(crate::canvas::UndoAction::LayerClippingChanged {
+                            layer_idx: idx,
+                            old_clipping,
+                            new_clipping: enabled,
+                        });
+                }
+            }
+        });
+    }
+
+    /// Verrouille ou déverrouille l'alpha de tous les calques sélectionnés.
+    fn set_alpha_lock_for_selected(&mut self, locked: bool) {
+        let indices = self.canvas.selected_layer_indices();
+        self.with_batched_undo(|app| {
+            for idx in indices {
+                app.canvas.set_layer_alpha_lock(idx, locked);
+            }
+        });
+    }
+
     fn add_new_layer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let count = self.canvas.layers.len();
         let new_idx = self
@@ -1383,20 +1752,6 @@ impl DrawingApp {
             .add_layer(device, queue, format!("Calque {}", count));
         self.canvas
             .push_undo_action(crate::canvas::UndoAction::LayerAdded { layer_idx: new_idx });
-    }
-
-    fn remove_active_layer(&mut self) {
-        if self.canvas.layers.len() <= 1 || self.canvas.active_layer == 0 {
-            return;
-        }
-        let idx = self.canvas.active_layer;
-        if let Some(saved) = self.canvas.delete_layer_saved(idx) {
-            self.canvas
-                .push_undo_action(crate::canvas::UndoAction::LayerRemoved {
-                    layer_idx: idx,
-                    saved_layer: saved,
-                });
-        }
     }
 
     fn duplicate_active_layer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -1421,19 +1776,11 @@ impl DrawingApp {
     }
 
     fn flatten_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        while self.canvas.layers.len() > 1 {
-            let idx = self.canvas.layers.len() - 1;
-            if !self.canvas.merge_layer_down(device, queue, idx) {
-                break;
-            }
-        }
-        self.status_message = Some(("Calques aplatis.".to_string(), Instant::now()));
-    }
-
-    fn clear_active_layer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let idx = self.canvas.active_layer;
-        if idx < self.canvas.layers.len() {
-            self.canvas.clear_layer_with_undo(device, queue, idx);
+        if self.canvas.flatten_layers(device, queue) {
+            self.status_message = Some((
+                "Calques aplatis (une seule etape d'annulation).".to_string(),
+                Instant::now(),
+            ));
         }
     }
 
@@ -2790,6 +3137,31 @@ impl DrawingApp {
             }
         }
 
+        let ppp = root_ui.ctx().pixels_per_point();
+        let ctx = root_ui.ctx().clone();
+        let screen_rect = root_ui
+            .ctx()
+            .input(|i| i.raw.screen_rect)
+            .unwrap_or(root_ui.clip_rect());
+        let physical_screen_size = [screen_rect.width() * ppp, screen_rect.height() * ppp];
+        self.physical_screen_size = physical_screen_size;
+
+        // Hauteur occupée par les barres fixes, utilisée à la fois par les
+        // zones ancrables et par le calcul du viewport central.
+        let selection_bar_visible = self.canvas.has_selection
+            || self.canvas.transform_session.is_active
+            || self.active_tool == ActiveTool::RectSelection
+            || self.active_tool == ActiveTool::LassoSelection
+            || self.active_tool == ActiveTool::Transform;
+        let nav_height = 36.0 + if selection_bar_visible { 32.0 } else { 0.0 };
+        let tool_dock_width = 52.0;
+        let mut zone_rects = self.ui_layout.zone_rects(
+            screen_rect,
+            nav_height,
+            tool_dock_width,
+            egui::vec2(320.0, 240.0),
+        );
+
         if self.ui_visible {
             // Dock latéral : grille une colonne x n lignes, boutons icône uniquement.
             egui::containers::Panel::left("tool_dock")
@@ -3106,6 +3478,26 @@ impl DrawingApp {
                                 self.grid_snap_enabled = !self.grid_snap_enabled;
                                 ui.close();
                             }
+                            ui.separator();
+                            ui.label("Panneaux ancrables :");
+                            let mut layout_changed = false;
+                            for id in PanelId::ALL {
+                                let mut open =
+                                    self.ui_layout.panel(id).is_some_and(|panel| panel.open);
+                                if ui.checkbox(&mut open, id.title()).changed() {
+                                    if let Some(panel) = self.ui_layout.panel_mut(id) {
+                                        panel.open = open;
+                                    }
+                                    layout_changed = true;
+                                }
+                            }
+                            if ui.button("Réinitialiser la disposition").clicked() {
+                                self.ui_layout = DockLayout::default();
+                                layout_changed = true;
+                            }
+                            if layout_changed {
+                                self.save_layout();
+                            }
                         });
                     });
                 });
@@ -3185,77 +3577,507 @@ impl DrawingApp {
                 });
             }
 
-            // Panneau gauche : Réglages contextuels adaptés à l'outil actif
-            egui::containers::Panel::left("tools_panel")
-            .resizable(false)
-            .default_size(240.0)
-            .show(root_ui, |ui| {
-                ui.add_space(8.0);
-
-                // Symétrie : une seule liste déroulante, disponible quel que
-                // soit l'outil actif (le raccourci S reste opérationnel).
-                let mut symmetry_changed = false;
-                ui.horizontal(|ui| {
-                    ui.label("Symétrie :");
-                    egui::ComboBox::from_id_salt("symmetry_mode")
-                        .selected_text(self.symmetry_settings.mode.name())
-                        .show_ui(ui, |ui| {
-                            for mode in SymmetryMode::ALL {
-                                symmetry_changed |=
-                                    ui.selectable_value(&mut self.symmetry_settings.mode, mode, mode.name())
-                                        .clicked();
-                            }
-                        });
-                });
-                if symmetry_changed {
-                    self.status_message = Some((
-                        format!("Symétrie : {}", self.symmetry_settings.mode.name()),
-                        Instant::now(),
-                    ));
+            // Fenêtres ancrables : leur disposition est entièrement pilotée
+            // par `DockLayout` (voir Affichage / Panneaux et aides).
+            let mut panel_rects = self.docked_panel_rects(zone_rects);
+            // Les panneaux passés en flottant ne sont plus dans les zones :
+            // leur rectangle vient de `DockLayout::floating_rect`.
+            for id in PanelId::ALL {
+                if self
+                    .ui_layout
+                    .panel(id)
+                    .is_some_and(|panel| panel.zone == DockZone::Floating)
+                    && let Some(rect) = self.ui_layout.floating_rect(id, screen_rect)
+                {
+                    panel_rects.insert(id, rect);
                 }
-                ui.checkbox(&mut self.show_symmetry_guides, "Guides de symetrie");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.grid_snap_enabled, "Aimanter grille");
-                    ui.add(
-                        egui::DragValue::new(&mut self.grid_snap_size)
-                            .range(1..=256)
-                            .speed(0.5)
-                            .prefix("pas "),
-                    );
-                });
-                ui.separator();
-                self.color_panel(ui);
-                ui.separator();
+            }
+            for (id, rect) in &panel_rects {
+                self.panel_rects.insert(*id, *rect);
+            }
 
-                match self.active_tool {
-                    ActiveTool::Brush => {
-                        ui.heading("Réglages du pinceau");
+            // Couleur : sélecteur HSV, saisies texte et nuancier dynamique.
+            let mut color_feedback = None;
+            if let Some(rect) = panel_rects.get(&PanelId::Color).copied() {
+                let floating = self
+                    .ui_layout
+                    .panel(PanelId::Color)
+                    .is_some_and(|panel| panel.zone == DockZone::Floating);
+                let mut open = self
+                    .ui_layout
+                    .panel(PanelId::Color)
+                    .is_some_and(|panel| panel.open);
+                color_feedback = Self::show_dock_panel(
+                    &ctx,
+                    PanelId::Color,
+                    rect,
+                    floating,
+                    self.dragging_panel != Some(PanelId::Color),
+                    &mut open,
+                    |ui| self.color_panel(ui),
+                );
+                self.record_dock_panel(PanelId::Color, color_feedback, floating, open);
+            }
+
+            // Réglages : symétrie, guides et options de l'outil actif.
+            let mut settings_feedback = None;
+            if let Some(rect) = panel_rects.get(&PanelId::Settings).copied() {
+                let floating = self
+                    .ui_layout
+                    .panel(PanelId::Settings)
+                    .is_some_and(|panel| panel.zone == DockZone::Floating);
+                let mut open = self
+                    .ui_layout
+                    .panel(PanelId::Settings)
+                    .is_some_and(|panel| panel.open);
+                settings_feedback = Self::show_dock_panel(
+                    &ctx,
+                    PanelId::Settings,
+                    rect,
+                    floating,
+                    self.dragging_panel != Some(PanelId::Settings),
+                    &mut open,
+                    |ui| {
+                        ui.add_space(6.0);
+
+                        // Symétrie : une seule liste déroulante, disponible quel que
+                        // soit l'outil actif (le raccourci S reste opérationnel).
+                        let mut symmetry_changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label("Symétrie :");
+                            egui::ComboBox::from_id_salt("symmetry_mode")
+                                .selected_text(self.symmetry_settings.mode.name())
+                                .show_ui(ui, |ui| {
+                                    for mode in SymmetryMode::ALL {
+                                        symmetry_changed |= ui
+                                            .selectable_value(
+                                                &mut self.symmetry_settings.mode,
+                                                mode,
+                                                mode.name(),
+                                            )
+                                            .clicked();
+                                    }
+                                });
+                        });
+                        if symmetry_changed {
+                            self.status_message = Some((
+                                format!("Symétrie : {}", self.symmetry_settings.mode.name()),
+                                Instant::now(),
+                            ));
+                        }
+                        ui.checkbox(&mut self.show_symmetry_guides, "Guides de symetrie");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.grid_snap_enabled, "Aimanter grille");
+                            ui.add(
+                                egui::DragValue::new(&mut self.grid_snap_size)
+                                    .range(1..=256)
+                                    .speed(0.5)
+                                    .prefix("pas "),
+                            );
+                        });
                         ui.separator();
 
-                        ui.label("Clic droit : type et taille du pinceau.");
+                        match self.active_tool {
+                            ActiveTool::Brush => {
+                                ui.label("Réglages complets du pinceau : fenêtre Pinceau.");
+                                if ui.button("Ouvrir le panneau Pinceau").clicked()
+                                    && let Some(panel) = self.ui_layout.panel_mut(PanelId::Brush)
+                                {
+                                    panel.open = true;
+                                    self.save_layout();
+                                }
+                            }
+                            ActiveTool::Eraser => {
+                                ui.heading("Réglages de la gomme");
+                                ui.separator();
+
+                                ui.label("Clic droit : taille du pinceau/gomme.");
+                                ui.label("Dureté du contour :");
+                                ui.add(
+                                    egui::Slider::new(&mut self.brush_settings.hardness, 0.0..=1.0)
+                                        .custom_formatter(|n, _| format!("{:.0} %", n * 100.0)),
+                                );
+
+                                ui.add_space(8.0);
+                                ui.label("Dynamique stylet S-Pen :");
+                                ui.checkbox(
+                                    &mut self.brush_settings.pressure_size,
+                                    "Pression -> Taille",
+                                );
+
+                                ui.add_space(14.0);
+                                ui.separator();
+                                ui.label("La gomme efface directement la matière du calque actif sans altérer le fond.");
+                            }
+                            ActiveTool::Pan => {
+                                ui.heading("Mode Déplacement");
+                                ui.separator();
+
+                                ui.label("Navigation active sur la toile.");
+                                ui.add_space(8.0);
+                                ui.label("- Cliquez et glissez sur la toile pour déplacer la vue.");
+                                ui.label("- Utilisez la molette pour zoomer, Ctrl + molette pour déplacer la vue.");
+                                ui.label(
+                                    "- Le clic molette permet aussi de naviguer à tout moment.",
+                                );
+                                ui.add_space(14.0);
+                                if ui.button("Recentrer la vue").clicked() {
+                                    self.pan = [0.0, 0.0];
+                                    self.zoom = 0.65;
+                                }
+                            }
+                            ActiveTool::Pipette => {
+                                ui.heading("Outil Pipette");
+                                ui.separator();
+
+                                ui.label("Échantillonnage de couleur.");
+                                ui.add_space(8.0);
+                                ui.label("- Cliquez sur n'importe quelle zone de la toile pour prélever sa couleur exacte.");
+                                ui.label(
+                                    "- Après prélèvement, le pinceau est automatiquement réactivé.",
+                                );
+                            }
+                            ActiveTool::BucketFill => {
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(18.0, 18.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    self.draw_icon(
+                                        ui,
+                                        Icon::PaintBucket,
+                                        rect,
+                                        egui::Color32::from_rgb(95, 175, 255),
+                                    );
+                                    ui.heading("Pot de peinture");
+                                });
+                                ui.separator();
+
+                                ui.label("Tolérance de couleur :");
+                                let mut tol_pct = self.flood_fill_settings.tolerance * 100.0;
+                                if ui
+                                    .add(egui::Slider::new(&mut tol_pct, 0.0..=100.0).suffix("%"))
+                                    .changed()
+                                {
+                                    self.flood_fill_settings.tolerance = tol_pct / 100.0;
+                                }
+
+                                ui.add_space(8.0);
+                                ui.label("Adoucissement des bords (Feather) :");
+                                let mut feat_pct = self.flood_fill_settings.feather * 100.0;
+                                if ui
+                                    .add(egui::Slider::new(&mut feat_pct, 0.0..=20.0).suffix("%"))
+                                    .changed()
+                                {
+                                    self.flood_fill_settings.feather = feat_pct / 100.0;
+                                }
+
+                                ui.add_space(8.0);
+                                ui.label("Dilatation sous le trait (Expansion) :");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.flood_fill_settings.expansion,
+                                        0..=5,
+                                    )
+                                    .suffix(" px"),
+                                );
+
+                                ui.add_space(8.0);
+                                ui.label("Opacité du remplissage :");
+                                let mut opac_pct = self.flood_fill_settings.opacity * 100.0;
+                                if ui
+                                    .add(egui::Slider::new(&mut opac_pct, 1.0..=100.0).suffix("%"))
+                                    .changed()
+                                {
+                                    self.flood_fill_settings.opacity = opac_pct / 100.0;
+                                }
+
+                                ui.add_space(8.0);
+                                ui.checkbox(
+                                    &mut self.flood_fill_settings.sample_all_layers,
+                                    "Échantillonner tous les calques",
+                                );
+
+                                ui.add_space(14.0);
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    self.draw_icon(
+                                        ui,
+                                        Icon::Settings,
+                                        rect,
+                                        egui::Color32::from_rgb(180, 190, 205),
+                                    );
+                                    ui.label("Astuces :");
+                                });
+                                ui.label("- L'expansion (1-2 px) évite les contours blancs autour du trait.");
+                                ui.label("- L'adoucissement fusionne avec l'anti-aliasing.");
+                                ui.label("- Si une sélection est active, le remplissage reste confiné à celle-ci.");
+                            }
+                            ActiveTool::RectSelection | ActiveTool::LassoSelection => {
+                                let title = if self.active_tool == ActiveTool::RectSelection {
+                                    "Sélection Rectangle"
+                                } else {
+                                    "Sélection Lasso"
+                                };
+                                ui.heading(title);
+                                ui.separator();
+
+                                ui.label("Mode d'opération booléenne :");
+                                let is_replace =
+                                    self.selection_mode == crate::selection::SelectionMode::Replace;
+                                let is_add =
+                                    self.selection_mode == crate::selection::SelectionMode::Add;
+                                let is_sub = self.selection_mode
+                                    == crate::selection::SelectionMode::Subtract;
+
+                                if ui
+                                    .selectable_label(is_replace, "Remplacer (Nouveau)")
+                                    .clicked()
+                                {
+                                    self.selection_mode = crate::selection::SelectionMode::Replace;
+                                }
+                                if ui.selectable_label(is_add, "+ Ajouter (Union)").clicked() {
+                                    self.selection_mode = crate::selection::SelectionMode::Add;
+                                }
+                                if ui
+                                    .selectable_label(is_sub, "- Soustraire (Différence)")
+                                    .clicked()
+                                {
+                                    self.selection_mode = crate::selection::SelectionMode::Subtract;
+                                }
+
+                                ui.add_space(12.0);
+                                ui.separator();
+                                ui.heading("Actions rapides");
+
+                                if ui.button("Tout sélectionner (Ctrl+A)").clicked() {
+                                    self.canvas.select_all(queue);
+                                }
+                                if ui.button("Tout désélectionner (Ctrl+D)").clicked() {
+                                    self.canvas.clear_selection(queue);
+                                }
+                                if ui.button("Inverser la sélection (Ctrl+I)").clicked() {
+                                    self.canvas.invert_selection(queue);
+                                }
+                                if ui.button("Supprimer pixels (Suppr)").clicked() {
+                                    self.canvas.delete_selected_pixels(queue, device);
+                                }
+
+                                ui.add_space(8.0);
+                                if ui.button("Transformer la sélection (T)").clicked() {
+                                    self.active_tool = ActiveTool::Transform;
+                                    self.canvas.start_transform(device, queue);
+                                }
+                            }
+                            ActiveTool::Transform => {
+                                ui.heading("Transformation libre");
+                                ui.separator();
+
+                                if self.canvas.transform_session.is_active {
+                                    ui.label("Contrôles :");
+                                    if ui.button("Valider la transformation (Entrée)").clicked() {
+                                        self.canvas.commit_transform(device, queue);
+                                    }
+                                    if ui.button("Annuler la transformation (Échap)").clicked() {
+                                        self.canvas.cancel_transform(device, queue);
+                                    }
+
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.label("Symétries & Orientations :");
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Miroir H").clicked() {
+                                            self.canvas.transform_session.flip_h =
+                                                !self.canvas.transform_session.flip_h;
+                                            self.canvas.needs_composite = true;
+                                        }
+                                        if ui.button("Miroir V").clicked() {
+                                            self.canvas.transform_session.flip_v =
+                                                !self.canvas.transform_session.flip_v;
+                                            self.canvas.needs_composite = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui.button("-90 deg").clicked() {
+                                            self.canvas.transform_session.angle -=
+                                                std::f32::consts::FRAC_PI_2;
+                                            self.canvas.needs_composite = true;
+                                        }
+                                        if ui.button("+90 deg").clicked() {
+                                            self.canvas.transform_session.angle +=
+                                                std::f32::consts::FRAC_PI_2;
+                                            self.canvas.needs_composite = true;
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    let mut deg = self.canvas.transform_session.angle.to_degrees();
+                                    ui.label("Angle précis :");
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut deg, -180.0..=180.0)
+                                                .suffix(" deg"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.canvas.transform_session.angle = deg.to_radians();
+                                        self.canvas.needs_composite = true;
+                                    }
+                                } else {
+                                    ui.label("Aucune transformation en cours.");
+                                    ui.add_space(8.0);
+                                    if ui.button("Commencer la transformation").clicked() {
+                                        self.canvas.start_transform(device, queue);
+                                    }
+                                }
+                            }
+                            ActiveTool::Line | ActiveTool::Rectangle | ActiveTool::Ellipse => {
+                                ui.heading(format!(
+                                    "Outil {}",
+                                    self.active_shape_kind()
+                                        .map_or("?", |k| k.name())
+                                        .to_lowercase()
+                                ));
+                                ui.separator();
+
+                                if self.active_tool == ActiveTool::Line {
+                                    ui.label("Clic : ajouter un sommet. Glisser : tracer le premier segment.");
+                                    ui.label("Double-clic ou Entrée : valider. Échap : annuler.");
+                                } else {
+                                    ui.label(
+                                        "Cliquez et glissez sur la toile pour tracer la forme.",
+                                    );
+                                    ui.label(
+                                        "Le tracé est validé au relâchement et annulable (Ctrl+Z).",
+                                    );
+                                }
+                                ui.label("Maj : carré/cercle. Alt : tracer depuis le centre. Maj+Alt : les deux.");
+                                ui.add_space(8.0);
+
+                                ui.checkbox(&mut self.shape_settings.filled, "Remplir la forme");
+                                if !self.shape_settings.filled {
+                                    ui.label("Épaisseur du contour :");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.shape_settings.stroke_width,
+                                            0.5..=64.0,
+                                        )
+                                        .suffix(" px"),
+                                    );
+                                    if self.active_tool == ActiveTool::Line {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Extrémité :");
+                                            egui::ComboBox::from_id_salt("line_cap")
+                                                .selected_text(self.shape_settings.line_cap.name())
+                                                .show_ui(ui, |ui| {
+                                                    for cap in LineCap::ALL {
+                                                        ui.selectable_value(
+                                                            &mut self.shape_settings.line_cap,
+                                                            cap,
+                                                            cap.name(),
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Jonction :");
+                                            egui::ComboBox::from_id_salt("line_join")
+                                                .selected_text(self.shape_settings.line_join.name())
+                                                .show_ui(ui, |ui| {
+                                                    for join in LineJoin::ALL {
+                                                        ui.selectable_value(
+                                                            &mut self.shape_settings.line_join,
+                                                            join,
+                                                            join.name(),
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                    }
+                                }
+
+                                ui.add_space(8.0);
+                                ui.label("Touche S : faire défiler les modes de symétrie.");
+                            }
+                        }
+                    },
+                );
+                self.record_dock_panel(PanelId::Settings, settings_feedback, floating, open);
+            }
+
+            // Pinceau : fenêtre ancrable distincte du popup rapide (clic droit).
+            let mut brush_feedback = None;
+            if let Some(rect) = panel_rects.get(&PanelId::Brush).copied() {
+                let floating_brush = self
+                    .ui_layout
+                    .panel(PanelId::Brush)
+                    .is_some_and(|p| p.zone == DockZone::Floating);
+                let mut brush_open = self
+                    .ui_layout
+                    .panel(PanelId::Brush)
+                    .is_some_and(|panel| panel.open);
+                brush_feedback = Self::show_dock_panel(
+                    &ctx,
+                    PanelId::Brush,
+                    rect,
+                    floating_brush,
+                    self.dragging_panel != Some(PanelId::Brush),
+                    &mut brush_open,
+                    |ui| {
+                        ui.label("Type de pinceau :");
+                        ui.horizontal_wrapped(|ui| {
+                            let presets = [
+                                BrushType::Standard,
+                                BrushType::Pencil,
+                                BrushType::InkPen,
+                                BrushType::Airbrush,
+                                BrushType::Marker,
+                            ];
+                            for preset in presets {
+                                let selected = self.brush_settings.brush_type == preset;
+                                if ui.selectable_label(selected, preset.name()).clicked() {
+                                    preset.apply_preset(&mut self.brush_settings);
+                                    self.status_message = Some((
+                                        format!("Pinceau sélectionné : {}", preset.name()),
+                                        Instant::now(),
+                                    ));
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label("Taille (diamètre) :");
+                        ui.add(
+                            egui::Slider::new(&mut self.brush_settings.size, 1.0..=150.0)
+                                .logarithmic(true)
+                                .suffix(" px"),
+                        );
+                        ui.separator();
                         ui.label("Opacité :");
                         ui.add(
                             egui::Slider::new(&mut self.brush_settings.opacity, 0.01..=1.0)
                                 .custom_formatter(|n, _| format!("{:.0} %", n * 100.0)),
                         );
-
                         ui.label("Dureté du contour :");
                         ui.add(
                             egui::Slider::new(&mut self.brush_settings.hardness, 0.0..=1.0)
                                 .custom_formatter(|n, _| format!("{:.0} %", n * 100.0)),
                         );
-
                         ui.label("Stabilisation du tracé :");
                         ui.add(
                             egui::Slider::new(&mut self.brush_settings.stabilization, 0.0..=1.0)
                                 .custom_formatter(|n, _| format!("{:.0} %", n * 100.0)),
                         );
-
                         ui.add_space(8.0);
                         ui.label("Dynamique stylet S-Pen :");
                         ui.checkbox(&mut self.brush_settings.pressure_size, "Pression -> Taille");
-                        ui.checkbox(&mut self.brush_settings.pressure_opacity, "Pression -> Opacité");
-
+                        ui.checkbox(
+                            &mut self.brush_settings.pressure_opacity,
+                            "Pression -> Opacité",
+                        );
                         ui.collapsing("Inclinaison Stylet (Tilt S-Pen)", |ui| {
                             ui.horizontal(|ui| {
                                 ui.label("Tilt X :");
@@ -3266,494 +4088,250 @@ impl DrawingApp {
                                 ui.add(egui::Slider::new(&mut self.current_tilt[1], -1.0..=1.0));
                             });
                         });
+                        ui.label("Clic droit sur la toile : réglages rapides.");
+                    },
+                );
+                self.record_dock_panel(PanelId::Brush, brush_feedback, floating_brush, brush_open);
+            }
 
-                    }
-                    ActiveTool::Eraser => {
-                        ui.heading("Réglages de la gomme");
-                        ui.separator();
-
-                        ui.label("Clic droit : taille du pinceau/gomme.");
-                        ui.label("Dureté du contour :");
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_settings.hardness, 0.0..=1.0)
-                                .custom_formatter(|n, _| format!("{:.0} %", n * 100.0)),
-                        );
-
-                        ui.add_space(8.0);
-                        ui.label("Dynamique stylet S-Pen :");
-                        ui.checkbox(&mut self.brush_settings.pressure_size, "Pression -> Taille");
-
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.label("La gomme efface directement la matière du calque actif sans altérer le fond.");
-                    }
-                    ActiveTool::Pan => {
-                        ui.heading("Mode Déplacement");
-                        ui.separator();
-
-                        ui.label("Navigation active sur la toile.");
-                        ui.add_space(8.0);
-                        ui.label("- Cliquez et glissez sur la toile pour déplacer la vue.");
-                        ui.label("- Utilisez la molette pour zoomer, Ctrl + molette pour déplacer la vue.");
-                        ui.label("- Le clic molette permet aussi de naviguer à tout moment.");
-                        ui.add_space(14.0);
-                        if ui.button("Recentrer la vue").clicked() {
-                            self.pan = [0.0, 0.0];
-                            self.zoom = 0.65;
-                        }
-                    }
-                    ActiveTool::Pipette => {
-                        ui.heading("Outil Pipette");
-                        ui.separator();
-
-                        ui.label("Échantillonnage de couleur.");
-                        ui.add_space(8.0);
-                        ui.label("- Cliquez sur n'importe quelle zone de la toile pour prélever sa couleur exacte.");
-                        ui.label("- Après prélèvement, le pinceau est automatiquement réactivé.");
-                    }
-                    ActiveTool::BucketFill => {
+            // Calques : panneau ancrable, flottant ou dans une zone latérale/basse.
+            let mut layers_feedback = None;
+            if let Some(rect) = panel_rects.get(&PanelId::Layers).copied() {
+                let floating_layers = self
+                    .ui_layout
+                    .panel(PanelId::Layers)
+                    .is_some_and(|p| p.zone == DockZone::Floating);
+                let mut layers_open = self
+                    .ui_layout
+                    .panel(PanelId::Layers)
+                    .is_some_and(|panel| panel.open);
+                layers_feedback = Self::show_dock_panel(
+                    &ctx,
+                    PanelId::Layers,
+                    rect,
+                    floating_layers,
+                    self.dragging_panel != Some(PanelId::Layers),
+                    &mut layers_open,
+                    |ui| {
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(18.0, 18.0),
-                                egui::Sense::hover(),
-                            );
-                            self.draw_icon(
-                                ui,
-                                Icon::PaintBucket,
-                                rect,
-                                egui::Color32::from_rgb(95, 175, 255),
-                            );
-                            ui.heading("Pot de peinture");
+                            ui.heading("Calques");
+                            ui.label(format!("{}", self.canvas.layers.len()));
                         });
+                        ui.label("Double-clic sur un nom pour le renommer.");
                         ui.separator();
 
-                        ui.label("Tolérance de couleur :");
-                        let mut tol_pct = self.flood_fill_settings.tolerance * 100.0;
-                        if ui.add(egui::Slider::new(&mut tol_pct, 0.0..=100.0).suffix("%")).changed() {
-                            self.flood_fill_settings.tolerance = tol_pct / 100.0;
-                        }
+                        let active = self.canvas.active_layer;
+                        let num_layers = self.canvas.layers.len();
+                        let icon_atlas = self.icon_texture.clone();
+                        let thumbnails = self.thumbnails.textures.clone();
+                        let selected_indices = self.canvas.selected_layer_indices();
+                        let can_delete =
+                            num_layers > 1 && selected_indices.iter().any(|idx| *idx > 0);
+                        let can_up = selected_indices
+                            .iter()
+                            .any(|idx| *idx > 0 && *idx + 1 < num_layers);
+                        let can_down = selected_indices.iter().any(|idx| *idx > 1);
+                        let mut merge_down = false;
+                        let mut flatten = false;
+                        let mut clear_active = false;
+                        let mut move_up_idx = None;
+                        let mut move_down_idx = None;
+                        let mut blend_mode_change = None;
+                        let mut opacity_change = None;
+                        let mut visibility_change = Vec::new();
+                        let mut layer_selection_change = None;
+                        let mut clip_toggle_idx = None;
+                        let mut alpha_lock_change = None;
+                        let mut mask_edit_change = None;
+                        let mut rename_change = None;
+                        let mut renaming = self.renaming_layer.take();
+                        let mask_editing_idx = self.canvas.mask_edit_target();
 
-                        ui.add_space(8.0);
-                        ui.label("Adoucissement des bords (Feather) :");
-                        let mut feat_pct = self.flood_fill_settings.feather * 100.0;
-                        if ui.add(egui::Slider::new(&mut feat_pct, 0.0..=20.0).suffix("%")).changed() {
-                            self.flood_fill_settings.feather = feat_pct / 100.0;
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label("Dilatation sous le trait (Expansion) :");
-                        ui.add(egui::Slider::new(&mut self.flood_fill_settings.expansion, 0..=5).suffix(" px"));
-
-                        ui.add_space(8.0);
-                        ui.label("Opacité du remplissage :");
-                        let mut opac_pct = self.flood_fill_settings.opacity * 100.0;
-                        if ui.add(egui::Slider::new(&mut opac_pct, 1.0..=100.0).suffix("%")).changed() {
-                            self.flood_fill_settings.opacity = opac_pct / 100.0;
-                        }
-
-                        ui.add_space(8.0);
-                        ui.checkbox(&mut self.flood_fill_settings.sample_all_layers, "Échantillonner tous les calques");
-
-                        ui.add_space(14.0);
-                        ui.separator();
                         ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(14.0, 14.0),
-                                egui::Sense::hover(),
-                            );
-                            self.draw_icon(
-                                ui,
-                                Icon::Settings,
-                                rect,
-                                egui::Color32::from_rgb(180, 190, 205),
-                            );
-                            ui.label("Astuces :");
-                        });
-                        ui.label("- L'expansion (1-2 px) évite les contours blancs autour du trait.");
-                        ui.label("- L'adoucissement fusionne avec l'anti-aliasing.");
-                        ui.label("- Si une sélection est active, le remplissage reste confiné à celle-ci.");
-                    }
-                    ActiveTool::RectSelection | ActiveTool::LassoSelection => {
-                        let title = if self.active_tool == ActiveTool::RectSelection {
-                            "Sélection Rectangle"
-                        } else {
-                            "Sélection Lasso"
-                        };
-                        ui.heading(title);
-                        ui.separator();
-
-                        ui.label("Mode d'opération booléenne :");
-                        let is_replace = self.selection_mode == crate::selection::SelectionMode::Replace;
-                        let is_add = self.selection_mode == crate::selection::SelectionMode::Add;
-                        let is_sub = self.selection_mode == crate::selection::SelectionMode::Subtract;
-
-                        if ui.selectable_label(is_replace, "Remplacer (Nouveau)").clicked() {
-                            self.selection_mode = crate::selection::SelectionMode::Replace;
-                        }
-                        if ui.selectable_label(is_add, "+ Ajouter (Union)").clicked() {
-                            self.selection_mode = crate::selection::SelectionMode::Add;
-                        }
-                        if ui.selectable_label(is_sub, "- Soustraire (Différence)").clicked() {
-                            self.selection_mode = crate::selection::SelectionMode::Subtract;
-                        }
-
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.heading("Actions rapides");
-
-                        if ui.button("Tout sélectionner (Ctrl+A)").clicked() {
-                            self.canvas.select_all(queue);
-                        }
-                        if ui.button("Tout désélectionner (Ctrl+D)").clicked() {
-                            self.canvas.clear_selection(queue);
-                        }
-                        if ui.button("Inverser la sélection (Ctrl+I)").clicked() {
-                            self.canvas.invert_selection(queue);
-                        }
-                        if ui.button("Supprimer pixels (Suppr)").clicked() {
-                            self.canvas.delete_selected_pixels(queue, device);
-                        }
-
-                        ui.add_space(8.0);
-                        if ui.button("Transformer la sélection (T)").clicked() {
-                            self.active_tool = ActiveTool::Transform;
-                            self.canvas.start_transform(device, queue);
-                        }
-                    }
-                    ActiveTool::Transform => {
-                        ui.heading("Transformation libre");
-                        ui.separator();
-
-                        if self.canvas.transform_session.is_active {
-                            ui.label("Contrôles :");
-                            if ui.button("Valider la transformation (Entrée)").clicked() {
-                                self.canvas.commit_transform(device, queue);
-                            }
-                            if ui.button("Annuler la transformation (Échap)").clicked() {
-                                self.canvas.cancel_transform(device, queue);
-                            }
-
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.label("Symétries & Orientations :");
-                            ui.horizontal(|ui| {
-                                if ui.button("Miroir H").clicked() {
-                                    self.canvas.transform_session.flip_h = !self.canvas.transform_session.flip_h;
-                                    self.canvas.needs_composite = true;
-                                }
-                                if ui.button("Miroir V").clicked() {
-                                    self.canvas.transform_session.flip_v = !self.canvas.transform_session.flip_v;
-                                    self.canvas.needs_composite = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("-90 deg").clicked() {
-                                    self.canvas.transform_session.angle -= std::f32::consts::FRAC_PI_2;
-                                    self.canvas.needs_composite = true;
-                                }
-                                if ui.button("+90 deg").clicked() {
-                                    self.canvas.transform_session.angle += std::f32::consts::FRAC_PI_2;
-                                    self.canvas.needs_composite = true;
-                                }
-                            });
-
-                            ui.add_space(8.0);
-                            let mut deg = self.canvas.transform_session.angle.to_degrees();
-                            ui.label("Angle précis :");
-                            if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).suffix(" deg")).changed() {
-                                self.canvas.transform_session.angle = deg.to_radians();
-                                self.canvas.needs_composite = true;
-                            }
-                        } else {
-                            ui.label("Aucune transformation en cours.");
-                            ui.add_space(8.0);
-                            if ui.button("Commencer la transformation").clicked() {
-                                self.canvas.start_transform(device, queue);
-                            }
-                        }
-                    }
-                    ActiveTool::Line | ActiveTool::Rectangle | ActiveTool::Ellipse => {
-                        ui.heading(format!("Outil {}", self.active_shape_kind().map_or("?", |k| k.name()).to_lowercase()));
-                        ui.separator();
-
-                        if self.active_tool == ActiveTool::Line {
-                            ui.label("Clic : ajouter un sommet. Glisser : tracer le premier segment.");
-                            ui.label("Double-clic ou Entrée : valider. Échap : annuler.");
-                        } else {
-                            ui.label("Cliquez et glissez sur la toile pour tracer la forme.");
-                            ui.label("Le tracé est validé au relâchement et annulable (Ctrl+Z).");
-                        }
-                        ui.label("Maj : carré/cercle. Alt : tracer depuis le centre. Maj+Alt : les deux.");
-                        ui.add_space(8.0);
-
-                        ui.checkbox(&mut self.shape_settings.filled, "Remplir la forme");
-                        if !self.shape_settings.filled {
-                            ui.label("Épaisseur du contour :");
-                            ui.add(
-                                egui::Slider::new(&mut self.shape_settings.stroke_width, 0.5..=64.0)
-                                    .suffix(" px"),
-                            );
-                            if self.active_tool == ActiveTool::Line {
-                                ui.horizontal(|ui| {
-                                    ui.label("Extrémité :");
-                                    egui::ComboBox::from_id_salt("line_cap")
-                                        .selected_text(self.shape_settings.line_cap.name())
-                                        .show_ui(ui, |ui| {
-                                            for cap in LineCap::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.shape_settings.line_cap,
-                                                    cap,
-                                                    cap.name(),
-                                                );
-                                            }
-                                        });
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Jonction :");
-                                    egui::ComboBox::from_id_salt("line_join")
-                                        .selected_text(self.shape_settings.line_join.name())
-                                        .show_ui(ui, |ui| {
-                                            for join in LineJoin::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.shape_settings.line_join,
-                                                    join,
-                                                    join.name(),
-                                                );
-                                            }
-                                        });
-                                });
-                            }
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label("Touche S : faire défiler les modes de symétrie.");
-                    }
-                }
-            });
-
-            // Panneau droit : Calques, liste compacte facon Procreate/Photoshop
-            egui::containers::Panel::right("layers_panel")
-                .resizable(false)
-                .default_size(268.0)
-                .show(root_ui, |ui| {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.heading("Calques");
-                        ui.label(format!("{}", self.canvas.layers.len()));
-                    });
-                    ui.label("Double-clic sur un nom pour le renommer.");
-                    ui.separator();
-
-                    let active = self.canvas.active_layer;
-                    let num_layers = self.canvas.layers.len();
-                    let icon_atlas = self.icon_texture.clone();
-                    let thumbnails = self.thumbnails.textures.clone();
-                    let can_delete = num_layers > 1 && active > 0;
-                    let can_up = active + 1 < num_layers;
-                    let can_down = active > 1;
-                    let mut merge_down = false;
-                    let mut flatten = false;
-                    let mut clear_active = false;
-                    let mut active_change = None;
-                    let mut move_up_idx = None;
-                    let mut move_down_idx = None;
-                    let mut blend_mode_change = None;
-                    let mut opacity_change = None;
-                    let mut visibility_change = None;
-                    let mut clipping_change = None;
-                    let mut alpha_lock_change = None;
-                    let mut mask_edit_change = None;
-                    let mut rename_change = None;
-                    let mut renaming = self.renaming_layer.take();
-                    let mask_editing_idx = self.canvas.mask_edit_target();
-
-                    ui.horizontal(|ui| {
-                        if let Some(atlas) = &icon_atlas {
-                            if icon_button_from_atlas(
-                                ui,
-                                atlas,
-                                Icon::AddLayer,
-                                "Nouveau calque",
-                                false,
-                                true,
-                            ) {
-                                self.add_new_layer(device, queue);
-                            }
-                            if icon_button_from_atlas(
-                                ui,
-                                atlas,
-                                Icon::DuplicateLayer,
-                                "Dupliquer le calque actif",
-                                false,
-                                true,
-                            ) {
-                                self.duplicate_active_layer(device, queue);
-                            }
-                            if icon_button_from_atlas(
-                                ui,
-                                atlas,
-                                Icon::DeleteLayer,
-                                "Supprimer le calque actif",
-                                false,
-                                can_delete,
-                            ) {
-                                self.remove_active_layer();
-                            }
-                            if icon_button_from_atlas(
-                                ui,
-                                atlas,
-                                Icon::ClearLayer,
-                                "Effacer le calque actif",
-                                false,
-                                true,
-                            ) {
-                                clear_active = true;
-                            }
-                            if icon_button_from_atlas(
-                                ui,
-                                atlas,
-                                Icon::LayerUp,
-                                "Monter le calque actif",
-                                false,
-                                can_up,
-                            ) {
-                                move_up_idx = Some(active);
-                            }
-                            if icon_button_from_atlas(
-                                ui,
-                                atlas,
-                                Icon::LayerDown,
-                                "Descendre le calque actif",
-                                false,
-                                can_down,
-                            ) {
-                                move_down_idx = Some(active);
-                            }
-                        }
-                        if ui
-                            .button("Fusionner")
-                            .on_hover_text("Fusionner vers le calque inferieur")
-                            .clicked()
-                        {
-                            merge_down = true;
-                        }
-                        if ui.button("Aplatir").clicked() {
-                            flatten = true;
-                        }
-                    });
-
-                    if let Some(layer) = self.canvas.layers.get_mut(active) {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Mode");
-                            let mut current_mode = layer.blend_mode;
-                            egui::ComboBox::from_id_salt(format!("blend_mode_{}", layer.id))
-                                .selected_text(current_mode.as_str())
-                                .show_ui(ui, |ui| {
-                                    for mode in BlendMode::ALL {
-                                        if ui
-                                            .selectable_value(
-                                                &mut current_mode,
-                                                mode,
-                                                mode.as_str(),
-                                            )
-                                            .changed()
-                                        {
-                                            blend_mode_change =
-                                                Some((active, layer.blend_mode, current_mode));
-                                        }
-                                    }
-                                });
-                            ui.label("Opacite");
-                            let mut op = layer.opacity;
-                            let slider_resp = ui
-                                .add(egui::Slider::new(&mut op, 0.0..=1.0).custom_formatter(
-                                    |value, _| format!("{:.0} %", value * 100.0),
-                                ));
-                            if slider_resp.drag_started() {
-                                self.slider_initial_opacity = Some((active, layer.opacity));
-                            }
-                            if slider_resp.changed() {
-                                let old_op = self
-                                    .slider_initial_opacity
-                                    .filter(|(idx, _)| *idx == active)
-                                    .map(|(_, value)| value)
-                                    .unwrap_or(layer.opacity);
-                                self.slider_initial_opacity = Some((active, old_op));
-                                layer.set_opacity(queue, op);
-                                self.canvas.needs_composite = true;
-                            }
-                            let committed = slider_resp.drag_stopped()
-                                || (slider_resp.changed() && !slider_resp.dragged());
-                            if committed
-                                && let Some((idx, old_op)) = self.slider_initial_opacity.take()
-                                && idx == active
-                                && (old_op - op).abs() > 1e-4
-                            {
-                                opacity_change = Some((idx, old_op, op));
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            let mut visible = layer.visible;
                             if let Some(atlas) = &icon_atlas {
-                                let icon = if visible { Icon::Eye } else { Icon::EyeOff };
                                 if icon_button_from_atlas(
                                     ui,
                                     atlas,
-                                    icon,
-                                    "Afficher ou masquer le calque",
+                                    Icon::AddLayer,
+                                    "Nouveau calque",
                                     false,
                                     true,
                                 ) {
-                                    visibility_change = Some((active, visible, !visible));
-                                    visible = !visible;
+                                    self.add_new_layer(device, queue);
+                                }
+                                if icon_button_from_atlas(
+                                    ui,
+                                    atlas,
+                                    Icon::DuplicateLayer,
+                                    "Dupliquer le calque actif",
+                                    false,
+                                    true,
+                                ) {
+                                    self.duplicate_active_layer(device, queue);
+                                }
+                                if icon_button_from_atlas(
+                                    ui,
+                                    atlas,
+                                    Icon::DeleteLayer,
+                                    "Supprimer les calques selectionnés",
+                                    false,
+                                    can_delete,
+                                ) {
+                                    self.remove_selected_layers();
+                                }
+                                if icon_button_from_atlas(
+                                    ui,
+                                    atlas,
+                                    Icon::ClearLayer,
+                                    "Effacer les calques selectionnés",
+                                    false,
+                                    true,
+                                ) {
+                                    clear_active = true;
+                                }
+                                if icon_button_from_atlas(
+                                    ui,
+                                    atlas,
+                                    Icon::LayerUp,
+                                    "Monter les calques selectionnés",
+                                    false,
+                                    can_up,
+                                ) {
+                                    move_up_idx = Some(active);
+                                }
+                                if icon_button_from_atlas(
+                                    ui,
+                                    atlas,
+                                    Icon::LayerDown,
+                                    "Descendre les calques selectionnés",
+                                    false,
+                                    can_down,
+                                ) {
+                                    move_down_idx = Some(active);
                                 }
                             }
-                            layer.visible = visible;
-
-                            let locked = layer.alpha_locked;
                             if ui
-                                .add(egui::Button::new("A").selected(locked))
-                                .on_hover_text("Verrouiller l'alpha existant")
+                                .button("Fusionner")
+                                .on_hover_text("Fusionner vers le calque inferieur")
                                 .clicked()
                             {
-                                alpha_lock_change = Some((active, !locked));
+                                merge_down = true;
                             }
-                            let clipping = layer.clipping;
-                            if ui
-                                .add(egui::Button::new("C").selected(clipping))
-                                .on_hover_text("Ecreter avec le calque inferieur direct")
-                                .clicked()
-                            {
-                                let old = layer.clipping;
-                                layer.set_clipping(queue, !clipping);
-                                self.canvas.needs_composite = true;
-                                clipping_change = Some((active, old, !clipping));
-                            }
-                            let has_mask = layer.mask_cpu.is_some();
-                            let is_editing = mask_editing_idx == Some(active);
-                            if ui
-                                .add_enabled(
-                                    has_mask || !is_editing,
-                                    egui::Button::new("M").selected(is_editing),
-                                )
-                                .on_hover_text("Ajouter ou editer le masque 8 bits")
-                                .clicked()
-                            {
-                                mask_edit_change = Some((active, !is_editing));
+                            if ui.button("Aplatir").clicked() {
+                                flatten = true;
                             }
                         });
-                    }
-                    ui.separator();
 
-                    let list_height = (ui.available_height() - 160.0).clamp(120.0, 360.0);
-                    egui::ScrollArea::vertical()
+                        if let Some(layer) = self.canvas.layers.get_mut(active) {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Mode");
+                                let mut current_mode = layer.blend_mode;
+                                egui::ComboBox::from_id_salt(format!("blend_mode_{}", layer.id))
+                                    .selected_text(current_mode.as_str())
+                                    .show_ui(ui, |ui| {
+                                        for mode in BlendMode::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut current_mode,
+                                                    mode,
+                                                    mode.as_str(),
+                                                )
+                                                .changed()
+                                            {
+                                                blend_mode_change =
+                                                    Some((active, layer.blend_mode, current_mode));
+                                            }
+                                        }
+                                    });
+                                ui.label("Opacite");
+                                let mut op = layer.opacity;
+                                let slider_resp =
+                                    ui.add(egui::Slider::new(&mut op, 0.0..=1.0).custom_formatter(
+                                        |value, _| format!("{:.0} %", value * 100.0),
+                                    ));
+                                if slider_resp.drag_started() {
+                                    self.slider_initial_opacity = Some((active, layer.opacity));
+                                }
+                                if slider_resp.changed() {
+                                    let old_op = self
+                                        .slider_initial_opacity
+                                        .filter(|(idx, _)| *idx == active)
+                                        .map(|(_, value)| value)
+                                        .unwrap_or(layer.opacity);
+                                    self.slider_initial_opacity = Some((active, old_op));
+                                    layer.set_opacity(queue, op);
+                                    self.canvas.needs_composite = true;
+                                }
+                                let committed = slider_resp.drag_stopped()
+                                    || (slider_resp.changed() && !slider_resp.dragged());
+                                if committed
+                                    && let Some((idx, old_op)) = self.slider_initial_opacity.take()
+                                    && idx == active
+                                    && (old_op - op).abs() > 1e-4
+                                {
+                                    opacity_change = Some((idx, old_op, op));
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                let mut visible = layer.visible;
+                                if let Some(atlas) = &icon_atlas {
+                                    let icon = if visible { Icon::Eye } else { Icon::EyeOff };
+                                    if icon_button_from_atlas(
+                                        ui,
+                                        atlas,
+                                        icon,
+                                        "Afficher ou masquer le calque",
+                                        false,
+                                        true,
+                                    ) {
+                                        visibility_change.push((active, visible, !visible));
+                                        visible = !visible;
+                                    }
+                                }
+                                layer.visible = visible;
+
+                                let locked = layer.alpha_locked;
+                                if ui
+                                    .add(egui::Button::new("A").selected(locked))
+                                    .on_hover_text("Verrouiller l'alpha existant")
+                                    .clicked()
+                                {
+                                    alpha_lock_change = Some((active, !locked));
+                                }
+                                let clipping = layer.clipping;
+                                if ui
+                                    .add(egui::Button::new("C").selected(clipping))
+                                    .on_hover_text("Ecreter avec le calque inferieur direct")
+                                    .clicked()
+                                {
+                                    clip_toggle_idx = Some(active);
+                                }
+                                let has_mask = layer.mask_cpu.is_some();
+                                let is_editing = mask_editing_idx == Some(active);
+                                if ui
+                                    .add_enabled(
+                                        has_mask || !is_editing,
+                                        egui::Button::new("M").selected(is_editing),
+                                    )
+                                    .on_hover_text("Ajouter ou editer le masque 8 bits")
+                                    .clicked()
+                                {
+                                    mask_edit_change = Some((active, !is_editing));
+                                }
+                            });
+                        }
+                        ui.separator();
+
+                        let list_height = (ui.available_height() - 160.0).clamp(120.0, 360.0);
+                        egui::ScrollArea::vertical()
                         .id_salt("layers_list_scroll")
                         .auto_shrink([false, false])
                         .max_height(list_height)
                         .show(ui, |ui| {
                             for idx in (0..num_layers).rev() {
-                                let is_active = idx == active;
+                                let is_selected = self.canvas.is_layer_selected(idx);
                                 let is_background = idx == 0;
                                 let layer = &self.canvas.layers[idx];
 
@@ -3774,8 +4352,15 @@ impl DrawingApp {
                                             false,
                                             true,
                                         ) {
-                                            visibility_change =
-                                                Some((idx, layer.visible, !layer.visible));
+                                            if self.canvas.is_layer_selected(idx) {
+                                                for other in self.canvas.selected_layer_indices() {
+                                                    let old = self.canvas.layers[other].visible;
+                                                    visibility_change.push((other, old, !old));
+                                                }
+                                            } else {
+                                                visibility_change
+                                                    .push((idx, layer.visible, !layer.visible));
+                                            }
                                         }
                                     }
 
@@ -3801,10 +4386,20 @@ impl DrawingApp {
                                         } else {
                                             layer.name.clone()
                                         };
-                                        let response =
-                                            ui.selectable_label(is_active, display_title);
+                                        let (shift_held, alt_held) = ui.input(|input| {
+                                            (input.modifiers.shift, input.modifiers.alt)
+                                        });
+                                        let response = ui
+                                            .selectable_label(is_selected, display_title)
+                                            .on_hover_text(
+                                                "Maj+clic : ajouter/retirer de la selection. Alt+clic : ecretrage",
+                                            );
                                         if response.clicked() {
-                                            active_change = Some(idx);
+                                            if alt_held && !is_background {
+                                                clip_toggle_idx = Some(idx);
+                                            } else {
+                                                layer_selection_change = Some((idx, shift_held));
+                                            }
                                         }
                                         if response.double_clicked() {
                                             renaming = Some((idx, layer.name.clone()));
@@ -3866,200 +4461,355 @@ impl DrawingApp {
                             }
                         });
 
-                    if let Some(idx) = active_change {
-                        self.canvas.active_layer = idx;
-                    }
-                    if let Some((idx, old_visible, new_visible)) = visibility_change
-                        && old_visible != new_visible
-                    {
-                        if let Some(layer) = self.canvas.layers.get_mut(idx) {
-                            layer.visible = new_visible;
+                        if let Some((idx, additive)) = layer_selection_change {
+                            let prev = self.canvas.selection_snapshot();
+                            if additive {
+                                self.canvas.toggle_layer_selection(idx);
+                            } else {
+                                self.canvas.select_layer_only(idx);
+                            }
+                            let next = self.canvas.selection_snapshot();
+                            self.canvas.push_layer_selection_change(prev, next);
+                            // `restore_layer_selection_ids` choisit le plus petit ID
+                            // comme actif ; on conserve le calque réellement cliqué.
+                            if self.canvas.is_layer_selected(idx) {
+                                self.canvas.active_layer = idx;
+                            }
                         }
-                        self.canvas.needs_composite = true;
-                        self.canvas.push_undo_action(
-                            crate::canvas::UndoAction::LayerVisibilityChanged {
-                                layer_idx: idx,
-                                old_visible,
-                                new_visible,
-                            },
-                        );
-                    }
-                    if let Some(idx) = move_up_idx
-                        && self.canvas.move_layer_up(idx)
-                    {
-                        self.canvas.push_undo_action(
-                            crate::canvas::UndoAction::LayerOrderChanged {
-                                from_idx: idx,
-                                to_idx: idx + 1,
-                            },
-                        );
-                    }
-                    if let Some(idx) = move_down_idx
-                        && self.canvas.move_layer_down(idx)
-                    {
-                        self.canvas.push_undo_action(
-                            crate::canvas::UndoAction::LayerOrderChanged {
-                                from_idx: idx,
-                                to_idx: idx - 1,
-                            },
-                        );
-                    }
-                    self.renaming_layer = renaming;
-                    if let Some((idx, new_name)) = rename_change {
-                        self.rename_layer(idx, new_name);
-                    }
-                    if let Some((idx, old_mode, new_mode)) = blend_mode_change {
-                        self.canvas.layers[idx].set_blend_mode(queue, new_mode);
-                        self.canvas.needs_composite = true;
-                        self.canvas.push_undo_action(
-                            crate::canvas::UndoAction::LayerBlendModeChanged {
-                                layer_idx: idx,
-                                old_mode,
-                                new_mode,
-                            },
-                        );
-                    }
-                    if let Some((idx, old_op, new_op)) = opacity_change {
-                        self.canvas.push_undo_action(
-                            crate::canvas::UndoAction::LayerOpacityChanged {
-                                layer_idx: idx,
-                                old_opacity: old_op,
-                                new_opacity: new_op,
-                            },
-                        );
-                    }
-                    if let Some((idx, old_clipping, new_clipping)) = clipping_change {
-                        self.canvas.push_undo_action(
-                            crate::canvas::UndoAction::LayerClippingChanged {
-                                layer_idx: idx,
-                                old_clipping,
-                                new_clipping,
-                            },
-                        );
-                    }
-                    if let Some((idx, locked)) = alpha_lock_change {
-                        self.canvas.set_layer_alpha_lock(idx, locked);
-                    }
-                    if let Some((idx, enabled)) = mask_edit_change {
-                        self.canvas.set_mask_editing(device, queue, idx, enabled);
-                    }
-                    if merge_down {
-                        self.merge_active_layer_down(device, queue);
-                    }
-                    if flatten {
-                        self.flatten_layers(device, queue);
-                    }
-                    if clear_active {
-                        self.clear_active_layer(device, queue);
-                    }
+                        let mut visibility_actions = Vec::new();
+                        for (idx, old_visible, new_visible) in visibility_change {
+                            if old_visible == new_visible {
+                                continue;
+                            }
+                            if let Some(layer) = self.canvas.layers.get_mut(idx) {
+                                layer.visible = new_visible;
+                            }
+                            self.canvas.needs_composite = true;
+                            visibility_actions.push(
+                                crate::canvas::UndoAction::LayerVisibilityChanged {
+                                    layer_idx: idx,
+                                    old_visible,
+                                    new_visible,
+                                },
+                            );
+                        }
+                        self.canvas.push_batch(visibility_actions);
+                        if move_up_idx.is_some() {
+                            self.move_selected_layers(true);
+                        }
+                        if move_down_idx.is_some() {
+                            self.move_selected_layers(false);
+                        }
+                        self.renaming_layer = renaming;
+                        if let Some((idx, new_name)) = rename_change {
+                            self.rename_layer(idx, new_name);
+                        }
+                        if let Some((idx, old_mode, new_mode)) = blend_mode_change {
+                            self.canvas.layers[idx].set_blend_mode(queue, new_mode);
+                            self.canvas.needs_composite = true;
+                            self.canvas.push_undo_action(
+                                crate::canvas::UndoAction::LayerBlendModeChanged {
+                                    layer_idx: idx,
+                                    old_mode,
+                                    new_mode,
+                                },
+                            );
+                        }
+                        if let Some((idx, old_op, new_op)) = opacity_change {
+                            self.canvas.push_undo_action(
+                                crate::canvas::UndoAction::LayerOpacityChanged {
+                                    layer_idx: idx,
+                                    old_opacity: old_op,
+                                    new_opacity: new_op,
+                                },
+                            );
+                        }
+                        if let Some(idx) = clip_toggle_idx {
+                            self.toggle_clipping_for_selected(queue, idx);
+                        }
+                        if let Some((_, locked)) = alpha_lock_change {
+                            self.set_alpha_lock_for_selected(locked);
+                        }
+                        if let Some((idx, enabled)) = mask_edit_change {
+                            self.canvas.set_mask_editing(device, queue, idx, enabled);
+                        }
+                        if merge_down {
+                            self.merge_active_layer_down(device, queue);
+                        }
+                        if flatten {
+                            self.flatten_layers(device, queue);
+                        }
+                        if clear_active {
+                            self.clear_selected_layers(device, queue);
+                        }
 
-                    ui.add_space(10.0);
-                    ui.separator();
+                        ui.add_space(10.0);
+                        ui.separator();
 
-                    // Historique visible : 100 actions max, cliquables pour sauter
-                    // directement à l'état correspondant (undo ou redo). La zone
-                    // de défilement occupe toute la hauteur restante du panneau.
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.heading("Historique");
-                    let current_state = self.canvas.history_current_index();
-                    let entries = self.canvas.history_entries(Canvas::MAX_UNDO_ACTIONS);
-                    let total_states = self.canvas.history_state_count();
-                    let history_atlas = self.icon_texture.clone();
-                    let mut jump_target = None;
-                    ui.label(format!("État {current_state} / {total_states}"));
-                    egui::ScrollArea::vertical()
-                        .id_salt("history_scroll")
-                        .auto_shrink([false, false])
-                        .min_scrolled_height(120.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if let Some(atlas) = &history_atlas {
-                                    ui.add(
-                                        egui::Image::new(atlas)
-                                            .uv(Icon::NewFile.uv())
-                                            .fit_to_exact_size(egui::vec2(18.0, 18.0))
-                                            .tint(egui::Color32::from_rgb(176, 184, 200)),
-                                    );
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new("État initial")
-                                            .selected(current_state == 0)
-                                            .min_size(egui::vec2(160.0, 22.0)),
-                                    )
-                                    .clicked()
-                                    && current_state != 0
-                                {
-                                    jump_target = Some(0);
-                                }
-                            });
-                            for entry in entries {
+                        // Historique visible : 100 actions max, cliquables pour sauter
+                        // directement à l'état correspondant (undo ou redo). La zone
+                        // de défilement occupe toute la hauteur restante du panneau.
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.heading("Historique");
+                        let current_state = self.canvas.history_current_index();
+                        let entries = self.canvas.history_entries(Canvas::MAX_UNDO_ACTIONS);
+                        let total_states = self.canvas.history_state_count();
+                        let history_atlas = self.icon_texture.clone();
+                        let mut jump_target = None;
+                        ui.label(format!("État {current_state} / {total_states}"));
+                        egui::ScrollArea::vertical()
+                            .id_salt("history_scroll")
+                            .auto_shrink([false, false])
+                            .min_scrolled_height(120.0)
+                            .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     if let Some(atlas) = &history_atlas {
                                         ui.add(
                                             egui::Image::new(atlas)
-                                                .uv(entry.icon.uv())
+                                                .uv(Icon::NewFile.uv())
                                                 .fit_to_exact_size(egui::vec2(18.0, 18.0))
                                                 .tint(egui::Color32::from_rgb(176, 184, 200)),
                                         );
                                     }
-                                    let prefix = if entry.is_redo { "R: " } else { "U: " };
-                                    let label = format!("{prefix}{}", entry.label);
                                     if ui
                                         .add(
-                                            egui::Button::new(label)
-                                                .selected(entry.state_index == current_state)
+                                            egui::Button::new("État initial")
+                                                .selected(current_state == 0)
                                                 .min_size(egui::vec2(160.0, 22.0)),
                                         )
-                                        .on_hover_text(format!(
-                                            "Aller à l'état {} ({} action{})",
-                                            entry.state_index,
-                                            entry.state_index,
-                                            if entry.state_index > 1 { "s" } else { "" }
-                                        ))
                                         .clicked()
-                                        && entry.state_index != current_state
+                                        && current_state != 0
                                     {
-                                        jump_target = Some(entry.state_index);
+                                        jump_target = Some(0);
                                     }
                                 });
-                            }
-                        });
-                    if let Some(target) = jump_target {
-                        self.jump_history(device, queue, target);
-                    }
-                });
+                                for entry in entries {
+                                    ui.horizontal(|ui| {
+                                        if let Some(atlas) = &history_atlas {
+                                            ui.add(
+                                                egui::Image::new(atlas)
+                                                    .uv(entry.icon.uv())
+                                                    .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                                                    .tint(egui::Color32::from_rgb(176, 184, 200)),
+                                            );
+                                        }
+                                        let prefix = if entry.is_redo { "R: " } else { "U: " };
+                                        let label = format!("{prefix}{}", entry.label);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(label)
+                                                    .selected(entry.state_index == current_state)
+                                                    .min_size(egui::vec2(160.0, 22.0)),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Aller à l'état {} ({} action{})",
+                                                entry.state_index,
+                                                entry.state_index,
+                                                if entry.state_index > 1 { "s" } else { "" }
+                                            ))
+                                            .clicked()
+                                            && entry.state_index != current_state
+                                        {
+                                            jump_target = Some(entry.state_index);
+                                        }
+                                    });
+                                }
+                            });
+                        if let Some(target) = jump_target {
+                            self.jump_history(device, queue, target);
+                        }
+                    },
+                );
+                self.record_dock_panel(
+                    PanelId::Layers,
+                    layers_feedback,
+                    floating_layers,
+                    layers_open,
+                );
+            }
+
+            // Glisser-déposer : une fenêtre déplacée change de zone à la
+            // libération du bouton. L'aperçu suit le pointeur pendant le drag.
+            let feedbacks = [
+                (PanelId::Color, color_feedback),
+                (PanelId::Settings, settings_feedback),
+                (PanelId::Layers, layers_feedback),
+                (PanelId::Brush, brush_feedback),
+            ];
+            let mut drop_request = None;
+            let pointer = ctx.input(|input| input.pointer.latest_pos());
+            let active_drag = feedbacks
+                .iter()
+                .find(|(_, feedback)| feedback.as_ref().is_some_and(|feedback| feedback.dragged))
+                .map(|(id, _)| *id);
+            for (id, feedback) in feedbacks
+                .into_iter()
+                .filter_map(|(id, feedback)| feedback.map(|feedback| (id, feedback)))
+            {
+                if feedback.drag_stopped
+                    && let Some(pos) = feedback.pointer
+                {
+                    let zone =
+                        self.ui_layout
+                            .drop_zone(pos, screen_rect, nav_height, tool_dock_width);
+                    let index = if zone == DockZone::Floating {
+                        None
+                    } else {
+                        self.drop_index(zone, pos)
+                    };
+                    drop_request = Some((
+                        id,
+                        zone,
+                        index,
+                        pos,
+                        feedback.rect.min,
+                        feedback.rect.size(),
+                    ));
+                }
+                if feedback.dragged
+                    && !feedback.drag_stopped
+                    && let Some(pos) = feedback.pointer
+                {
+                    let zone =
+                        self.ui_layout
+                            .drop_zone(pos, screen_rect, nav_height, tool_dock_width);
+                    let preview_rect = match zone {
+                        DockZone::Left => zone_rects[0],
+                        DockZone::Right => zone_rects[1],
+                        DockZone::Bottom => zone_rects[2],
+                        DockZone::Floating => screen_rect,
+                    };
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::unique("dock_drop_preview"),
+                    ));
+                    painter.rect_filled(
+                        preview_rect,
+                        4.0,
+                        egui::Color32::from_rgba_premultiplied(70, 130, 230, 45),
+                    );
+                    painter.rect_stroke(
+                        preview_rect,
+                        4.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 160, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            if let Some((id, zone, index, _, window_pos, size)) = drop_request {
+                if zone == DockZone::Bottom && self.ui_layout.bottom_height <= 0.0 {
+                    self.ui_layout.bottom_height = MIN_BOTTOM_HEIGHT;
+                }
+                self.ui_layout.move_or_swap(id, zone, index);
+                if zone == DockZone::Floating
+                    && let Some(panel) = self.ui_layout.panel_mut(id)
+                {
+                    // Conserve la position visuelle du relachement : le panneau
+                    // ne doit pas sauter sous le pointeur au changement de mode.
+                    panel.floating_pos = Some([window_pos.x, window_pos.y]);
+                    panel.floating_size = Some([size.x, size.y]);
+                }
+                self.save_layout();
+            }
+            // Conserve le geste une image de plus pour ne pas rapatrier la
+            // fenetre a son ancienne position sur l'image du relachement.
+            self.dragging_panel = active_drag;
+
+            // Poignées de redimensionnement des zones ancrées.
+            let mut pending_resize = Vec::new();
+            for (zone, handle_rect) in [
+                (DockZone::Left, zone_rects[0]),
+                (DockZone::Right, zone_rects[1]),
+                (DockZone::Bottom, zone_rects[2]),
+            ] {
+                let has_panel = self
+                    .ui_layout
+                    .panels_in_zone(zone)
+                    .iter()
+                    .any(|id| self.ui_layout.panel(*id).is_some_and(|p| p.open));
+                if !has_panel || !handle_rect.is_positive() {
+                    continue;
+                }
+                let handle = if zone == DockZone::Bottom {
+                    egui::Rect::from_min_max(
+                        egui::pos2(handle_rect.left(), handle_rect.top() - 4.0),
+                        egui::pos2(handle_rect.right(), handle_rect.top() + 2.0),
+                    )
+                } else {
+                    let edge = if zone == DockZone::Left {
+                        handle_rect.right()
+                    } else {
+                        handle_rect.left()
+                    };
+                    egui::Rect::from_min_max(
+                        egui::pos2(edge - 3.0, handle_rect.top()),
+                        egui::pos2(edge + 3.0, handle_rect.bottom()),
+                    )
+                };
+                let response = egui::Area::new(egui::Id::unique(("dock_resize", zone.as_str())))
+                    .fixed_pos(handle.min)
+                    .movable(false)
+                    .order(egui::Order::Foreground)
+                    .show(&ctx, |ui| {
+                        let (rect, response) =
+                            ui.allocate_exact_size(handle.size(), egui::Sense::drag());
+                        ui.painter().rect_filled(
+                            rect,
+                            2.0,
+                            egui::Color32::from_rgba_premultiplied(90, 150, 235, 120),
+                        );
+                        response
+                    });
+                let drag_resp = response.inner;
+                if drag_resp.dragged()
+                    && let Some(pos) = pointer
+                {
+                    let size = match zone {
+                        DockZone::Left => pos.x - handle_rect.left(),
+                        DockZone::Right => handle_rect.right() - pos.x,
+                        DockZone::Bottom => handle_rect.bottom() - pos.y,
+                        DockZone::Floating => 0.0,
+                    };
+                    pending_resize.push((zone, size));
+                }
+            }
+            if !pending_resize.is_empty() {
+                for (zone, size) in pending_resize {
+                    self.ui_layout.resize_zone(zone, size);
+                }
+                self.save_layout();
+            }
+
+            // Rafraîchit les zones après un éventuel dépôt/redimensionnement.
+            zone_rects = self.ui_layout.zone_rects(
+                screen_rect,
+                nav_height,
+                tool_dock_width,
+                egui::vec2(320.0, 240.0),
+            );
         }
 
-        // Rendu de la loupe circulaire Pipette lors du maintien d'Alt
-        let ppp = root_ui.ctx().pixels_per_point();
-        let screen_rect = root_ui
-            .ctx()
-            .input(|i| i.raw.screen_rect)
-            .unwrap_or(root_ui.clip_rect());
-        let physical_screen_size = [screen_rect.width() * ppp, screen_rect.height() * ppp];
-        self.physical_screen_size = physical_screen_size;
-
-        // Calcul précis du viewport central délimité par les panneaux d'outils et de calques
+        // Calcul précis du viewport central délimité par les zones ancrées.
         let viewport_rect = if self.ui_visible {
-            let avail = root_ui.available_rect_before_wrap();
-            if avail.is_positive() && avail.width() > 50.0 && avail.height() > 50.0 {
-                avail
+            let center = egui::Rect::from_min_max(
+                egui::pos2(zone_rects[0].right(), screen_rect.top() + nav_height),
+                egui::pos2(zone_rects[1].left(), zone_rects[2].top()),
+            );
+            if center.width() > 50.0 && center.height() > 50.0 {
+                center
             } else {
-                let mut vr = screen_rect;
-                vr.min.y += 36.0;
-                if self.canvas.has_selection
-                    || self.canvas.transform_session.is_active
-                    || self.active_tool == ActiveTool::RectSelection
-                    || self.active_tool == ActiveTool::LassoSelection
-                    || self.active_tool == ActiveTool::Transform
-                {
-                    vr.min.y += 32.0;
+                // Garde de secours si l'écran est trop petit pour les zones.
+                let avail = root_ui.available_rect_before_wrap();
+                if avail.is_positive() && avail.width() > 50.0 && avail.height() > 50.0 {
+                    avail
+                } else {
+                    let mut vr = screen_rect;
+                    vr.min.y += nav_height;
+                    vr.min.x += 52.0 + 240.0;
+                    vr.max.x -= 240.0;
+                    vr
                 }
-                vr.min.x += 292.0;
-                vr.max.x -= 240.0;
-                vr
             }
         } else {
             screen_rect
@@ -4079,7 +4829,11 @@ impl DrawingApp {
         };
         self.canvas_content_rect = Some(canvas_content_rect);
 
-        if self.is_alt_pressed && !self.brush_popup_open {
+        let loupe_ppp = root_ui.ctx().pixels_per_point();
+        if self.is_alt_pressed
+            && !self.brush_popup_open
+            && self.is_pointer_over_canvas(self.cursor_screen_pos, loupe_ppp)
+        {
             let canvas_pos = self.canvas.screen_to_canvas(
                 self.cursor_screen_pos,
                 physical_screen_size,
@@ -4884,7 +5638,6 @@ impl DrawingApp {
         }
 
         // Volet flottant basculé par clic droit, dessiné en dernier pour rester au-dessus.
-        let ctx = root_ui.ctx().clone();
         self.brush_popup_ui(&ctx, ppp);
 
         // Changer d'outil abandonne une polyligne incomplète.
@@ -5605,5 +6358,230 @@ mod perf_tests {
         assert_eq!(stats.render_p95_ms(), 5.0);
         assert_eq!(stats.present_p95_ms(), 6.0);
         assert_eq!(stats.poll_p95_ms(), 7.0);
+    }
+}
+
+#[cfg(test)]
+mod dock_window_tests {
+    use super::*;
+
+    fn input(screen: egui::Rect, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// Un glisser de la barre de titre doit etre visible par le code qui
+    /// decide du changement de zone, sinon les fenetres ne sont pas ancrables.
+    #[test]
+    fn title_bar_drag_is_reported_to_the_docking_code() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(60.0, 40.0), egui::vec2(220.0, 300.0));
+        let title = egui::pos2(rect.min.x + 80.0, rect.min.y + 12.0);
+
+        // La premiere image d'une fenetre est une passe de dimensionnement :
+        // ses widgets ne participent pas encore au test de collision.
+        let mut steps = vec![
+            vec![egui::Event::PointerMoved(title)],
+            vec![egui::Event::PointerMoved(title)],
+        ];
+        steps.push(vec![egui::Event::PointerButton {
+            pos: title,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        for step in 1..=4 {
+            steps.push(vec![egui::Event::PointerMoved(
+                title + egui::vec2(30.0 * step as f32, 0.0),
+            )]);
+        }
+        steps.push(vec![egui::Event::PointerButton {
+            pos: title + egui::vec2(120.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+
+        let mut open = true;
+        let mut dragging = false;
+        let mut dragged = false;
+        let mut stopped = false;
+        let mut last_rect = rect;
+        for events in steps {
+            let sync_pos = !dragging;
+            let mut output = ctx.run_ui(input(screen, events), |_| {
+                if let Some(feedback) = DrawingApp::show_dock_panel(
+                    &ctx,
+                    PanelId::Color,
+                    rect,
+                    false,
+                    sync_pos,
+                    &mut open,
+                    |ui| {
+                        ui.label("contenu de test");
+                    },
+                ) {
+                    dragged |= feedback.dragged;
+                    stopped |= feedback.drag_stopped;
+                    last_rect = feedback.rect;
+                    dragging = feedback.dragged;
+                }
+            });
+            output.textures_delta.clear();
+        }
+
+        assert!(
+            dragged,
+            "le glisser sur la barre de titre doit etre signale au code d'ancrage"
+        );
+        assert!(stopped, "le relachement doit etre signale");
+        assert!(
+            (last_rect.size() - rect.size()).length() < 2.0,
+            "un panneau ancre doit remplir son rectangle"
+        );
+        assert!(
+            last_rect.min.x > rect.min.x + 50.0,
+            "la fenetre doit suivre le pointeur pendant le glisser"
+        );
+    }
+
+    /// Une fenetre flottante ne doit pas additionner le delta total a une
+    /// position deja deplacee, sinon elle s'enfuit hors de l'ecran.
+    #[test]
+    fn floating_drag_follows_pointer_without_acceleration() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(340.0, 160.0), egui::vec2(380.0, 300.0));
+        let title = egui::pos2(rect.min.x + 80.0, rect.min.y + 12.0);
+
+        let mut steps = vec![
+            vec![egui::Event::PointerMoved(title)],
+            vec![egui::Event::PointerMoved(title)],
+        ];
+        steps.push(vec![egui::Event::PointerButton {
+            pos: title,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        for step in 1..=4 {
+            steps.push(vec![egui::Event::PointerMoved(
+                title + egui::vec2(30.0 * step as f32, 0.0),
+            )]);
+        }
+        steps.push(vec![egui::Event::PointerButton {
+            pos: title + egui::vec2(120.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+
+        let mut open = true;
+        let mut dragging = false;
+        let mut last_rect = rect;
+        for events in steps {
+            let sync_pos = !dragging;
+            let mut output = ctx.run_ui(input(screen, events), |_| {
+                if let Some(feedback) = DrawingApp::show_dock_panel(
+                    &ctx,
+                    PanelId::Brush,
+                    rect,
+                    true,
+                    sync_pos,
+                    &mut open,
+                    |ui| {
+                        ui.label("pinceau");
+                    },
+                ) {
+                    last_rect = feedback.rect;
+                    dragging = feedback.dragged;
+                }
+            });
+            output.textures_delta.clear();
+        }
+
+        let travelled = last_rect.min.x - rect.min.x;
+        assert!(
+            (travelled - 120.0).abs() < 12.0,
+            "la fenetre flottante doit suivre le pointeur sans accelerer, debordement : {travelled}"
+        );
+    }
+
+    /// Le glisser de la fenetre ne doit pas voler les clics des widgets du panneau.
+    #[test]
+    fn window_content_remains_clickable() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(60.0, 40.0), egui::vec2(220.0, 300.0));
+        let mut open = true;
+        let mut clicks = 0;
+        let mut button_rect = rect;
+
+        // Deux images d'attente : les widgets de la premiere passe ne sont pas
+        // encore connus du test de collision d'egui.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input(screen, Vec::new()), |_| {
+                DrawingApp::show_dock_panel(
+                    &ctx,
+                    PanelId::Color,
+                    rect,
+                    false,
+                    true,
+                    &mut open,
+                    |ui| {
+                        button_rect = ui.button("bouton").rect;
+                    },
+                );
+            });
+            output.textures_delta.clear();
+        }
+
+        let button = button_rect.center();
+        let events = vec![
+            vec![egui::Event::PointerMoved(button)],
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        ];
+        let mut last_rect = rect;
+        for step in events {
+            let mut output = ctx.run_ui(input(screen, step), |_| {
+                if let Some(feedback) = DrawingApp::show_dock_panel(
+                    &ctx,
+                    PanelId::Color,
+                    rect,
+                    false,
+                    true,
+                    &mut open,
+                    |ui| {
+                        if ui.button("bouton").clicked() {
+                            clicks += 1;
+                        }
+                    },
+                ) {
+                    last_rect = feedback.rect;
+                }
+            });
+            output.textures_delta.clear();
+        }
+
+        assert_eq!(clicks, 1, "un bouton du panneau doit rester cliquable");
+        assert!(
+            (last_rect.min - rect.min).length() < 2.0,
+            "un clic sur un bouton ne doit pas deplacer la fenetre"
+        );
     }
 }

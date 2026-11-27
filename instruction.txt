@@ -1,0 +1,200 @@
+PRISE EN MAIN - logiciel-dessin, branche perf-fork
+Date : 2026-11-27
+
+1. OBJET DE CE DOCUMENT
+
+Ce fichier accompagne la copie de travail que tu vas cloner. Il decrit la
+demarche exacte pour reconstituer l'environnement, les commandes a lancer,
+l'etat courant du code, l'architecture des fenetres ancrables et les points
+a controler a la main. Le retour visuel prime sur les tests automatiques :
+les tests etaient verts alors que le glisser-déposer des fenetres ne
+fonctionnait pas en conditions reelles.
+
+Aucun commit et aucun push n'ont ete effectues. Les modifications sont
+uniquement dans l'arbre de travail.
+
+2. CLONER ET SE PLACER SUR LA BRANCHE
+
+    git clone https://github.com/Maitr-Source/logiciel-dessin
+    cd logiciel-dessin
+    git checkout perf-fork
+    git status --short
+
+Tu dois voir des fichiers modifies (README.md, LISEZMOI.txt, CHANGELOG.md,
+src/app.rs, src/brush.rs, src/canvas.rs, src/lib.rs, src/main.rs,
+src/shape.rs) et de nouveaux fichiers (src/ui_layout.rs,
+tests/ui_layout_tests.rs, tests/symmetry_shape_tests.rs,
+tests/layer_multiselect_tests.rs, tests/ui_integration_tests.rs,
+instruction.txt). Ne pas les ecraser.
+
+3. ENVIRONNEMENT
+
+Rust stable, edition 2024 (1.85 ou plus recent). Adaptateur graphique
+compatible DirectX 12, Vulkan ou Metal.
+
+Dans cette copie de travail, .cargo/config.toml redirige crates-io vers
+vendor/. Ces deux elements sont ignores par Git : garde-les ensemble pour
+travailler hors ligne. N'ajoute pas de dependance absente de vendor/ si le
+build doit rester hors ligne.
+
+Les commandes Cargo utilisent -j 1 dans cet environnement. `cargo fmt` ne
+prend pas de -j.
+
+4. COMMANDES DE VALIDATION, DANS L'ORDRE
+
+    cargo fmt
+    cargo fmt -- --check
+    cargo check -j 1
+    cargo clippy -j 1 --all-targets -- -D warnings
+    cargo test -j 1
+    cargo build --release -j 1
+
+Attendu : aucune diff de formatage, aucun avertissement Clippy, 299 tests
+vertes (13 tests de bibliotheque, 286 tests d'integration, 0 test de doc),
+build release termine sans erreur.
+
+Lancer l'application :
+
+    cargo run --release -j 1
+
+ou directement target/release/logiciel-dessin.exe. En release,
+src/main.rs applique windows_subsystem = "windows" : pas de console.
+Le journal d'erreurs est ecrit dans atelier-dessin.log a cote de
+l'executable.
+
+5. ETAT COURANT
+
+Fonctionnalites deja en place et validees par les tests :
+
+- Rendu GPU wgpu 30, 13 modes de fusion, ecretage par le calque inferieur
+  direct, masques 8 bits, verrouillage alpha, cache de composition invalide
+  par composition_generation.
+- Aplatissement et fusion en une seule entree d'historique, avec fidelite
+  des couleurs a la fusion.
+- Barre de menu a categories non defilantes (Fichier, Edition, Affichage),
+  dock d'outils lateral en grille 1 colonne x n lignes, icones proceduraux
+  d'un atlas 8 x 6, aucun emoji. Logo identique dans l'app, la barre de titre
+  et la barre des taches Windows.
+- Roue HUE visible en permanence, saisie HEX / RGB / HSV, nuancier LRU.
+- Sept modes de symetrie en liste deroulante ; Maj carre/cercle, Alt centre,
+  Maj+Alt combine ; la symetrie des formes est appliquee a la geometrie avant
+  rastérisation, pas aux dabs.
+- Selection multiple de calques avec Maj, undo par lot, changements de
+  selection annulables.
+- Historique scrollable sur toute la hauteur disponible, 100 entrees.
+- Popup de pinceau au pointeur uniquement sur le canevas, position figee a
+  l'ouverture, fermeture au choix d'un pinceau.
+- Tab bascule le HUD sans selectionner un outil du dock gauche.
+- Panoramique avec Ctrl + molette.
+- Quatre panneaux de contenu en fenetres : Couleur, Reglages, Calques,
+  Pinceau. Zones gauche, droite, bas, plus mode flottant. Persistance dans
+  %APPDATA%/logiciel-dessin/layout.txt sous Windows,
+  $HOME/.config/logiciel-dessin/layout.txt ailleurs.
+
+6. ARCHITECTURE DES FENETRES ANCRABLES
+
+src/ui_layout.rs
+- DockLayout : etat complet (zones, ordre des panneaux, largeurs, hauteur,
+  positions et tailles flottantes).
+- PanelId : Color, Settings, Layers, Brush.
+- DockZone : Left, Right, Bottom, Floating.
+- zone_rects() : rectangles des trois zones a partir du screen_rect, de la
+  hauteur de la barre et de la largeur du dock d'outils.
+- drop_zone() : zone cible a partir de la position du pointeur ; le centre du
+  canevas signifie Floating.
+- move_or_swap() : deplacement avec insertion par index ou echange quand la
+  cible est deja occupee.
+- resize_zone() : bornes 160 a 520 px sur les cotes, 100 a 520 px en bas.
+- floating_rect() : rectangle flottant borne a l'ecran.
+- load() / save() : format texte ligne par ligne, tolerant aux entrees
+  inconnues, ecriture atomique.
+
+src/app.rs
+- DrawingApp.ui_layout : instance chargee dans DrawingApp::new().
+- DrawingApp.dragging_panel : identifiant du panneau en cours de glisser.
+- docked_panel_rects() : repartition des panneaux dans les zones avec un
+  espace de 6 px entre eux.
+- show_dock_panel() : cree la fenetre egui, lit le feedback de drag, force le
+  remplissage de la zone pour les panneaux ancrés.
+- record_dock_panel() : enregistre open, position et taille flottantes, et
+  le dernier rectangle observe pour calculer les index de depot.
+- drop_index() : index d'insertion dans une zone d'apres le pointeur.
+- render_ui() : affiche les quatre fenetres, trace l'aperçu de zone, applique
+  le depot au relachement, dessine les poignees de redimensionnement et
+  adapte le viewport du canevas aux zones.
+- save_layout() : appele apres tout changement de disposition.
+
+Tests associes :
+- tests/ui_layout_tests.rs : modele, zones, deplacement, echange,
+  redimensionnement, persistance.
+- tests/ui_integration_tests.rs : rendu, depot de Couleur de gauche vers
+  droite via render_ui, redimensionnement par poignee, symetrie des formes,
+  undo par lot.
+- src/app.rs, module dock_window_tests : signalement du drag de la barre de
+  titre, suivi sans acceleration d'une fenetre flottante, clic d'un bouton
+  du contenu.
+
+7. POURQUOI LE GLISSER NE FONCTIONNAIT PAS, ET CORRECTION
+
+egui 0.37 deplace une fenetre en mode TitleBar par le widget interne
+__title_click. Le deplacement est applique avant Area::begin, puis le pivot
+est restaure : inner.response.dragged() et drag_stopped() restent faux. Le
+code d'ancrage ne voyait donc jamais le geste, meme si la fenetre bougeait.
+
+Corrections appliquees :
+- show_dock_panel() utilise .drag_area(egui::WindowDrag::Anywhere). Le geste
+  est alors porte par la reponse de la fenetre elle-meme. Les widgets
+  interactifs du contenu gardent la priorite au test de collision.
+- DrawingApp.dragging_panel suspend .current_pos() pendant le glisser et sur
+  l'image du relachement. Sans cela, egui rapatrie la fenetre a son ancienne
+  position avant que DockLayout soit mis a jour.
+- record_dock_panel() n'enregistre plus la position flottante observee
+  pendant le drag : reinjecter cette position faisait additionner le delta
+  total et la fenetre s'enfuyait hors de l'ecran.
+- Les panneaux ancres allouent l'espace restant dans leur contenu. egui 0.37
+  ignore fixed_size pour une fenetre non redimensionnable et dimensionne sur
+  le contenu ; sans cela le panneau ne remplissait pas sa zone.
+- Un depot en flottant conserve la position visuelle du relachement au lieu
+  de placer le coin superieur sous le pointeur.
+
+Attention pour les tests headless : la premiere image d'une fenetre est une
+passe de dimensionnement. Ses widgets ne participent pas encore au test de
+collision d'egui. Il faut deux images sans evenement avant le press.
+
+8. CONTROLES MANUELS A EFFECTUER
+
+Lancer l'executable release, fermer la fenetre d'accueil et eventuellement
+la modale de recuperation d'autosave, puis verifier :
+
+- Glisser Couleur par sa barre de titre de la zone gauche vers la zone
+  droite : un apercu bleu apparait dans la zone cible, et le panneau s'ancre
+  a droite au relachement. Verifier aussi le depot en bas (la zone basse
+  apparait si sa hauteur etait a zero).
+- Glisser un panneau sur le centre du canevas : il devient flottant et reste
+  a l'endroit ou il a ete relache, sans fuir ni sauter sous le pointeur.
+- Glisser un panneau entre deux autres dans une zone : il doit s'inserer a
+  l'index voulu, et l'ordre est conserve au redemarrage.
+- Redimensionner la zone gauche par son separateur : la largeur varie entre
+  160 et 520 px et le canevas suit sans recouvrement. Meme controle pour la
+  zone droite et la zone basse.
+- Redimensionner une fenetre flottante par ses bords.
+- Dans une fenetre, cliquer un bouton, deplacer un curseur et faire defiler
+  une liste : ces widgets doivent repondre normalement malgré le drag
+  autorise sur le corps de la fenetre.
+- Redemarrer l'app : la disposition doit etre restoree depuis layout.txt.
+- Le menu Affichage doit permettre de réinitialiser la disposition.
+- Verifier que Tab bascule le HUD sans selectionner un outil du dock,
+  Ctrl + molette deplace la vue, et que les formes avec Maj, Alt et un mode
+  de symetrie radial sont correctes.
+- Verifier que l'icone de la barre des taches est identique a celle de l'app.
+
+9. ARTEFACTS ET POINTS D'ATTENTION
+
+Conserver target/release/logiciel-dessin.exe et
+target/release/liblogiciel_dessin.rlib. Ils sont regeneres apres la derniere
+validation. Ne pas les supprimer.
+
+Ne pas commit ni push sans demande explicite. Ne pas ajouter de canevas
+tuilé ni d'import/export OpenRaster. Les textes du projet doivent rester en
+ASCII avec accents francais uniquement, sans emoji ni glyphe decoratif
+(le test tests/text_sanity_tests.rs le verifie).

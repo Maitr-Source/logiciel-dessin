@@ -269,6 +269,59 @@ impl SymmetrySettings {
     }
 }
 
+/// Applique la transformation de symétrie à un point de la toile.
+///
+/// L'index 0 (comme le mode [`SymmetryMode::None`]) renvoie le point inchangé.
+/// La convention est exactement celle de [`transform_dab`] :
+/// - `Horizontal` et `Vertical` miroitent autour de l'axe médian de la toile
+///   (`y = height / 2` et `x = width / 2`) ;
+/// - `Quad` combine les deux miroirs selon les bits de `index` : bit 0 pour le
+///   miroir horizontal, bit 1 pour le miroir vertical ;
+/// - `Radial2`, `Radial4` et `Radial8` tournent autour du centre de la toile
+///   d'un angle `-2 * PI * index / steps`, dans la convention de
+///   [`rotate_2d`] (x vers y, visuellement horaire car l'axe y descend).
+///
+/// Cette fonction est aussi utilisée par les formes pour transformer leurs
+/// extrémités avant rastérisation, afin que formes et dabs partagent la même
+/// géométrie de symétrie.
+pub fn transform_point(
+    point: [f32; 2],
+    mode: SymmetryMode,
+    index: usize,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> [f32; 2] {
+    if index == 0 || mode == SymmetryMode::None {
+        return point;
+    }
+
+    match mode {
+        SymmetryMode::None => point,
+        SymmetryMode::Horizontal => [point[0], canvas_height as f32 - point[1]],
+        SymmetryMode::Vertical => [canvas_width as f32 - point[0], point[1]],
+        SymmetryMode::Quad => {
+            let mut out = point;
+            let mirror_h = index & 1 != 0;
+            let mirror_v = index & 2 != 0;
+            if mirror_h {
+                out[0] = canvas_width as f32 - point[0];
+            }
+            if mirror_v {
+                out[1] = canvas_height as f32 - point[1];
+            }
+            out
+        }
+        SymmetryMode::Radial2 | SymmetryMode::Radial4 | SymmetryMode::Radial8 => {
+            let steps = mode.count();
+            let theta = -2.0 * std::f32::consts::PI * (index as f32 / steps as f32);
+            let cx = canvas_width as f32 * 0.5;
+            let cy = canvas_height as f32 * 0.5;
+            let rotated = rotate_2d([point[0] - cx, point[1] - cy], theta);
+            [cx + rotated[0], cy + rotated[1]]
+        }
+    }
+}
+
 /// Applique une symétrie à un dab source. L'index 0 est toujours le dab
 /// original : les positions, angles et inclinaisons sont transformés ensemble.
 pub fn transform_dab(
@@ -282,19 +335,16 @@ pub fn transform_dab(
         return dab;
     }
 
-    let cx = canvas_width as f32 * 0.5;
-    let cy = canvas_height as f32 * 0.5;
     let mut out = dab;
+    out.position = transform_point(dab.position, mode, index, canvas_width, canvas_height);
 
     match mode {
         SymmetryMode::None => {}
         SymmetryMode::Horizontal => {
-            out.position[1] = canvas_height as f32 - dab.position[1];
             out.angle = -dab.angle;
             out.tilt = [dab.tilt[0], -dab.tilt[1]];
         }
         SymmetryMode::Vertical => {
-            out.position[0] = canvas_width as f32 - dab.position[0];
             out.angle = std::f32::consts::PI - dab.angle;
             out.tilt = [-dab.tilt[0], dab.tilt[1]];
         }
@@ -302,12 +352,10 @@ pub fn transform_dab(
             let mirror_h = index & 1 != 0;
             let mirror_v = index & 2 != 0;
             if mirror_h {
-                out.position[0] = canvas_width as f32 - dab.position[0];
                 out.angle = std::f32::consts::PI - out.angle;
                 out.tilt[0] = -out.tilt[0];
             }
             if mirror_v {
-                out.position[1] = canvas_height as f32 - dab.position[1];
                 out.angle = -out.angle;
                 out.tilt[1] = -out.tilt[1];
             }
@@ -315,11 +363,6 @@ pub fn transform_dab(
         SymmetryMode::Radial2 | SymmetryMode::Radial4 | SymmetryMode::Radial8 => {
             let steps = mode.count();
             let theta = -2.0 * std::f32::consts::PI * (index as f32 / steps as f32);
-            let cos_t = theta.cos();
-            let sin_t = theta.sin();
-            let dx = dab.position[0] - cx;
-            let dy = dab.position[1] - cy;
-            out.position = [cx + dx * cos_t - dy * sin_t, cy + dx * sin_t + dy * cos_t];
             out.angle = dab.angle + theta;
             out.tilt = rotate_2d(dab.tilt, theta);
         }

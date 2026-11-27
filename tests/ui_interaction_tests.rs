@@ -2,7 +2,9 @@
 
 mod common;
 
-use logiciel_dessin::app::{DrawingApp, clear_keyboard_focus, should_consume_tab};
+use logiciel_dessin::app::{
+    DrawingApp, clear_keyboard_focus, should_activate_loupe, should_consume_tab,
+};
 
 #[test]
 fn tab_is_consumed_only_on_a_fresh_press_outside_text_input() {
@@ -10,6 +12,15 @@ fn tab_is_consumed_only_on_a_fresh_press_outside_text_input() {
     assert!(!should_consume_tab(false, false, false));
     assert!(!should_consume_tab(true, true, false));
     assert!(!should_consume_tab(true, false, true));
+}
+
+#[test]
+fn alt_loupe_is_limited_to_the_canvas() {
+    assert!(should_activate_loupe(true, true, false, false));
+    assert!(!should_activate_loupe(true, false, false, false));
+    assert!(!should_activate_loupe(true, true, true, false));
+    assert!(!should_activate_loupe(true, true, false, true));
+    assert!(!should_activate_loupe(false, true, false, false));
 }
 
 #[test]
