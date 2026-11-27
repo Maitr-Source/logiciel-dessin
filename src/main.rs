@@ -719,7 +719,21 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {}
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Pendant un trait ou un panoramique, ne jamais bloquer l'event loop :
+        // ControlFlow::Poll genere des RedrawRequests immediats pour que le
+        // tracé suive la souris a la milliseconde pres.
+        let should_poll = self.is_left_pressed
+            || self
+                .app_state
+                .as_ref()
+                .is_some_and(|app| app.is_drawing || app.is_panning);
+        event_loop.set_control_flow(if should_poll {
+            ControlFlow::Poll
+        } else {
+            ControlFlow::Wait
+        });
+    }
 }
 
 fn main() {

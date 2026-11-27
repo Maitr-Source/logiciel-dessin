@@ -3,6 +3,7 @@ use crate::icons::Icon;
 use crate::layer::{BlendMode, Layer, LayerUniform};
 use crate::project;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use wgpu::util::DeviceExt;
 
 /// Attend un mapping de buffer avec une borne temporelle : le rendu UI n'est
@@ -484,6 +485,25 @@ pub enum UndoAction {
         prev_active: usize,
         layer_count: usize,
     },
+    /// Plusieurs actions annulables en une seule entrée d'historique.
+    ///
+    /// Invariant d'indices : les actions sont enregistrées dans l'ordre où elles
+    /// ont été appliquées. Chaque index se réfère à l'état de la pile au moment
+    /// de l'action correspondante. `undo` les applique en ordre inverse,
+    /// `redo` en ordre direct. En conséquence :
+    /// - les suppressions d'une même rafale doivent être listées du plus haut
+    ///   index vers le plus bas (pour que les indices restent valides quand on
+    ///   les rejoue en ordre direct) ;
+    /// - les réinsertions doivent être listées du plus bas vers le plus haut.
+    Batch {
+        actions: Vec<UndoAction>,
+    },
+    /// Changement de la sélection multiple de calques. Les identifiants sont
+    /// stables (IDs de `Layer`) et non des indices de pile.
+    SelectionChanged {
+        prev_ids: Vec<usize>,
+        next_ids: Vec<usize>,
+    },
     LayerCleared {
         layer_idx: usize,
         saved_texture: wgpu::Texture,
@@ -567,6 +587,11 @@ impl UndoAction {
             Self::LayerCleared { layer_idx, .. } => {
                 format!("Calque effacé - {}", layer_idx.saturating_add(1))
             }
+            Self::Batch { actions } => match actions.first() {
+                Some(first) => format!("{} calques - {}", actions.len(), first.label()),
+                None => "Lot d'actions".to_string(),
+            },
+            Self::SelectionChanged { .. } => "Sélection de calques".to_string(),
         }
     }
 
@@ -587,6 +612,8 @@ impl UndoAction {
             Self::CanvasResized { .. } => Icon::Resize,
             Self::LayerAlphaLockChanged { .. } => Icon::Layer,
             Self::LayerCleared { .. } => Icon::ClearLayer,
+            Self::Batch { actions } => actions.first().map_or(Icon::Layer, UndoAction::icon),
+            Self::SelectionChanged { .. } => Icon::Layer,
         }
     }
 }
@@ -697,6 +724,10 @@ pub struct Canvas {
     pub height: u32,
     pub layers: Vec<Layer>,
     pub active_layer: usize,
+    /// IDs stables des calques sélectionnés. Contient toujours l'ID du calque
+    /// actif après `reconcile_layer_selection`; le calque actif reste unique
+    /// pour la peinture.
+    pub selected_layer_ids: BTreeSet<usize>,
     pub composite_texture: wgpu::Texture,
     pub composite_view: wgpu::TextureView,
     pub ping_pong_texture: wgpu::Texture,
@@ -718,6 +749,20 @@ pub struct Canvas {
     // Réutilisé par `composite` pour éviter une allocation à chaque frame.
     visible_layer_scratch: Vec<usize>,
 
+    // Cache de bind groups de composition pré-alloués (un par calque, deux
+    // variantes selon la texture source : composite_view ou ping_pong_view).
+    // Évite de recréer un BindGroup driver-side à chaque frame de redraw.
+    composite_bg_from_composite: Vec<wgpu::BindGroup>,
+    composite_bg_from_pingpong: Vec<wgpu::BindGroup>,
+    /// Génération structurelle ayant servi à construire les caches ci-dessus.
+    /// Incrémentée par toute mutation qui change les vues liées aux calques.
+    pub composition_generation: u64,
+    composite_bg_generation: u64,
+    /// Signature (id, clipping, présence d'un masque) des calques liés par le
+    /// cache. Sert de garde-fou si un appelant mute un `Layer` sans passer par
+    /// les méthodes d'invalidation du Canvas.
+    composite_bg_signature: Vec<(usize, bool, bool)>,
+
     // Dabs accumulés pour le calcul du dirty-rect au commit du trait
     pub accumulated_dabs: Vec<DabInstance>,
 
@@ -728,6 +773,11 @@ pub struct Canvas {
     stroke_uniform_buffer: wgpu::Buffer,
     pub is_stroke_active: bool,
     pub is_stroke_erase: bool,
+
+    // Snapshot réutilisé pour le verrouillage alpha (évite une alloc full-canvas par trait).
+    alpha_lock_snapshot: Option<wgpu::Texture>,
+    alpha_lock_snapshot_view: Option<wgpu::TextureView>,
+    alpha_lock_bind_group: Option<wgpu::BindGroup>,
 
     // GPU resources
     canvas_uniform_buffer: wgpu::Buffer,
@@ -780,7 +830,6 @@ pub struct Canvas {
 
     pub needs_composite: bool,
 }
-
 impl Canvas {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
         let layer_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1072,6 +1121,35 @@ impl Canvas {
         });
         let ping_pong_view = ping_pong_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // Pré-allocation des bind groups de composition (un par calque, deux
+        // variantes selon la texture source : composite_view ou ping_pong_view).
+        let mut composite_bg_from_composite = Vec::with_capacity(layers.len());
+        let mut composite_bg_from_pingpong = Vec::with_capacity(layers.len());
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            composite_bg_from_composite.push(Self::make_composite_bind_group(
+                device,
+                layer,
+                layer_idx,
+                &layers,
+                &composite_view,
+                &layer_blit_bind_group_layout,
+                &layer_sampler,
+                &clip_fallback_view,
+                &mask_fallback_view,
+            ));
+            composite_bg_from_pingpong.push(Self::make_composite_bind_group(
+                device,
+                layer,
+                layer_idx,
+                &layers,
+                &ping_pong_view,
+                &layer_blit_bind_group_layout,
+                &layer_sampler,
+                &clip_fallback_view,
+                &mask_fallback_view,
+            ));
+        }
+
         let stroke_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Stroke Scratch Texture"),
             size: wgpu::Extent3d {
@@ -1141,6 +1219,48 @@ impl Canvas {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&layer_sampler),
+                },
+            ],
+        });
+
+        // Snapshot réutilisé pour le verrouillage alpha : taille canvas, alloué une seule fois.
+        let alpha_lock_snapshot = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Alpha Lock Snapshot Texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let alpha_lock_snapshot_view =
+            alpha_lock_snapshot.create_view(&wgpu::TextureViewDescriptor::default());
+        let alpha_lock_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Alpha Lock Bind Group"),
+            layout: &alpha_lock_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: stroke_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&stroke_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&layer_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&alpha_lock_snapshot_view),
                 },
             ],
         });
@@ -1773,6 +1893,12 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             cache: None,
         });
 
+        let selected_layer_ids = std::iter::once(layers[active_layer].id).collect::<BTreeSet<_>>();
+        let composite_bg_signature = layers
+            .iter()
+            .map(|layer| (layer.id, layer.clipping, layer.mask_view.is_some()))
+            .collect();
+
         let dab_instance_capacity = 2048;
         let dab_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Dab Instance Buffer"),
@@ -1786,6 +1912,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             height,
             layers,
             active_layer,
+            selected_layer_ids,
             composite_texture,
             composite_view,
             ping_pong_texture,
@@ -1798,6 +1925,11 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             undo_stack: Vec::with_capacity(Self::MAX_UNDO_ACTIONS),
             redo_stack: Vec::with_capacity(Self::MAX_UNDO_ACTIONS),
             visible_layer_scratch: Vec::with_capacity(8),
+            composite_bg_from_composite,
+            composite_bg_from_pingpong,
+            composition_generation: 0,
+            composite_bg_generation: 0,
+            composite_bg_signature,
             accumulated_dabs: Vec::with_capacity(1024),
             stroke_texture,
             stroke_view,
@@ -1805,6 +1937,9 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             stroke_uniform_buffer,
             is_stroke_active: false,
             is_stroke_erase: false,
+            alpha_lock_snapshot: Some(alpha_lock_snapshot),
+            alpha_lock_snapshot_view: Some(alpha_lock_snapshot_view),
+            alpha_lock_bind_group: Some(alpha_lock_bind_group),
             canvas_uniform_buffer,
             canvas_bind_group,
             brush_stroke_pipeline,
@@ -1863,6 +1998,13 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 ..
             } => (u64::from(*prev_width) * u64::from(*prev_height) * 4)
                 .saturating_mul(prev_layers.len() as u64),
+            UndoAction::Batch { actions } => actions.iter().fold(0u64, |total, action| {
+                total.saturating_add(Self::undo_action_bytes(action, width, height))
+            }),
+            UndoAction::SelectionChanged { prev_ids, next_ids } => {
+                (prev_ids.len().saturating_add(next_ids.len()) as u64)
+                    .saturating_mul(std::mem::size_of::<usize>() as u64)
+            }
             _ => 256,
         }
     }
@@ -1896,6 +2038,147 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
         self.undo_stack.push(action);
         self.redo_stack.clear();
+    }
+
+    /// Pousse un lot d'actions comme une seule entrée d'historique.
+    ///
+    /// Les actions doivent être fournies dans leur ordre d'application réel ;
+    /// voir l'invariant documenté sur [`UndoAction::Batch`]. Un lot vide est
+    /// ignoré (aucune entrée d'historique, redo non vidé).
+    pub fn push_batch(&mut self, actions: Vec<UndoAction>) {
+        if actions.is_empty() {
+            return;
+        }
+        self.push_undo_action(UndoAction::Batch { actions });
+    }
+
+    /// Enregistre un changement de sélection de calques.
+    ///
+    /// `prev_ids` et `next_ids` sont des IDs stables (voir
+    /// [`Self::selection_snapshot`]). La sélection courante est alignée sur
+    /// `next_ids` avant l'enregistrement. Un changement vide est ignoré.
+    pub fn push_layer_selection_change(&mut self, prev_ids: Vec<usize>, next_ids: Vec<usize>) {
+        self.restore_layer_selection_ids(&next_ids);
+        let applied_ids = self.selection_snapshot();
+        if prev_ids == applied_ids {
+            return;
+        }
+        self.push_undo_action(UndoAction::SelectionChanged {
+            prev_ids,
+            next_ids: applied_ids,
+        });
+    }
+
+    /// Sélectionne uniquement le calque `layer_idx` et le rend actif.
+    /// Un index invalide laisse la sélection inchangée.
+    pub fn select_layer_only(&mut self, layer_idx: usize) {
+        let Some(layer) = self.layers.get(layer_idx) else {
+            return;
+        };
+        let id = layer.id;
+        self.selected_layer_ids.clear();
+        self.selected_layer_ids.insert(id);
+        self.active_layer = layer_idx;
+    }
+
+    /// Ajoute ou retire `layer_idx` de la sélection multiple.
+    ///
+    /// L'ensemble n'est jamais vide : retirer le dernier calque sélectionné
+    /// conserve ce calque. Retirer le calque actif alors que d'autres calques
+    /// restent sélectionnés transfère l'activité au premier d'entre eux (dans
+    /// l'ordre de la pile). Ajouter un calque le rend actif.
+    pub fn toggle_layer_selection(&mut self, layer_idx: usize) {
+        let Some(id) = self.layers.get(layer_idx).map(|layer| layer.id) else {
+            return;
+        };
+        if self.selected_layer_ids.contains(&id) {
+            if self.selected_layer_ids.len() > 1 {
+                self.selected_layer_ids.remove(&id);
+                if self.active_layer == layer_idx
+                    && let Some(first_idx) = self.selected_layer_indices().first().copied()
+                {
+                    self.active_layer = first_idx;
+                }
+            } else {
+                // Invariant : au moins un calque reste sélectionné.
+                self.active_layer = layer_idx;
+            }
+        } else {
+            self.selected_layer_ids.insert(id);
+            self.active_layer = layer_idx;
+        }
+        self.reconcile_layer_selection();
+    }
+
+    pub fn is_layer_selected(&self, layer_idx: usize) -> bool {
+        self.layers
+            .get(layer_idx)
+            .is_some_and(|layer| self.selected_layer_ids.contains(&layer.id))
+    }
+
+    /// Indices croissants (ordre de la pile) des calques sélectionnés.
+    pub fn selected_layer_indices(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| self.selected_layer_ids.contains(&layer.id))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Retire les IDs absents de la pile, garantit que le calque actif est
+    /// sélectionné, et sélectionne l'actif (ou le calque 0) si l'ensemble est
+    /// vide. Clampe aussi `active_layer` dans les bornes de la pile.
+    pub fn reconcile_layer_selection(&mut self) {
+        if self.layers.is_empty() {
+            self.selected_layer_ids.clear();
+            self.active_layer = 0;
+            return;
+        }
+        self.active_layer = self.active_layer.min(self.layers.len() - 1);
+        let present: BTreeSet<usize> = self.layers.iter().map(|layer| layer.id).collect();
+        self.selected_layer_ids.retain(|id| present.contains(id));
+        if self.selected_layer_ids.is_empty() {
+            self.selected_layer_ids
+                .insert(self.layers[self.active_layer].id);
+        } else {
+            let active_id = self.layers[self.active_layer].id;
+            if !self.selected_layer_ids.contains(&active_id) {
+                self.selected_layer_ids.insert(active_id);
+            }
+        }
+    }
+
+    /// IDs triés des calques sélectionnés, pour l'historique d'annulation.
+    pub fn selection_snapshot(&self) -> Vec<usize> {
+        self.selected_layer_ids.iter().copied().collect()
+    }
+
+    /// Restaure une sélection à partir d'IDs stables. Le premier ID encore
+    /// présent devient le calque actif ; sinon l'actif courant est conservé.
+    fn restore_layer_selection_ids(&mut self, ids: &[usize]) {
+        self.selected_layer_ids.clear();
+        let mut first_present = None;
+        for &id in ids {
+            if let Some(idx) = self.layers.iter().position(|layer| layer.id == id) {
+                self.selected_layer_ids.insert(id);
+                if first_present.is_none() {
+                    first_present = Some(idx);
+                }
+            }
+        }
+        if let Some(idx) = first_present {
+            self.active_layer = idx;
+        }
+        self.reconcile_layer_selection();
+    }
+
+    /// Invalide le cache de bind groups de composition et demande un nouveau
+    /// composite. À appeler pour toute mutation structurelle (liste, ordre,
+    /// textures ou vues liées par les bind groups).
+    fn invalidate_composition_cache(&mut self) {
+        self.composition_generation = self.composition_generation.wrapping_add(1);
+        self.needs_composite = true;
     }
 
     /// Index de l'état courant : 0 = document initial, N = N actions appliquées.
@@ -1959,6 +2242,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 return false;
             }
         }
+        self.reconcile_layer_selection();
         self.needs_composite = true;
         true
     }
@@ -2105,7 +2389,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         self.layers.push(layer);
         let new_idx = self.layers.len() - 1;
         self.active_layer = new_idx;
-        self.needs_composite = true;
+        self.select_layer_only(new_idx);
+        self.invalidate_composition_cache();
         new_idx
     }
 
@@ -2137,7 +2422,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
     ) -> bool {
         if let Some(layer) = self.layers.get_mut(layer_idx) {
             layer.set_clipping(queue, clipping);
-            self.needs_composite = true;
+            self.invalidate_composition_cache();
             true
         } else {
             false
@@ -2158,7 +2443,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         let sampler = self.layer_sampler.clone();
         let fallback = self.mask_fallback_view.clone();
         self.layers[layer_idx].ensure_mask(device, queue, &layout, &sampler, &fallback);
-        self.needs_composite = true;
+        self.invalidate_composition_cache();
         true
     }
 
@@ -2178,7 +2463,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         let fallback = self.mask_fallback_view.clone();
         self.layers[layer_idx]
             .set_mask_from_cpu(device, queue, &layout, &sampler, &fallback, mask)?;
-        self.needs_composite = true;
+        self.invalidate_composition_cache();
         Ok(())
     }
 
@@ -2293,7 +2578,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         let insert_idx = index + 1;
         self.layers.insert(insert_idx, new_layer);
         self.active_layer = insert_idx;
-        self.needs_composite = true;
+        self.select_layer_only(insert_idx);
+        self.invalidate_composition_cache();
         Some(insert_idx)
     }
 
@@ -2403,6 +2689,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 &self.mask_fallback_view,
             );
         }
+        self.invalidate_composition_cache();
         true
     }
 
@@ -2627,7 +2914,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         if self.mask_edit_layer == Some(index) {
             self.mask_edit_layer = Some(lower_idx);
         }
-        self.needs_composite = true;
+        self.reconcile_layer_selection();
+        self.invalidate_composition_cache();
         Self::trim_undo_stack(&mut self.undo_stack, width, height);
         self.undo_stack.push(UndoAction::LayersMerged {
             lower_idx,
@@ -2702,7 +2990,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         let prev_active = self.active_layer;
         self.active_layer = 0;
         self.mask_edit_layer = None;
-        self.needs_composite = true;
+        self.reconcile_layer_selection();
+        self.invalidate_composition_cache();
         Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
         self.undo_stack.push(UndoAction::LayersFlattened {
             prev_layers,
@@ -2729,7 +3018,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         } else if self.mask_edit_layer == Some(index + 1) {
             self.mask_edit_layer = Some(index);
         }
-        self.needs_composite = true;
+        self.invalidate_composition_cache();
         true
     }
 
@@ -2750,7 +3039,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         } else if self.mask_edit_layer == Some(index - 1) {
             self.mask_edit_layer = Some(index);
         }
-        self.needs_composite = true;
+        self.invalidate_composition_cache();
         true
     }
 
@@ -2760,8 +3049,13 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             return None;
         }
 
+        let active_id = self.layers.get(self.active_layer).map(|layer| layer.id);
         let layer = self.layers.remove(index);
-        if self.active_layer >= self.layers.len() {
+        if let Some(active_id) = active_id
+            && let Some(pos) = self.layers.iter().position(|layer| layer.id == active_id)
+        {
+            self.active_layer = pos;
+        } else if self.active_layer >= self.layers.len() {
             self.active_layer = self.layers.len().saturating_sub(1);
         }
         self.mask_edit_layer = match self.mask_edit_layer {
@@ -2769,7 +3063,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             Some(idx) if idx > index => Some(idx - 1),
             other => other,
         };
-        self.needs_composite = true;
+        self.reconcile_layer_selection();
+        self.invalidate_composition_cache();
         Some(Box::new(layer))
     }
 
@@ -2782,6 +3077,40 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         let _ = self.delete_layer(index);
     }
 
+    /// Valide et clampe les dabs avant envoi GPU : rejette les valeurs non finies,
+    /// clampe les positions et rayons aux limites du canvas, borne le rayon.
+    fn sanitize_dabs(dabs: &[DabInstance], canvas_w: u32, canvas_h: u32) -> Vec<DabInstance> {
+        let cw = canvas_w as f32;
+        let ch = canvas_h as f32;
+        let mut out = Vec::with_capacity(dabs.len());
+        for d in dabs {
+            if !d.position[0].is_finite()
+                || !d.position[1].is_finite()
+                || !d.radius.is_finite()
+                || !d.hardness.is_finite()
+                || d.color.iter().any(|c| !c.is_finite())
+            {
+                continue;
+            }
+            let mut copy = *d;
+            copy.position[0] = copy.position[0].clamp(0.0, cw);
+            copy.position[1] = copy.position[1].clamp(0.0, ch);
+            copy.radius = copy.radius.clamp(0.01, cw.max(ch) * 0.5);
+            copy.hardness = copy.hardness.clamp(0.0, 1.0);
+            copy.color[0] = copy.color[0].clamp(0.0, 1.0);
+            copy.color[1] = copy.color[1].clamp(0.0, 1.0);
+            copy.color[2] = copy.color[2].clamp(0.0, 1.0);
+            copy.color[3] = copy.color[3].clamp(0.0, 1.0);
+            copy.angle = copy
+                .angle
+                .clamp(-std::f32::consts::PI, std::f32::consts::PI);
+            copy.tilt[0] = copy.tilt[0].clamp(-1.0, 1.0);
+            copy.tilt[1] = copy.tilt[1].clamp(-1.0, 1.0);
+            out.push(copy);
+        }
+        out
+    }
+
     pub fn draw_dabs(
         &mut self,
         queue: &wgpu::Queue,
@@ -2789,12 +3118,13 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         dabs: &[DabInstance],
         is_erase: bool,
     ) {
+        let dabs = Self::sanitize_dabs(dabs, self.width, self.height);
         if dabs.is_empty() || self.active_layer >= self.layers.len() {
             return;
         }
 
         if let Some(mask_layer) = self.mask_edit_layer {
-            self.draw_mask_dabs(queue, device, dabs, is_erase, mask_layer);
+            self.draw_mask_dabs(queue, device, &dabs, is_erase, mask_layer);
             return;
         }
 
@@ -2817,7 +3147,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                         .collect(),
                 )
             } else {
-                Cow::Borrowed(dabs)
+                Cow::Borrowed(&dabs)
             };
 
             if actual_dabs.len() > self.dab_instance_capacity {
@@ -2878,7 +3208,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             // Mode Pinceau : rendu sur le tampon de tracé avec l'opération Max (opacité uniforme garantie)
             self.is_stroke_active = true;
             self.is_stroke_erase = false;
-            self.accumulated_dabs.extend_from_slice(dabs);
+            self.accumulated_dabs.extend_from_slice(&dabs);
 
             if dabs.len() > self.dab_instance_capacity {
                 self.dab_instance_capacity = (dabs.len() * 2).max(2048);
@@ -2890,7 +3220,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 });
             }
 
-            queue.write_buffer(&self.dab_instance_buffer, 0, bytemuck::cast_slice(dabs));
+            queue.write_buffer(&self.dab_instance_buffer, 0, bytemuck::cast_slice(&dabs));
 
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Draw Stroke Dabs Encoder"),
@@ -3303,23 +3633,9 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             },
         );
 
-        // Verrouillage alpha : prepare une liaison vers la sauvegarde afin de
-        // restaurer le canal alpha d'origine apres la fusion du tracé.
-        let alpha_lock_bind_group = if self.layers[self.active_layer].alpha_locked {
-            let snapshot = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Alpha Lock Full Snapshot"),
-                size: wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
+        // Verrouillage alpha : on recopie l'etat courant du calque dans le
+        // snapshot reuse (alloue une seule fois au lieu d'une texture full-canvas par trait).
+        let alpha_lock_bg = if self.layers[self.active_layer].alpha_locked {
             let mut snapshot_encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("Alpha Lock Snapshot Encoder"),
@@ -3332,7 +3648,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyTextureInfo {
-                    texture: &snapshot,
+                    texture: self.alpha_lock_snapshot.as_ref().unwrap(),
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -3344,29 +3660,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 },
             );
             queue.submit(std::iter::once(snapshot_encoder.finish()));
-            let snapshot_view = snapshot.create_view(&wgpu::TextureViewDescriptor::default());
-            Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Alpha Lock Bind Group"),
-                layout: &self.alpha_lock_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.stroke_uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.stroke_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&snapshot_view),
-                    },
-                ],
-            }))
+            self.alpha_lock_bind_group.clone()
         } else {
             None
         };
@@ -3391,7 +3685,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 multiview_mask: None,
             });
 
-            if let Some(bind_group) = &alpha_lock_bind_group {
+            if let Some(bind_group) = &alpha_lock_bg {
                 pass.set_pipeline(&self.alpha_lock_pipeline);
                 pass.set_bind_group(0, bind_group, &[]);
             } else {
@@ -3434,8 +3728,124 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         self.needs_composite = true;
     }
 
+    /// Construit un bind group de composition pour un calque donné, lié à une
+    /// texture source precise (composite_view ou ping_pong_view).
+    fn make_composite_bind_group(
+        device: &wgpu::Device,
+        layer: &Layer,
+        layer_idx: usize,
+        all_layers: &[Layer],
+        src_view: &wgpu::TextureView,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        clip_fallback: &wgpu::TextureView,
+        mask_fallback: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let clip_view = if layer.clipping && layer_idx > 0 {
+            &all_layers[layer_idx - 1].view
+        } else {
+            clip_fallback
+        };
+        let mask_view = layer.mask_view.as_ref().unwrap_or(mask_fallback);
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("Composite Blit Bind Group {}", layer.id)),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: layer.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&layer.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(clip_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(mask_view),
+                },
+            ],
+        })
+    }
+
+    /// (Re)construit les caches de bind groups de composition pour tous les
+    /// calques. Appele apres toute mutation de la liste des calques.
+    fn rebuild_composite_bind_groups(&mut self, device: &wgpu::Device) {
+        self.composite_bg_from_composite.clear();
+        self.composite_bg_from_pingpong.clear();
+        self.composite_bg_from_composite.reserve(self.layers.len());
+        self.composite_bg_from_pingpong.reserve(self.layers.len());
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            self.composite_bg_from_composite
+                .push(Self::make_composite_bind_group(
+                    device,
+                    layer,
+                    layer_idx,
+                    &self.layers,
+                    &self.composite_view,
+                    &self.layer_blit_bind_group_layout,
+                    &self.layer_sampler,
+                    &self.clip_fallback_view,
+                    &self.mask_fallback_view,
+                ));
+            self.composite_bg_from_pingpong
+                .push(Self::make_composite_bind_group(
+                    device,
+                    layer,
+                    layer_idx,
+                    &self.layers,
+                    &self.ping_pong_view,
+                    &self.layer_blit_bind_group_layout,
+                    &self.layer_sampler,
+                    &self.clip_fallback_view,
+                    &self.mask_fallback_view,
+                ));
+        }
+        self.composite_bg_generation = self.composition_generation;
+        self.composite_bg_signature = self
+            .layers
+            .iter()
+            .map(|layer| (layer.id, layer.clipping, layer.mask_view.is_some()))
+            .collect();
+    }
+
+    /// Vérifie que les bind groups en cache lient toujours les bonnes vues.
+    /// La génération couvre les mutations passant par le Canvas ; la signature
+    /// rattrape les modifications directes d'un `Layer` par l'UI.
+    fn composite_bind_cache_is_current(&self) -> bool {
+        self.composite_bg_from_composite.len() == self.layers.len()
+            && self.composite_bg_from_pingpong.len() == self.layers.len()
+            && self.composite_bg_generation == self.composition_generation
+            && self.composite_bg_signature.len() == self.layers.len()
+            && self
+                .layers
+                .iter()
+                .zip(self.composite_bg_signature.iter())
+                .all(|(layer, (id, clipping, has_mask))| {
+                    layer.id == *id
+                        && layer.clipping == *clipping
+                        && layer.mask_view.is_some() == *has_mask
+                })
+    }
+
     pub fn composite(&mut self, queue: &wgpu::Queue, device: &wgpu::Device) {
         self.visible_layer_scratch.clear();
+
+        // S'assurer que le cache de bind groups correspond aux vues courantes.
+        if !self.composite_bind_cache_is_current() {
+            self.rebuild_composite_bind_groups(device);
+        }
         self.visible_layer_scratch.extend(
             self.layers
                 .iter()
@@ -3516,54 +3926,20 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         };
 
         for &layer_idx in visible_indices.iter() {
-            let (src_view, render_view) = if current_target == 0 {
-                (&self.composite_view, &self.ping_pong_view)
+            let use_composite_as_src = current_target == 0;
+            let render_view = if use_composite_as_src {
+                &self.ping_pong_view
             } else {
-                (&self.ping_pong_view, &self.composite_view)
+                &self.composite_view
             };
             current_target = 1 - current_target;
 
-            let layer = &self.layers[layer_idx];
-            // Backdrop d'écrêtage : alpha brut du calque immédiatement
-            // inférieur, indépendamment de sa visibilité. Le calque de fond
-            // utilise une vue transparente 1x1.
-            let clip_view = if layer.clipping && layer_idx > 0 {
-                &self.layers[layer_idx - 1].view
+            // Bind group pre-alloue (pas d'allocation driver-side par frame).
+            let blit_bind_group = if use_composite_as_src {
+                &self.composite_bg_from_composite[layer_idx]
             } else {
-                &self.clip_fallback_view
+                &self.composite_bg_from_pingpong[layer_idx]
             };
-            let mask_view = layer.mask_view.as_ref().unwrap_or(&self.mask_fallback_view);
-
-            let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Composite Blit Bind Group"),
-                layout: &self.layer_blit_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: layer.uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(src_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&layer.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(clip_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(mask_view),
-                    },
-                ],
-            });
 
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3584,7 +3960,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
                 });
 
                 pass.set_pipeline(&self.layer_blit_pipeline);
-                pass.set_bind_group(0, &blit_bind_group, &[]);
+                pass.set_bind_group(0, blit_bind_group, &[]);
                 pass.draw(0..3, 0..1);
 
                 // Incrustation du tracé en cours au-dessus du calque actif pour le pinceau
@@ -3780,6 +4156,7 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         self.reallocate_system_textures(device, queue, self.width, self.height);
         self.selection_cpu_mask = restored_selection;
         self.has_selection = restored_has_selection;
+        self.reconcile_layer_selection();
         self.upload_selection_mask(queue);
         self.composite(queue, device);
         self.needs_composite = false;
@@ -3792,6 +4169,56 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         };
 
         let result = match action {
+            UndoAction::SelectionChanged { prev_ids, next_ids } => {
+                let current_ids = self.selection_snapshot();
+                self.restore_layer_selection_ids(&prev_ids);
+                Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                self.redo_stack.push(UndoAction::SelectionChanged {
+                    prev_ids: next_ids,
+                    next_ids: current_ids,
+                });
+                true
+            }
+            UndoAction::Batch { actions } => {
+                if actions.is_empty() {
+                    false
+                } else {
+                    // Les actions sont empilées dans leur ordre d'application :
+                    // chaque appel à `undo` dépile donc la dernière appliquée.
+                    let count = actions.len();
+                    self.undo_stack.extend(actions);
+                    let mut redo_actions = Vec::with_capacity(count);
+                    let mut all_ok = true;
+                    for _ in 0..count {
+                        if !self.undo(device, queue) {
+                            all_ok = false;
+                            break;
+                        }
+                        if let Some(redo) = self.redo_stack.pop() {
+                            redo_actions.push(redo);
+                        }
+                    }
+                    if all_ok {
+                        // Les contreparties ont été collectées de la dernière
+                        // action vers la première : le redo du lot doit les
+                        // rejouer en ordre direct.
+                        redo_actions.reverse();
+                        Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                        self.redo_stack.push(UndoAction::Batch {
+                            actions: redo_actions,
+                        });
+                        true
+                    } else {
+                        // Échec partiel : remettre les contreparties déjà
+                        // produites dans la pile redo, sans les regrouper.
+                        for action in redo_actions {
+                            Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
+                            self.redo_stack.push(action);
+                        }
+                        false
+                    }
+                }
+            }
             UndoAction::CanvasResized {
                 mut prev_width,
                 mut prev_height,
@@ -4011,8 +4438,14 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             }
             UndoAction::LayerAdded { layer_idx } => {
                 if layer_idx < self.layers.len() && self.layers.len() > 1 {
+                    let active_id = self.layers.get(self.active_layer).map(|layer| layer.id);
                     let removed = self.layers.remove(layer_idx);
-                    if self.active_layer >= self.layers.len() {
+                    if let Some(active_id) = active_id
+                        && let Some(pos) =
+                            self.layers.iter().position(|layer| layer.id == active_id)
+                    {
+                        self.active_layer = pos;
+                    } else if self.active_layer >= self.layers.len() {
                         self.active_layer = self.layers.len().saturating_sub(1);
                     }
                     Self::trim_undo_stack(&mut self.redo_stack, self.width, self.height);
@@ -4267,6 +4700,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         };
 
         if result {
+            self.reconcile_layer_selection();
+            self.invalidate_composition_cache();
             self.composite(queue, device);
         }
         result
@@ -4279,6 +4714,52 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         };
 
         let result = match action {
+            UndoAction::SelectionChanged { next_ids, .. } => {
+                let current_ids = self.selection_snapshot();
+                self.restore_layer_selection_ids(&next_ids);
+                Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                self.undo_stack.push(UndoAction::SelectionChanged {
+                    prev_ids: current_ids,
+                    next_ids,
+                });
+                true
+            }
+            UndoAction::Batch { actions } => {
+                if actions.is_empty() {
+                    false
+                } else {
+                    // `redo` dépile : empiler en ordre inverse restitue l'ordre
+                    // d'application d'origine (première action d'abord).
+                    let count = actions.len();
+                    self.redo_stack.extend(actions.into_iter().rev());
+                    let mut undo_actions = Vec::with_capacity(count);
+                    let mut all_ok = true;
+                    for _ in 0..count {
+                        if !self.redo(device, queue) {
+                            all_ok = false;
+                            break;
+                        }
+                        if let Some(undo) = self.undo_stack.pop() {
+                            undo_actions.push(undo);
+                        }
+                    }
+                    if all_ok {
+                        // Contreparties dans l'ordre d'application : le lot
+                        // undo les rejouera en ordre inverse.
+                        Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                        self.undo_stack.push(UndoAction::Batch {
+                            actions: undo_actions,
+                        });
+                        true
+                    } else {
+                        for action in undo_actions {
+                            Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
+                            self.undo_stack.push(action);
+                        }
+                        false
+                    }
+                }
+            }
             UndoAction::CanvasResized {
                 mut prev_width,
                 mut prev_height,
@@ -4498,8 +4979,14 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             }
             UndoAction::LayerAdded { layer_idx } => {
                 if layer_idx < self.layers.len() && self.layers.len() > 1 {
+                    let active_id = self.layers.get(self.active_layer).map(|layer| layer.id);
                     let removed = self.layers.remove(layer_idx);
-                    if self.active_layer >= self.layers.len() {
+                    if let Some(active_id) = active_id
+                        && let Some(pos) =
+                            self.layers.iter().position(|layer| layer.id == active_id)
+                    {
+                        self.active_layer = pos;
+                    } else if self.active_layer >= self.layers.len() {
                         self.active_layer = self.layers.len().saturating_sub(1);
                     }
                     Self::trim_undo_stack(&mut self.undo_stack, self.width, self.height);
@@ -4756,6 +5243,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         };
 
         if result {
+            self.reconcile_layer_selection();
+            self.invalidate_composition_cache();
             self.composite(queue, device);
         }
         result
@@ -5353,6 +5842,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         self.redo_stack.clear();
         self.accumulated_dabs.clear();
         self.active_layer = if self.layers.len() > 1 { 1 } else { 0 };
+        self.reconcile_layer_selection();
+        self.invalidate_composition_cache();
 
         self.composite(queue, device);
         Ok(())
@@ -5534,6 +6025,10 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
             0,
             bytemuck::cast_slice(&[canvas_uniform]),
         );
+        // Les vues composite/ping-pong viennent d'être recréées : les bind
+        // groups en cache référencent les anciennes textures et doivent être
+        // reconstruits même si le nombre de calques est inchangé.
+        self.invalidate_composition_cache();
     }
 
     /// Crée un nouveau projet vierge avec les dimensions spécifiées
@@ -5579,6 +6074,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         self.redo_stack.clear();
         self.accumulated_dabs.clear();
         self.has_selection = false;
+        self.reconcile_layer_selection();
+        self.invalidate_composition_cache();
 
         self.composite(queue, device);
     }
@@ -5684,6 +6181,8 @@ fn fs_alpha_lock(in: VertexOutput) -> @location(0) vec4<f32> {
         self.reallocate_system_textures(device, queue, new_width, new_height);
         let prev_layers = std::mem::replace(&mut self.layers, new_layers);
         self.mask_edit_layer = None;
+        self.reconcile_layer_selection();
+        self.invalidate_composition_cache();
         self.redo_stack.clear();
         self.accumulated_dabs.clear();
         // Les actions anterieures restent valables : elles ne sont atteintes
