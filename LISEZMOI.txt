@@ -21,11 +21,14 @@ FONCTIONNALITES
     et etat actif colore.
   - Panneaux : Couleur, Reglages, Calques et Pinceau sont quatre fenetres
     ancrables a gauche, a droite, en bas ou flottantes. Deplacement par la
-    barre de titre ou une zone libre du corps (les widgets gardent la priorite),
-    depot dans une bande pour changer de zone, redimensionnement par separateur
-    ou par les bords de la fenetre flottante. La disposition est sauvegardee dans
-    %APPDATA%\logiciel-dessin\layout.txt ($HOME/.config/logiciel-dessin/
-    layout.txt ailleurs) ; un fichier absent ou invalide redonne le defaut.
+    barre de titre uniquement, depot dans une bande pour changer de zone,
+    redimensionnement par separateur ou par la poignee en bas a droite de la
+    fenetre flottante. Le contenu n'est pas une zone de drag : boutons et
+    curseurs repondent normalement. La disposition est sauvegardee au format
+    version=2 dans %APPDATA%\logiciel-dessin\layout.txt
+    ($HOME/.config/logiciel-dessin/layout.txt ailleurs) ; les fichiers
+    version=1 restent lisibles et un fichier absent ou invalide redonne le
+    defaut.
     La fenetre "Reglages du pinceau" reste toujours accessible via le panneau
     Pinceau, quel que soit l'outil actif. Le volet Taille/Type du clic droit
     reste disponible en plus : il s'ancre au point du clic et se ferme au choix

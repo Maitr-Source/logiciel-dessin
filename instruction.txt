@@ -106,60 +106,66 @@ src/ui_layout.rs
   cible est deja occupee.
 - resize_zone() : bornes 160 a 520 px sur les cotes, 100 a 520 px en bas.
 - floating_rect() : rectangle flottant borne a l'ecran.
-- load() / save() : format texte ligne par ligne, tolerant aux entrees
-  inconnues, ecriture atomique.
+- load() / save() : format texte version=2, ligne par ligne, tolerant aux
+  entrees inconnues, ecriture atomique. Les fichiers version=1 restent lisibles.
+
+src/dock.rs (nouveau)
+- DockRenderer : unique session de glisser, independante de DrawingApp.
+- DockPanelSpec : identifiant, rectangle et zone fournis par DockLayout.
+- DockEvent : Dropped, FloatingResized, OpenChanged.
+- show_panel() : un panneau ancre est dessine directement dans son rectangle
+  via un Ui enfant explicite ; un panneau flottant utilise une Area en
+  Order::Foreground, immobile et dimensionnee par le modele.
+- Barre de titre maison : Sense::click_and_drag() sur un identifiant stable,
+  bouton X et fantome de glisser. Le contenu n'est jamais une zone de drag.
+- pending_press : position du pointeur a l'enfoncement, utilisee comme
+  decalage de prise stable des la premiere image de deplacement.
+- active_drag() : pointeur et rectangle fantome pour l'apercu de zone.
+- take_events() : file d'evenements consommee par DrawingApp.
 
 src/app.rs
 - DrawingApp.ui_layout : instance chargee dans DrawingApp::new().
-- DrawingApp.dragging_panel : identifiant du panneau en cours de glisser.
+- DrawingApp.panel_rects : derniers rectangles pour les index de depot.
+- DrawingApp.dock_renderer : session de glisser et evenements du rendu.
 - docked_panel_rects() : repartition des panneaux dans les zones avec un
   espace de 6 px entre eux.
-- show_dock_panel() : cree la fenetre egui, lit le feedback de drag, force le
-  remplissage de la zone pour les panneaux ancrés.
-- record_dock_panel() : enregistre open, position et taille flottantes, et
-  le dernier rectangle observe pour calculer les index de depot.
 - drop_index() : index d'insertion dans une zone d'apres le pointeur.
-- render_ui() : affiche les quatre fenetres, trace l'aperçu de zone, applique
-  le depot au relachement, dessine les poignees de redimensionnement et
-  adapte le viewport du canevas aux zones.
+- apply_dock_events() : applique depot, redimensionnement flottant et
+  fermeture au modele, puis sauvegarde layout.txt.
+- render_ui() : affiche les quatre panneaux, trace l'apercu de zone, applique
+  les evenements, dessine les poignees de redimensionnement et adapte le
+  viewport du canevas aux zones.
 - save_layout() : appele apres tout changement de disposition.
 
 Tests associes :
 - tests/ui_layout_tests.rs : modele, zones, deplacement, echange,
-  redimensionnement, persistance.
+  redimensionnement, persistance version=2 et compatibilite version=1.
 - tests/ui_integration_tests.rs : rendu, depot de Couleur de gauche vers
   droite via render_ui, redimensionnement par poignee, symetrie des formes,
   undo par lot.
-- src/app.rs, module dock_window_tests : signalement du drag de la barre de
-  titre, suivi sans acceleration d'une fenetre flottante, clic d'un bouton
-  du contenu.
+- src/dock.rs, module tests : drag de barre de titre avec un seul evenement
+  Dropped, suivi sans acceleration d'une fenetre flottante, clic d'un bouton
+  du contenu non intercepte.
 
-7. POURQUOI LE GLISSER NE FONCTIONNAIT PAS, ET CORRECTION
+7. POURQUOI L'ANCIEN SYSTEME ETAIT FRAGILE, ET REFONTE
 
 egui 0.37 deplace une fenetre en mode TitleBar par le widget interne
-__title_click. Le deplacement est applique avant Area::begin, puis le pivot
-est restaure : inner.response.dragged() et drag_stopped() restent faux. Le
-code d'ancrage ne voyait donc jamais le geste, meme si la fenetre bougeait.
+__title_click. inner.response.dragged() et drag_stopped() restaient faux :
+le code d'ancrage ne voyait jamais le geste. Le contournement par
+WindowDrag::Anywhere fonctionnait, mais laissait deux sources de verite :
+DockLayout et l'etat interne de Window. Il fallait suspendre current_pos,
+compenser fixed_size ignore par egui et garder le geste une image de plus.
 
-Corrections appliquees :
-- show_dock_panel() utilise .drag_area(egui::WindowDrag::Anywhere). Le geste
-  est alors porte par la reponse de la fenetre elle-meme. Les widgets
-  interactifs du contenu gardent la priorite au test de collision.
-- DrawingApp.dragging_panel suspend .current_pos() pendant le glisser et sur
-  l'image du relachement. Sans cela, egui rapatrie la fenetre a son ancienne
-  position avant que DockLayout soit mis a jour.
-- record_dock_panel() n'enregistre plus la position flottante observee
-  pendant le drag : reinjecter cette position faisait additionner le delta
-  total et la fenetre s'enfuyait hors de l'ecran.
-- Les panneaux ancres allouent l'espace restant dans leur contenu. egui 0.37
-  ignore fixed_size pour une fenetre non redimensionnable et dimensionne sur
-  le contenu ; sans cela le panneau ne remplissait pas sa zone.
-- Un depot en flottant conserve la position visuelle du relachement au lieu
-  de placer le coin superieur sous le pointeur.
+La refonte supprime egui::Window des panneaux ancre :
+- le rectangle de DockLayout est applique directement, sans resynchronisation;
+- une seule session de glisser pilote le geste, avec decalage de prise stable;
+- l'apercu utilise les rectangles de l'image courante ;
+- la fermeture, le depot et le redimensionnement passent par DockEvent ;
+- le contenu du panneau n'est plus une zone de drag.
 
-Attention pour les tests headless : la premiere image d'une fenetre est une
-passe de dimensionnement. Ses widgets ne participent pas encore au test de
-collision d'egui. Il faut deux images sans evenement avant le press.
+Les tests headless couvrent toujours le depot de bout en bout. La premiere
+image d'une Area flottante reste une passe de dimensionnement : deux images
+sans evenement sont necessaires avant le press dans les tests de fenetre.
 
 8. CONTROLES MANUELS A EFFECTUER
 
@@ -177,10 +183,12 @@ la modale de recuperation d'autosave, puis verifier :
 - Redimensionner la zone gauche par son separateur : la largeur varie entre
   160 et 520 px et le canevas suit sans recouvrement. Meme controle pour la
   zone droite et la zone basse.
-- Redimensionner une fenetre flottante par ses bords.
+- Redimensionner une fenetre flottante par sa poignee en bas a droite.
 - Dans une fenetre, cliquer un bouton, deplacer un curseur et faire defiler
-  une liste : ces widgets doivent repondre normalement malgré le drag
-  autorise sur le corps de la fenetre.
+  une liste : ces widgets doivent repondre normalement, le corps n'etant pas
+  une zone de drag.
+- Fermer un panneau par le bouton X de sa barre de titre, puis le rouvrir
+  depuis le menu Affichage.
 - Redemarrer l'app : la disposition doit etre restoree depuis layout.txt.
 - Le menu Affichage doit permettre de réinitialiser la disposition.
 - Verifier que Tab bascule le HUD sans selectionner un outil du dock,

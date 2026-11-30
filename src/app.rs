@@ -7,6 +7,7 @@ use crate::color::{
     DynamicPalette, format_hex_color, hsv_color_picker, hsv_to_rgb, parse_hex_color,
     parse_hsv_color, parse_rgb_color, rgb_to_hsv,
 };
+use crate::dock::{DockEvent, DockPanelSpec, DockRenderer};
 use crate::file_browser::{FileDialogAction, FileDialogKind, FileDialogState};
 use crate::icons::Icon;
 use crate::layer::BlendMode;
@@ -37,15 +38,6 @@ struct ThumbnailRead {
     width: u32,
     height: u32,
     read: crate::canvas::LayerReadback,
-}
-
-/// État observé d'une fenêtre de panneau, utilisé pour le glisser-déposer.
-#[derive(Debug, Clone, Copy)]
-struct DockPanelFeedback {
-    rect: egui::Rect,
-    dragged: bool,
-    drag_stopped: bool,
-    pointer: Option<egui::Pos2>,
 }
 
 /// Cache de vignettes 48 x 48, rafraichi au plus une couche par intervalle.
@@ -708,8 +700,8 @@ pub struct DrawingApp {
     pub ui_layout: DockLayout,
     /// Derniers rectangles connus des fenêtres, pour calculer les index de dépôt.
     panel_rects: HashMap<PanelId, egui::Rect>,
-    /// Fenêtre en cours de glisser ; suspend `current_pos` le temps du geste.
-    dragging_panel: Option<PanelId>,
+    /// Session de glisser et événements du système de fenêtres ancrables.
+    dock_renderer: DockRenderer,
 
     // Edition en place du nom du calque actif (double-clic dans le panneau)
     pub renaming_layer: Option<(usize, String)>,
@@ -893,7 +885,7 @@ impl DrawingApp {
             ui_visible: true,
             ui_layout,
             panel_rects: HashMap::new(),
-            dragging_panel: None,
+            dock_renderer: DockRenderer::default(),
             renaming_layer: None,
             clipboard: None,
             is_alt_pressed: false,
@@ -1525,108 +1517,68 @@ impl DrawingApp {
         Some(index)
     }
 
-    /// Affiche une fenêtre de panneau ancrée ou flottante. Fonction statique :
-    /// le contenu peut donc emprunter `self` sans conflit de borrow.
-    fn show_dock_panel<F>(
-        ctx: &egui::Context,
-        id: PanelId,
-        rect: egui::Rect,
-        floating: bool,
-        sync_pos: bool,
-        open: &mut bool,
-        content: F,
-    ) -> Option<DockPanelFeedback>
-    where
-        F: FnOnce(&mut egui::Ui),
-    {
-        if !*open {
-            return None;
-        }
-        let mut window = egui::Window::new(id.title())
-            .id(egui::Id::unique(("dock_panel", id.as_str())))
-            .open(open)
-            .collapsible(false)
-            // Le mode par defaut (barre de titre) deplace la fenetre via un
-            // widget interne : `inner.response.dragged()` reste alors faux et
-            // le glisser-déposer n'est jamais déclenché. `Anywhere` fait porter
-            // le geste par la réponse de la fenêtre elle-même ; les widgets
-            // interactifs du contenu gardent la priorité au test de collision.
-            .drag_area(egui::WindowDrag::Anywhere)
-            .default_pos(rect.min)
-            .default_size(rect.size());
-        // `current_pos` doit etre suspendu pendant le glisser et sur l'image du
-        // relachement : sinon egui replace la fenetre a son ancienne position
-        // avant que la disposition ne soit mise a jour.
-        if sync_pos {
-            window = window.current_pos(rect.min);
-        }
-        window = if floating {
-            window.resizable(true).min_size(egui::vec2(180.0, 120.0))
-        } else {
-            window.resizable(false).fixed_size(rect.size())
-        };
-        let shown = window.show(ctx, |ui| {
-            content(ui);
-            if !floating {
-                // egui 0.37 dimensionne une fenetre non redimensionnable sur son
-                // contenu, ignore `fixed_size`. Allouer l'espace restant force le
-                // panneau ancre a remplir exactement le rectangle de sa zone.
-                let remaining = ui.available_size();
-                if remaining.x > 0.0 && remaining.y > 0.0 {
-                    ui.allocate_space(remaining);
-                }
-            }
-        });
-        shown.map(|inner| {
-            let response = inner.response;
-            DockPanelFeedback {
-                rect: response.rect,
-                dragged: response.dragged(),
-                drag_stopped: response.drag_stopped(),
-                pointer: ctx.input(|input| input.pointer.latest_pos()),
-            }
-        })
-    }
-
-    /// Enregistre l'état observé d'une fenêtre et sauvegarde si nécessaire.
-    fn record_dock_panel(
+    /// Applique au modèle les événements produits par le rendu des panneaux.
+    /// Le rectangle de chaque panneau reste piloté par `DockLayout`.
+    fn apply_dock_events(
         &mut self,
-        id: PanelId,
-        feedback: Option<DockPanelFeedback>,
-        floating: bool,
-        open: bool,
+        events: Vec<DockEvent>,
+        screen: egui::Rect,
+        nav_height: f32,
+        tool_dock_width: f32,
     ) {
-        let mut changed = false;
-        if let Some(panel) = self.ui_layout.panel_mut(id)
-            && panel.open != open
-        {
-            panel.open = open;
-            changed = true;
+        if events.is_empty() {
+            return;
         }
-        if floating
-            && let Some(feedback) = &feedback
-            && let Some(panel) = self.ui_layout.panel_mut(id)
-        {
-            // Pendant un glisser, `current_pos` réapplique la position de la
-            // disposition à chaque image. Réinjecter la position observée ferait
-            // additionner le delta total egui et provoquerait une fuite du
-            // panneau. La position n'est enregistrée qu'au relâchement, via le
-            // dépôt, et la taille reste toujours synchronisée.
-            if !feedback.dragged {
-                let pos = [feedback.rect.min.x, feedback.rect.min.y];
-                if panel.floating_pos != Some(pos) {
-                    panel.floating_pos = Some(pos);
+        let mut changed = false;
+        for event in events {
+            match event {
+                DockEvent::Dropped {
+                    id,
+                    pointer,
+                    panel_pos,
+                    size,
+                } => {
+                    let zone =
+                        self.ui_layout
+                            .drop_zone(pointer, screen, nav_height, tool_dock_width);
+                    let index = if zone == DockZone::Floating {
+                        None
+                    } else {
+                        self.drop_index(zone, pointer)
+                    };
+                    if zone == DockZone::Bottom && self.ui_layout.bottom_height <= 0.0 {
+                        self.ui_layout.bottom_height = MIN_BOTTOM_HEIGHT;
+                    }
+                    self.ui_layout.move_or_swap(id, zone, index);
+                    if zone == DockZone::Floating
+                        && let Some(panel) = self.ui_layout.panel_mut(id)
+                    {
+                        panel.floating_pos = Some([panel_pos.x, panel_pos.y]);
+                        panel.floating_size = Some([size.x, size.y]);
+                    }
                     changed = true;
                 }
+                DockEvent::FloatingResized { id, size, commit } => {
+                    if let Some(panel) = self.ui_layout.panel_mut(id) {
+                        let values = [size.x, size.y];
+                        if panel.floating_size != Some(values) {
+                            panel.floating_size = Some(values);
+                            changed |= commit;
+                        }
+                    }
+                    if commit {
+                        changed = true;
+                    }
+                }
+                DockEvent::OpenChanged { id, open } => {
+                    if let Some(panel) = self.ui_layout.panel_mut(id)
+                        && panel.open != open
+                    {
+                        panel.open = open;
+                        changed = true;
+                    }
+                }
             }
-            let size = [feedback.rect.width(), feedback.rect.height()];
-            if panel.floating_size != Some(size) {
-                panel.floating_size = Some(size);
-                changed = true;
-            }
-        }
-        if let Some(feedback) = feedback {
-            self.panel_rects.insert(id, feedback.rect);
         }
         if changed {
             self.save_layout();
@@ -3596,47 +3548,54 @@ impl DrawingApp {
                 self.panel_rects.insert(*id, *rect);
             }
 
+            // Le rendu des panneaux utilise une session de glisser explicite.
+            // On la sort de `self` pour laisser les closures de contenu
+            // emprunter `&mut self` sans conflit d'emprunt.
+            let mut dock_renderer = std::mem::take(&mut self.dock_renderer);
+            let pointer = ctx.input(|input| input.pointer.latest_pos());
+
             // Couleur : sélecteur HSV, saisies texte et nuancier dynamique.
-            let mut color_feedback = None;
             if let Some(rect) = panel_rects.get(&PanelId::Color).copied() {
-                let floating = self
+                let zone = self
                     .ui_layout
                     .panel(PanelId::Color)
-                    .is_some_and(|panel| panel.zone == DockZone::Floating);
-                let mut open = self
+                    .map(|panel| panel.zone)
+                    .unwrap_or(DockZone::Floating);
+                let open = self
                     .ui_layout
                     .panel(PanelId::Color)
                     .is_some_and(|panel| panel.open);
-                color_feedback = Self::show_dock_panel(
-                    &ctx,
-                    PanelId::Color,
-                    rect,
-                    floating,
-                    self.dragging_panel != Some(PanelId::Color),
-                    &mut open,
+                dock_renderer.show_panel(
+                    root_ui,
+                    DockPanelSpec {
+                        id: PanelId::Color,
+                        rect,
+                        zone,
+                    },
+                    open,
                     |ui| self.color_panel(ui),
                 );
-                self.record_dock_panel(PanelId::Color, color_feedback, floating, open);
             }
 
             // Réglages : symétrie, guides et options de l'outil actif.
-            let mut settings_feedback = None;
             if let Some(rect) = panel_rects.get(&PanelId::Settings).copied() {
-                let floating = self
+                let zone = self
                     .ui_layout
                     .panel(PanelId::Settings)
-                    .is_some_and(|panel| panel.zone == DockZone::Floating);
-                let mut open = self
+                    .map(|panel| panel.zone)
+                    .unwrap_or(DockZone::Floating);
+                let open = self
                     .ui_layout
                     .panel(PanelId::Settings)
                     .is_some_and(|panel| panel.open);
-                settings_feedback = Self::show_dock_panel(
-                    &ctx,
-                    PanelId::Settings,
-                    rect,
-                    floating,
-                    self.dragging_panel != Some(PanelId::Settings),
-                    &mut open,
+                dock_renderer.show_panel(
+                    root_ui,
+                    DockPanelSpec {
+                        id: PanelId::Settings,
+                        rect,
+                        zone,
+                    },
+                    open,
                     |ui| {
                         ui.add_space(6.0);
 
@@ -4006,27 +3965,27 @@ impl DrawingApp {
                         }
                     },
                 );
-                self.record_dock_panel(PanelId::Settings, settings_feedback, floating, open);
             }
 
             // Pinceau : fenêtre ancrable distincte du popup rapide (clic droit).
-            let mut brush_feedback = None;
             if let Some(rect) = panel_rects.get(&PanelId::Brush).copied() {
-                let floating_brush = self
+                let zone = self
                     .ui_layout
                     .panel(PanelId::Brush)
-                    .is_some_and(|p| p.zone == DockZone::Floating);
-                let mut brush_open = self
+                    .map(|panel| panel.zone)
+                    .unwrap_or(DockZone::Floating);
+                let open = self
                     .ui_layout
                     .panel(PanelId::Brush)
                     .is_some_and(|panel| panel.open);
-                brush_feedback = Self::show_dock_panel(
-                    &ctx,
-                    PanelId::Brush,
-                    rect,
-                    floating_brush,
-                    self.dragging_panel != Some(PanelId::Brush),
-                    &mut brush_open,
+                dock_renderer.show_panel(
+                    root_ui,
+                    DockPanelSpec {
+                        id: PanelId::Brush,
+                        rect,
+                        zone,
+                    },
+                    open,
                     |ui| {
                         ui.label("Type de pinceau :");
                         ui.horizontal_wrapped(|ui| {
@@ -4091,27 +4050,27 @@ impl DrawingApp {
                         ui.label("Clic droit sur la toile : réglages rapides.");
                     },
                 );
-                self.record_dock_panel(PanelId::Brush, brush_feedback, floating_brush, brush_open);
             }
 
             // Calques : panneau ancrable, flottant ou dans une zone latérale/basse.
-            let mut layers_feedback = None;
             if let Some(rect) = panel_rects.get(&PanelId::Layers).copied() {
-                let floating_layers = self
+                let zone = self
                     .ui_layout
                     .panel(PanelId::Layers)
-                    .is_some_and(|p| p.zone == DockZone::Floating);
-                let mut layers_open = self
+                    .map(|panel| panel.zone)
+                    .unwrap_or(DockZone::Floating);
+                let open = self
                     .ui_layout
                     .panel(PanelId::Layers)
                     .is_some_and(|panel| panel.open);
-                layers_feedback = Self::show_dock_panel(
-                    &ctx,
-                    PanelId::Layers,
-                    rect,
-                    floating_layers,
-                    self.dragging_panel != Some(PanelId::Layers),
-                    &mut layers_open,
+                dock_renderer.show_panel(
+                    root_ui,
+                    DockPanelSpec {
+                        id: PanelId::Layers,
+                        rect,
+                        zone,
+                    },
+                    open,
                     |ui| {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -4621,100 +4580,43 @@ impl DrawingApp {
                         }
                     },
                 );
-                self.record_dock_panel(
-                    PanelId::Layers,
-                    layers_feedback,
-                    floating_layers,
-                    layers_open,
-                );
             }
 
             // Glisser-déposer : une fenêtre déplacée change de zone à la
             // libération du bouton. L'aperçu suit le pointeur pendant le drag.
-            let feedbacks = [
-                (PanelId::Color, color_feedback),
-                (PanelId::Settings, settings_feedback),
-                (PanelId::Layers, layers_feedback),
-                (PanelId::Brush, brush_feedback),
-            ];
-            let mut drop_request = None;
-            let pointer = ctx.input(|input| input.pointer.latest_pos());
-            let active_drag = feedbacks
-                .iter()
-                .find(|(_, feedback)| feedback.as_ref().is_some_and(|feedback| feedback.dragged))
-                .map(|(id, _)| *id);
-            for (id, feedback) in feedbacks
-                .into_iter()
-                .filter_map(|(id, feedback)| feedback.map(|feedback| (id, feedback)))
-            {
-                if feedback.drag_stopped
-                    && let Some(pos) = feedback.pointer
-                {
-                    let zone =
-                        self.ui_layout
-                            .drop_zone(pos, screen_rect, nav_height, tool_dock_width);
-                    let index = if zone == DockZone::Floating {
-                        None
-                    } else {
-                        self.drop_index(zone, pos)
-                    };
-                    drop_request = Some((
-                        id,
-                        zone,
-                        index,
-                        pos,
-                        feedback.rect.min,
-                        feedback.rect.size(),
-                    ));
-                }
-                if feedback.dragged
-                    && !feedback.drag_stopped
-                    && let Some(pos) = feedback.pointer
-                {
-                    let zone =
-                        self.ui_layout
-                            .drop_zone(pos, screen_rect, nav_height, tool_dock_width);
-                    let preview_rect = match zone {
-                        DockZone::Left => zone_rects[0],
-                        DockZone::Right => zone_rects[1],
-                        DockZone::Bottom => zone_rects[2],
-                        DockZone::Floating => screen_rect,
-                    };
-                    let painter = ctx.layer_painter(egui::LayerId::new(
-                        egui::Order::Foreground,
-                        egui::Id::unique("dock_drop_preview"),
-                    ));
-                    painter.rect_filled(
-                        preview_rect,
-                        4.0,
-                        egui::Color32::from_rgba_premultiplied(70, 130, 230, 45),
-                    );
-                    painter.rect_stroke(
-                        preview_rect,
-                        4.0,
-                        egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 160, 255)),
-                        egui::StrokeKind::Inside,
-                    );
-                }
+            // Aperçu de la zone cible pendant un glisser. Le rectangle fantôme
+            // est dessiné par `DockRenderer`; seule la zone est surlignée ici,
+            // avec les rectangles de l'image courante.
+            if let Some((_, pointer, _)) = dock_renderer.active_drag() {
+                let zone =
+                    self.ui_layout
+                        .drop_zone(pointer, screen_rect, nav_height, tool_dock_width);
+                let preview_rect = match zone {
+                    DockZone::Left => zone_rects[0],
+                    DockZone::Right => zone_rects[1],
+                    DockZone::Bottom => zone_rects[2],
+                    DockZone::Floating => screen_rect,
+                };
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("dock_drop_preview"),
+                ));
+                painter.rect_filled(
+                    preview_rect,
+                    4.0,
+                    egui::Color32::from_rgba_premultiplied(70, 130, 230, 45),
+                );
+                painter.rect_stroke(
+                    preview_rect,
+                    4.0,
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 160, 255)),
+                    egui::StrokeKind::Inside,
+                );
             }
-            if let Some((id, zone, index, _, window_pos, size)) = drop_request {
-                if zone == DockZone::Bottom && self.ui_layout.bottom_height <= 0.0 {
-                    self.ui_layout.bottom_height = MIN_BOTTOM_HEIGHT;
-                }
-                self.ui_layout.move_or_swap(id, zone, index);
-                if zone == DockZone::Floating
-                    && let Some(panel) = self.ui_layout.panel_mut(id)
-                {
-                    // Conserve la position visuelle du relachement : le panneau
-                    // ne doit pas sauter sous le pointeur au changement de mode.
-                    panel.floating_pos = Some([window_pos.x, window_pos.y]);
-                    panel.floating_size = Some([size.x, size.y]);
-                }
-                self.save_layout();
-            }
-            // Conserve le geste une image de plus pour ne pas rapatrier la
-            // fenetre a son ancienne position sur l'image du relachement.
-            self.dragging_panel = active_drag;
+
+            let events = dock_renderer.take_events();
+            self.dock_renderer = dock_renderer;
+            self.apply_dock_events(events, screen_rect, nav_height, tool_dock_width);
 
             // Poignées de redimensionnement des zones ancrées.
             let mut pending_resize = Vec::new();
@@ -6358,230 +6260,5 @@ mod perf_tests {
         assert_eq!(stats.render_p95_ms(), 5.0);
         assert_eq!(stats.present_p95_ms(), 6.0);
         assert_eq!(stats.poll_p95_ms(), 7.0);
-    }
-}
-
-#[cfg(test)]
-mod dock_window_tests {
-    use super::*;
-
-    fn input(screen: egui::Rect, events: Vec<egui::Event>) -> egui::RawInput {
-        egui::RawInput {
-            screen_rect: Some(screen),
-            events,
-            ..Default::default()
-        }
-    }
-
-    /// Un glisser de la barre de titre doit etre visible par le code qui
-    /// decide du changement de zone, sinon les fenetres ne sont pas ancrables.
-    #[test]
-    fn title_bar_drag_is_reported_to_the_docking_code() {
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
-        let rect = egui::Rect::from_min_size(egui::pos2(60.0, 40.0), egui::vec2(220.0, 300.0));
-        let title = egui::pos2(rect.min.x + 80.0, rect.min.y + 12.0);
-
-        // La premiere image d'une fenetre est une passe de dimensionnement :
-        // ses widgets ne participent pas encore au test de collision.
-        let mut steps = vec![
-            vec![egui::Event::PointerMoved(title)],
-            vec![egui::Event::PointerMoved(title)],
-        ];
-        steps.push(vec![egui::Event::PointerButton {
-            pos: title,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: Default::default(),
-        }]);
-        for step in 1..=4 {
-            steps.push(vec![egui::Event::PointerMoved(
-                title + egui::vec2(30.0 * step as f32, 0.0),
-            )]);
-        }
-        steps.push(vec![egui::Event::PointerButton {
-            pos: title + egui::vec2(120.0, 0.0),
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: Default::default(),
-        }]);
-
-        let mut open = true;
-        let mut dragging = false;
-        let mut dragged = false;
-        let mut stopped = false;
-        let mut last_rect = rect;
-        for events in steps {
-            let sync_pos = !dragging;
-            let mut output = ctx.run_ui(input(screen, events), |_| {
-                if let Some(feedback) = DrawingApp::show_dock_panel(
-                    &ctx,
-                    PanelId::Color,
-                    rect,
-                    false,
-                    sync_pos,
-                    &mut open,
-                    |ui| {
-                        ui.label("contenu de test");
-                    },
-                ) {
-                    dragged |= feedback.dragged;
-                    stopped |= feedback.drag_stopped;
-                    last_rect = feedback.rect;
-                    dragging = feedback.dragged;
-                }
-            });
-            output.textures_delta.clear();
-        }
-
-        assert!(
-            dragged,
-            "le glisser sur la barre de titre doit etre signale au code d'ancrage"
-        );
-        assert!(stopped, "le relachement doit etre signale");
-        assert!(
-            (last_rect.size() - rect.size()).length() < 2.0,
-            "un panneau ancre doit remplir son rectangle"
-        );
-        assert!(
-            last_rect.min.x > rect.min.x + 50.0,
-            "la fenetre doit suivre le pointeur pendant le glisser"
-        );
-    }
-
-    /// Une fenetre flottante ne doit pas additionner le delta total a une
-    /// position deja deplacee, sinon elle s'enfuit hors de l'ecran.
-    #[test]
-    fn floating_drag_follows_pointer_without_acceleration() {
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
-        let rect = egui::Rect::from_min_size(egui::pos2(340.0, 160.0), egui::vec2(380.0, 300.0));
-        let title = egui::pos2(rect.min.x + 80.0, rect.min.y + 12.0);
-
-        let mut steps = vec![
-            vec![egui::Event::PointerMoved(title)],
-            vec![egui::Event::PointerMoved(title)],
-        ];
-        steps.push(vec![egui::Event::PointerButton {
-            pos: title,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: Default::default(),
-        }]);
-        for step in 1..=4 {
-            steps.push(vec![egui::Event::PointerMoved(
-                title + egui::vec2(30.0 * step as f32, 0.0),
-            )]);
-        }
-        steps.push(vec![egui::Event::PointerButton {
-            pos: title + egui::vec2(120.0, 0.0),
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: Default::default(),
-        }]);
-
-        let mut open = true;
-        let mut dragging = false;
-        let mut last_rect = rect;
-        for events in steps {
-            let sync_pos = !dragging;
-            let mut output = ctx.run_ui(input(screen, events), |_| {
-                if let Some(feedback) = DrawingApp::show_dock_panel(
-                    &ctx,
-                    PanelId::Brush,
-                    rect,
-                    true,
-                    sync_pos,
-                    &mut open,
-                    |ui| {
-                        ui.label("pinceau");
-                    },
-                ) {
-                    last_rect = feedback.rect;
-                    dragging = feedback.dragged;
-                }
-            });
-            output.textures_delta.clear();
-        }
-
-        let travelled = last_rect.min.x - rect.min.x;
-        assert!(
-            (travelled - 120.0).abs() < 12.0,
-            "la fenetre flottante doit suivre le pointeur sans accelerer, debordement : {travelled}"
-        );
-    }
-
-    /// Le glisser de la fenetre ne doit pas voler les clics des widgets du panneau.
-    #[test]
-    fn window_content_remains_clickable() {
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
-        let rect = egui::Rect::from_min_size(egui::pos2(60.0, 40.0), egui::vec2(220.0, 300.0));
-        let mut open = true;
-        let mut clicks = 0;
-        let mut button_rect = rect;
-
-        // Deux images d'attente : les widgets de la premiere passe ne sont pas
-        // encore connus du test de collision d'egui.
-        for _ in 0..2 {
-            let mut output = ctx.run_ui(input(screen, Vec::new()), |_| {
-                DrawingApp::show_dock_panel(
-                    &ctx,
-                    PanelId::Color,
-                    rect,
-                    false,
-                    true,
-                    &mut open,
-                    |ui| {
-                        button_rect = ui.button("bouton").rect;
-                    },
-                );
-            });
-            output.textures_delta.clear();
-        }
-
-        let button = button_rect.center();
-        let events = vec![
-            vec![egui::Event::PointerMoved(button)],
-            vec![egui::Event::PointerButton {
-                pos: button,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            }],
-            vec![egui::Event::PointerButton {
-                pos: button,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            }],
-        ];
-        let mut last_rect = rect;
-        for step in events {
-            let mut output = ctx.run_ui(input(screen, step), |_| {
-                if let Some(feedback) = DrawingApp::show_dock_panel(
-                    &ctx,
-                    PanelId::Color,
-                    rect,
-                    false,
-                    true,
-                    &mut open,
-                    |ui| {
-                        if ui.button("bouton").clicked() {
-                            clicks += 1;
-                        }
-                    },
-                ) {
-                    last_rect = feedback.rect;
-                }
-            });
-            output.textures_delta.clear();
-        }
-
-        assert_eq!(clicks, 1, "un bouton du panneau doit rester cliquable");
-        assert!(
-            (last_rect.min - rect.min).length() < 2.0,
-            "un clic sur un bouton ne doit pas deplacer la fenetre"
-        );
     }
 }

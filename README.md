@@ -25,9 +25,9 @@ Application de dessin numérique écrite en **Rust**, avec une interface **egui 
 
 ## Panneaux ancrables et Réglages du pinceau
 
-Quatre panneaux de contenu - **Couleur**, **Réglages**, **Calques** et **Pinceau** - sont des fenêtres indépendantes. Chacune peut être ancrée à **gauche**, à **droite**, en **bas** ou rester **flottante**. Déplacez une fenêtre par sa **barre de titre** ou par une zone libre de son corps (les widgets interactifs gardent la priorité) : les bandes gauche, droite et basse acceptent le dépôt, le centre du canevas laisse la fenêtre flottante à l'endroit du relâchement. Les zones ancrées se redimensionnent par leurs séparateurs (largeur 160 à 520 px sur les côtés, hauteur 100 à 520 px en bas) et les fenêtres flottantes par leurs bords. La disposition par défaut place Couleur et Réglages à gauche, Calques à droite et Pinceau en fenêtre flottante.
+Quatre panneaux de contenu - **Couleur**, **Réglages**, **Calques** et **Pinceau** - sont des fenêtres indépendantes. Chacune peut être ancrée à **gauche**, à **droite**, en **bas** ou rester **flottante**. Déplacez une fenêtre par sa **barre de titre** : les bandes gauche, droite et basse acceptent le dépôt, le centre du canevas laisse la fenêtre flottante à l'endroit du relâchement. Le contenu n'est pas une zone de déplacement, donc les boutons et curseurs répondent normalement. Les zones ancrées se redimensionnent par leurs séparateurs (largeur 160 à 520 px sur les côtés, hauteur 100 à 520 px en bas) et les fenêtres flottantes par leur poignée en bas à droite. La disposition par défaut place Couleur et Réglages à gauche, Calques à droite et Pinceau en fenêtre flottante.
 
-La disposition - zones, ordre des panneaux, largeurs, hauteur, position et taille des fenêtres flottantes - est sauvegardée automatiquement dans `%APPDATA%/logiciel-dessin/layout.txt` sous Windows (`$HOME/.config/logiciel-dessin/layout.txt` ailleurs). Un fichier absent ou illisible laisse la disposition par défaut ; un fichier partiellement invalide est lu ligne par ligne en ignorant les entrées inconnues.
+La disposition - zones, ordre des panneaux, largeurs, hauteur, position et taille des fenêtres flottantes - est sauvegardée automatiquement dans `%APPDATA%/logiciel-dessin/layout.txt` sous Windows (`$HOME/.config/logiciel-dessin/layout.txt` ailleurs), au format `version=2`. Un fichier `version=1` reste lisible. Un fichier absent ou illisible laisse la disposition par défaut ; un fichier partiellement invalide est lu ligne par ligne en ignorant les entrées inconnues.
 
 La fenêtre **Réglages du pinceau** est toujours accessible, quel que soit l'outil actif, via le panneau Pinceau : type et taille du pinceau, opacité, dureté du contour, stabilisation et dynamique de pression. Le popup par **clic droit sur le canevas** reste disponible pour un réglage rapide du type et de la taille, ancré au point du clic et refermé au choix d'un preset, avec `Échap` ou par un clic à l'extérieur.
 
@@ -47,6 +47,7 @@ logiciel-dessin/
 |   +-- main.rs                 # Fenêtre winit, événements et boucle de rendu
 |   +-- lib.rs                  # Bibliothèque logiciel_dessin
 |   +-- app.rs                  # État de l'interface egui, panneaux, HUD et raccourcis
+|   +-- dock.rs                 # Rendu ancrable, session de glisser et événements
 |   +-- ui_layout.rs            # Panneaux ancrables et persistance de layout.txt
 |   +-- canvas.rs               # Canevas, calques, masques, historique et export
 |   +-- brush.rs                # Pinceaux, dabs, symétrie et interpolation Catmull-Rom

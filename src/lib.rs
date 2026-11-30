@@ -5,6 +5,7 @@ pub mod blend;
 pub mod brush;
 pub mod canvas;
 pub mod color;
+pub mod dock;
 pub mod error_log;
 pub mod file_browser;
 pub mod flood_fill;
