@@ -37,10 +37,9 @@ fn dab(x: f32, y: f32, color: [f32; 4]) -> DabInstance {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn alpha_lock_keeps_transparent_pixels_transparent() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 64, 64);
     let idx = canvas.active_layer;
 

@@ -2,9 +2,7 @@
 
 mod common;
 
-use logiciel_dessin::app::{
-    AutosaveFingerprint, AutosavePhase, AutosaveSession, AutosaveState, DrawingApp,
-};
+use logiciel_dessin::app::{AutosaveFingerprint, AutosavePhase, AutosaveSession, AutosaveState};
 use logiciel_dessin::canvas::{Canvas, DirtyRect, UndoAction};
 use logiciel_dessin::icons::Icon;
 use logiciel_dessin::layer::BlendMode;
@@ -39,12 +37,10 @@ fn autosave_state_machine_start_resume_and_cancel() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn autosave_session_is_cancelled_when_document_changes() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("Aucun adaptateur WGPU disponible en CI, test GPU passé");
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 32, 32);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 32, 32);
     let fingerprint: AutosaveFingerprint = app.autosave_fingerprint();
 
     // Session en attente d'une lecture : aucune écriture ne doit avoir lieu.
@@ -60,7 +56,7 @@ fn autosave_session_is_cancelled_when_document_changes() {
         read: None,
     });
 
-    app.canvas.active_layer = 0; // modification du document pendant la sauvegarde
+    app.canvas.clear_layer_with_undo(device, queue, 0);
     app.tick_autosave(device, queue);
 
     assert!(app.autosave_session.is_none());
@@ -69,11 +65,10 @@ fn autosave_session_is_cancelled_when_document_changes() {
 
 #[test]
 fn autosave_truncated_file_is_not_recoverable() {
-    let dir = std::env::temp_dir().join(format!("phase4_autosave_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let project_path = dir.join("work.agd");
+    let profile = common::TempProfile::new();
+    let project_path = profile.path().join("work.agd");
     let autosave = project::autosave_path_for(Some(&project_path));
-    assert_eq!(autosave, dir.join(project::AUTOSAVE_FILE_NAME));
+    std::fs::create_dir_all(autosave.parent().unwrap()).unwrap();
 
     let small = AgdProject {
         width: 2,
@@ -98,10 +93,6 @@ fn autosave_truncated_file_is_not_recoverable() {
     let found = project::detect_autosave(Some(&project_path)).expect("autosave récupérable");
     assert_eq!(found.path, autosave);
     assert_eq!(found.project_path.as_deref(), Some(project_path.as_path()));
-
-    let _ = std::fs::remove_file(&autosave);
-    let _ = std::fs::remove_file(&project_path);
-    let _ = std::fs::remove_dir(&dir);
 }
 
 #[test]
@@ -140,11 +131,9 @@ fn autosave_agd_roundtrip_preserves_clipping_and_mask() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn undo_actions_have_labels_and_icons() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("Aucun adaptateur WGPU disponible en CI, test GPU passé");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 8, 8);
     let removed = canvas.layers.pop().expect("calque à retirer");
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -225,11 +214,9 @@ fn undo_actions_have_labels_and_icons() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn history_entries_reflect_external_undo_redo_and_support_jumps() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("Aucun adaptateur WGPU disponible en CI, test GPU passé");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 8, 8);
     let first = canvas.add_layer(device, queue, "A".to_string());
     canvas.push_undo_action(UndoAction::LayerAdded { layer_idx: first });
@@ -265,11 +252,9 @@ fn history_entries_reflect_external_undo_redo_and_support_jumps() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn history_panel_is_bounded_to_last_hundred_actions() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("Aucun adaptateur WGPU disponible en CI, test GPU passé");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 8, 8);
     for i in 0..(Canvas::MAX_UNDO_ACTIONS + 5) {
         let idx = canvas.add_layer(device, queue, format!("Calque {i}"));
@@ -283,4 +268,359 @@ fn history_panel_is_bounded_to_last_hundred_actions() {
         entries.last().expect("entrées").state_index,
         Canvas::MAX_UNDO_ACTIONS
     );
+}
+
+fn recovery_project(value: u8) -> AgdProject {
+    AgdProject {
+        width: 2,
+        height: 2,
+        layers: vec![AgdLayer {
+            name: "Dessin".into(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: 0,
+            pixels: [value, 0, 0, 255].repeat(4),
+            mask: None,
+        }],
+    }
+}
+
+#[test]
+fn neighbouring_projects_have_distinct_recovery_files() {
+    let profile = common::TempProfile::new();
+    let first = profile.path().join("first.agd");
+    let second = profile.path().join("second.agd");
+    for (path, value) in [(&first, 17), (&second, 231)] {
+        project::save_to_path(&recovery_project(0), path).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(60),
+                ),
+            )
+            .unwrap();
+        let backup = project::autosave_path_for(Some(path));
+        project::save_to_path(&recovery_project(value), &backup).unwrap();
+    }
+    for (path, value) in [(&first, 17), (&second, 231)] {
+        let info = project::detect_autosave(Some(path)).unwrap();
+        assert_eq!(info.project_path.as_ref(), Some(path));
+        assert_eq!(
+            project::load_from_path(info.path).unwrap().layers[0].pixels[0],
+            value
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_destination_preserves_agd_and_layout() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let profile = common::TempProfile::new();
+    let path = profile.path().join("locked.agd");
+    project::save_to_path(&recovery_project(17), &path).unwrap();
+    let lock_against_replacement = |path: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+            .unwrap()
+    };
+    let project_lock = lock_against_replacement(&path);
+    assert!(project::save_to_path(&recovery_project(231), &path).is_err());
+    assert_eq!(
+        project::load_from_path(&path).unwrap().layers[0].pixels[0],
+        17
+    );
+    drop(project_lock);
+    project::save_to_path(&recovery_project(231), &path).unwrap();
+    assert_eq!(
+        project::load_from_path(&path).unwrap().layers[0].pixels[0],
+        231
+    );
+
+    let layout_path = profile.path().join("layout.txt");
+    let layout = logiciel_dessin::ui_layout::DockLayout::default();
+    layout.save_to_path(&layout_path).unwrap();
+    let original = std::fs::read(&layout_path).unwrap();
+    let layout_lock = lock_against_replacement(&layout_path);
+    assert!(layout.save_to_path(&layout_path).is_err());
+    assert_eq!(std::fs::read(&layout_path).unwrap(), original);
+    drop(layout_lock);
+    layout.save_to_path(&layout_path).unwrap();
+    assert_eq!(std::fs::read_dir(profile.path()).unwrap().count(), 2);
+}
+
+#[test]
+#[ignore = "GPU headless requis"]
+fn dirty_state_survives_history_limit_and_follows_undo_redo() {
+    use logiciel_dessin::brush::DabInstance;
+    let (device, queue) = common::require_headless_gpu();
+    let (profile, mut app) = common::app_with_temp_profile(device, queue, 8, 8);
+    for _ in 0..Canvas::MAX_UNDO_ACTIONS {
+        assert!(app.canvas.clear_layer_with_undo(device, queue, 1));
+    }
+    app.save_agd(device, queue, profile.path().join("drawing.agd"));
+    assert!(!app.is_dirty());
+    app.canvas.select_layer_only(0);
+    assert!(!app.is_dirty());
+    app.canvas.select_layer_only(1);
+
+    let paint = |app: &mut logiciel_dessin::app::DrawingApp, color| {
+        app.canvas.draw_dabs(
+            queue,
+            device,
+            &[DabInstance {
+                position: [4.0, 4.0],
+                radius: 2.0,
+                hardness: 1.0,
+                color,
+                angle: 0.0,
+                brush_type: 0,
+                tilt: [0.0; 2],
+                erase: 0,
+                _pad: [0; 3],
+            }],
+            false,
+        );
+        app.canvas.commit_stroke(queue, device);
+    };
+    paint(&mut app, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(app.canvas.undo_stack.len(), Canvas::MAX_UNDO_ACTIONS);
+    app.request_quit();
+    assert!(app.dirty_confirm_open);
+    assert!(app.canvas.undo(device, queue));
+    assert!(!app.is_dirty());
+    assert!(app.canvas.redo(device, queue));
+    assert!(app.is_dirty());
+    assert!(app.canvas.undo(device, queue));
+    paint(&mut app, [0.0, 0.0, 1.0, 1.0]);
+    assert!(app.is_dirty());
+    assert!(!app.canvas.redo(device, queue));
+
+    app.save_agd(device, queue, profile.path().join("drawing.agd"));
+    app.canvas
+        .set_layer_mask(device, queue, 1, vec![64; 64])
+        .unwrap();
+    assert!(app.is_dirty());
+    assert!(app.canvas.undo(device, queue));
+    assert!(!app.is_dirty());
+    assert!(app.canvas.redo(device, queue));
+    assert_eq!(app.canvas.layer_mask(1), Some([64; 64].as_slice()));
+    assert!(app.is_dirty());
+    assert!(app.canvas.undo(device, queue));
+    app.canvas.resize_canvas(device, queue, 16, 16);
+    assert!(app.is_dirty());
+    assert!(app.canvas.undo(device, queue));
+    assert!(!app.is_dirty());
+}
+
+#[test]
+#[ignore = "GPU headless requis"]
+fn project_transition_cancels_readback_and_recovery_is_transactional() {
+    use logiciel_dessin::app::AutosaveCandidate;
+    let (device, queue) = common::require_headless_gpu();
+    let (profile, mut app) = common::app_with_temp_profile(device, queue, 8, 8);
+    let original = profile.path().join("drawing.agd");
+    app.save_agd(device, queue, &original);
+    app.canvas.clear_layer_with_undo(device, queue, 1);
+    app.autosave_interval = std::time::Duration::ZERO;
+    app.tick_autosave(device, queue);
+    assert!(app.autosave_session.as_ref().unwrap().read.is_some());
+
+    let autosave_path = project::autosave_path_for(Some(&original));
+    let candidate = AutosaveCandidate {
+        autosave_path: autosave_path.clone(),
+        project_path: Some(original.clone()),
+    };
+    app.recovery_candidate = Some(candidate);
+    app.accept_recovery(device, queue);
+    assert_eq!(app.current_project_path.as_ref(), Some(&original));
+    assert_eq!(app.canvas.width, 8);
+    assert!(app.is_dirty());
+    assert!(app.autosave_session.is_some());
+    assert!(app.status_message.as_ref().unwrap().0.contains("Erreur"));
+
+    project::save_to_path(&recovery_project(17), &autosave_path).unwrap();
+    app.accept_recovery(device, queue);
+    assert_eq!(app.current_project_path.as_ref(), Some(&original));
+    assert!(app.autosave_session.is_none());
+    assert!(app.is_dirty());
+    assert_eq!(app.recent_store.projects.len(), 1);
+    let inspection = profile.path().join("inspection.agd");
+    app.canvas.save_agd(device, queue, &inspection).unwrap();
+    assert_eq!(
+        project::load_from_path(&inspection).unwrap().layers[0].pixels[0],
+        17
+    );
+
+    app.canvas.clear_layer_with_undo(device, queue, 0);
+    app.tick_autosave(device, queue);
+    assert!(app.autosave_session.is_some());
+    app.new_project(device, queue, 8, 8);
+    assert!(app.current_project_path.is_none());
+    assert!(app.autosave_session.is_none());
+    assert!(!app.is_dirty());
+    assert_eq!(
+        project::load_from_path(&autosave_path).unwrap().layers[0].pixels[0],
+        17
+    );
+}
+
+#[test]
+#[ignore = "GPU headless requis"]
+fn pending_write_is_discarded_after_document_changes() {
+    use std::time::{Duration, Instant};
+
+    let (device, queue) = common::require_headless_gpu();
+    let (profile, mut app) = common::app_with_temp_profile(device, queue, 8, 8);
+    let path = profile.path().join("drawing.agd");
+    app.save_agd(device, queue, &path);
+    let target = project::autosave_path_for(Some(&path));
+    let old_backup = recovery_project(17);
+    project::save_to_path(&old_backup, &target).unwrap();
+
+    app.canvas.clear_layer_with_undo(device, queue, 1);
+    app.autosave_session = Some(AutosaveSession {
+        state: AutosaveState::start(0),
+        fingerprint: app.autosave_fingerprint(),
+        target: target.clone(),
+        project: recovery_project(42),
+        read: None,
+    });
+    app.tick_autosave(device, queue);
+    assert!(app.autosave_in_progress());
+    app.new_project(device, queue, 8, 8);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.autosave_in_progress() && Instant::now() < deadline {
+        app.tick_autosave(device, queue);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.autosave_in_progress());
+    assert_eq!(project::load_from_path(&target).unwrap(), old_backup);
+    assert_eq!(
+        std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert!(app.autosave_due_at().is_none());
+}
+
+#[test]
+#[ignore = "GPU headless requis"]
+fn drafts_keep_separate_paths_and_legacy_recovery_has_no_attribution() {
+    let (device, queue) = common::require_headless_gpu();
+    let (profile, mut app) = common::app_with_temp_profile(device, queue, 8, 8);
+    app.autosave_interval = std::time::Duration::ZERO;
+    let draft_paths: Vec<_> = (0..2)
+        .map(|_| {
+            app.new_project(device, queue, 8, 8);
+            app.canvas.clear_layer_with_undo(device, queue, 1);
+            app.tick_autosave(device, queue);
+            let path = app.autosave_session.as_ref().unwrap().target.clone();
+            for _ in 0..200 {
+                app.tick_autosave(device, queue);
+                if app.autosave_session.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(project::load_from_path(&path).is_ok());
+            assert!(app.autosave_due_at().is_none());
+            path
+        })
+        .collect();
+    assert_ne!(draft_paths[0], draft_paths[1]);
+    assert!(draft_paths[0].is_file());
+    assert!(draft_paths[1].is_file());
+
+    let named_path = profile.path().join("drawing.agd");
+    app.save_agd(device, queue, &named_path);
+    assert!(!draft_paths[1].exists());
+    let legacy = profile.path().join(project::AUTOSAVE_FILE_NAME);
+    std::fs::remove_file(&draft_paths[0]).unwrap();
+    project::save_to_path(&recovery_project(231), &legacy).unwrap();
+    let mut restarted =
+        logiciel_dessin::app::DrawingApp::new_with_profile(device, queue, 8, 8, profile.path());
+    assert_eq!(
+        restarted
+            .recovery_candidate
+            .as_ref()
+            .unwrap()
+            .autosave_path
+            .canonicalize()
+            .unwrap(),
+        legacy.canonicalize().unwrap()
+    );
+    restarted.accept_recovery(device, queue);
+    assert!(restarted.current_project_path.is_none());
+    assert!(restarted.is_dirty());
+    assert_eq!(restarted.recent_store.projects.len(), 1);
+    let inspection = profile.path().join("inspection.agd");
+    restarted
+        .canvas
+        .save_agd(device, queue, &inspection)
+        .unwrap();
+    assert_eq!(
+        project::load_from_path(&inspection).unwrap().layers[0].pixels[0],
+        231
+    );
+}
+
+#[test]
+#[ignore = "GPU headless requis"]
+fn cancelling_save_as_preserves_original_path_and_saved_state() {
+    use logiciel_dessin::shortcuts::{Shortcut, ShortcutAction};
+    let (device, queue) = common::require_headless_gpu();
+    let (profile, mut app) = common::app_with_temp_profile(device, queue, 8, 8);
+    let path = profile.path().join("original.agd");
+    app.save_agd(device, queue, &path);
+    app.show_welcome_screen = false;
+    app.shortcuts
+        .set(ShortcutAction::SaveAs, Shortcut::plain("F8"))
+        .unwrap();
+    let ctx = egui::Context::default();
+    let mut frame = |key| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui, device, queue),
+        );
+        output.textures_delta.clear();
+        (
+            app.file_dialog.open,
+            app.current_project_path.clone(),
+            app.is_dirty(),
+        )
+    };
+    assert_eq!(frame(egui::Key::F8), (true, Some(path.clone()), false));
+    assert_eq!(frame(egui::Key::Escape), (false, Some(path.clone()), false));
+
+    // Un répertoire ne peut pas être remplacé par le fichier AGD.
+    let blocked = profile.path().join("unwritable.agd");
+    std::fs::create_dir(&blocked).unwrap();
+    app.canvas.clear_layer_with_undo(device, queue, 1);
+    app.save_agd(device, queue, blocked);
+    assert_eq!(app.current_project_path, Some(path.clone()));
+    assert!(app.is_dirty());
+    let new_path = profile.path().join("copy.agd");
+    app.save_agd(device, queue, &new_path);
+    assert_eq!(app.current_project_path, Some(new_path));
+    assert!(!app.is_dirty());
+    assert!(path.is_file());
 }

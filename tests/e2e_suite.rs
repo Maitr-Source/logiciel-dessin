@@ -6,9 +6,8 @@
 
 mod common;
 
-use logiciel_dessin::{app, blend, brush, canvas, color, layer, project};
+use logiciel_dessin::{blend, brush, canvas, color, layer, project};
 
-use app::DrawingApp;
 use blend::{BlendMode, LayerStack, blend_channel, composite_straight};
 use brush::{
     BRUSH_ATLAS_HEIGHT, BRUSH_ATLAS_LAYERS, BRUSH_ATLAS_WIDTH, BrushSettings, BrushType,
@@ -375,11 +374,9 @@ fn tier1_r3_paint_stroke_subtexture_restore() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier1_r3_layer_added_undo_redo() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] tier1_r3_layer_added_undo_redo: pas de contexte WGPU headless.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let initial_len = canvas.layers.len();
@@ -396,11 +393,9 @@ fn tier1_r3_layer_added_undo_redo() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier1_r3_layer_opacity_undo_redo() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] tier1_r3_layer_opacity_undo_redo: pas de contexte WGPU headless.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let layer_idx = 1;
@@ -423,11 +418,9 @@ fn tier1_r3_layer_opacity_undo_redo() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier1_r3_layer_order_undo_redo() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] tier1_r3_layer_order_undo_redo: pas de contexte WGPU headless.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let a_idx = canvas.add_layer(device, queue, "A".to_string());
@@ -701,13 +694,11 @@ fn tier1_r6_export_png_format() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier1_r6_tab_fullscreen_toggle() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] tier1_r6_tab_fullscreen_toggle: pas de contexte WGPU headless.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let mut app = DrawingApp::new(device, queue, 16, 16);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 16, 16);
     assert!(!app.is_fullscreen());
 
     app.toggle_fullscreen();
@@ -951,11 +942,9 @@ fn tier2_r3_dirty_rect_empty_stroke() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier2_r3_undo_stack_exhaustion() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] tier2_r3_undo_stack_exhaustion: pas de contexte WGPU headless.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 8, 8);
     assert!(canvas.undo_stack.is_empty());
@@ -965,11 +954,9 @@ fn tier2_r3_undo_stack_exhaustion() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier2_r3_redo_stack_invalidation() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] tier2_r3_redo_stack_invalidation: pas de contexte WGPU headless.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 16, 16);
     let idx1 = canvas.add_layer(device, queue, "L1".to_string());
@@ -1213,13 +1200,11 @@ fn tier2_r6_agd_large_canvas_dimensions() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier2_r6_tab_toggle_rapid_presses() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] tier2_r6_tab_toggle_rapid_presses: pas de contexte WGPU headless.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let mut app = DrawingApp::new(device, queue, 16, 16);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 16, 16);
     for _ in 0..10 {
         app.toggle_fullscreen();
     }
@@ -1340,13 +1325,9 @@ fn tier3_pairwise_r2_r4_textured_dab_blend_mode_compositing() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier3_pairwise_r3_r4_layer_reorder_with_blend_mode_undo() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!(
-            "[SKIP] tier3_pairwise_r3_r4_layer_reorder_with_blend_mode_undo: pas de contexte WGPU headless."
-        );
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 20, 20);
     canvas.layers[0].name = "L0".to_string();
@@ -1623,6 +1604,7 @@ fn tier4_scenario_multi_layer_project_lifecycle() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier4_scenario_palette_curation_and_sketching() {
     // 1. Curate palette from reference colors
     let mut palette = DynamicPalette::new(16);
@@ -1643,13 +1625,8 @@ fn tier4_scenario_palette_curation_and_sketching() {
     BrushType::Pencil.apply_preset(&mut brush);
 
     // 3. Toggle fullscreen for distraction-free sketching
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!(
-            "[SKIP] tier4_scenario_palette_curation_and_sketching: pas de contexte WGPU headless."
-        );
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 16, 16);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 16, 16);
     app.toggle_fullscreen();
     assert!(app.is_fullscreen());
 
@@ -1749,35 +1726,15 @@ fn tier4_scenario_full_production_resilience_test() {
 // --- Phase 2a : cohérence CPU / GPU du fusion + écrêtage ---
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn tier2_r4_phase2a_gpu_cpu_blend_and_clipping_match() {
-    let (device, queue) = match pollster::block_on(async {
-        let instance = wgpu::Instance::default();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .ok()
-    }) {
-        Some(pair) => pair,
-        None => {
-            eprintln!("[SKIP] pas de contexte WGPU headless pour la cohérence CPU/GPU");
-            return;
-        }
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     const W: u32 = 64; // 64 * 4 = 256 : alignement write_texture
     const H: u32 = 8;
 
-    let mut canvas = canvas::Canvas::new(&device, &queue, W, H);
-    canvas.add_layer(&device, &queue, "Masque".to_string());
+    let mut canvas = canvas::Canvas::new(device, queue, W, H);
+    canvas.add_layer(device, queue, "Masque".to_string());
 
     let mut background = vec![255u8; (W * H * 4) as usize];
     let mut mask = vec![0u8; (W * H * 4) as usize];
@@ -1811,20 +1768,20 @@ fn tier2_r4_phase2a_gpu_cpu_blend_and_clipping_match() {
             },
         );
     };
-    upload(&canvas.layers[0], &background, &queue);
-    upload(&canvas.layers[1], &mask, &queue);
-    upload(&canvas.layers[2], &top, &queue);
+    upload(&canvas.layers[0], &background, queue);
+    upload(&canvas.layers[1], &mask, queue);
+    upload(&canvas.layers[2], &top, queue);
     background.fill(0);
     mask.fill(0);
     top.fill(0);
 
     for mode_id in 0..=12u32 {
         let mode = BlendMode::from_u32(mode_id);
-        canvas.layers[2].set_blend_mode(&queue, LayerBlendMode::from_u32(mode_id));
-        canvas.layers[2].set_clipping(&queue, true);
-        canvas.composite(&queue, &device);
+        canvas.layers[2].set_blend_mode(queue, LayerBlendMode::from_u32(mode_id));
+        canvas.layers[2].set_clipping(queue, true);
+        canvas.composite(queue, device);
         let gpu = canvas
-            .read_texture_pixels(&device, &queue, &canvas.composite_texture)
+            .read_texture_pixels(device, queue, &canvas.composite_texture)
             .expect("lecture du composite GPU");
 
         let mut stack = LayerStack::new(W, H);
@@ -1861,11 +1818,9 @@ fn tier2_r4_phase2a_gpu_cpu_blend_and_clipping_match() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn clipped_antialiased_edge_stays_bright_and_matches_cpu() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] pas de contexte WGPU headless pour le bord écrêté");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     const W: u32 = 64;
     const H: u32 = 8;

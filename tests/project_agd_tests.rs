@@ -3,6 +3,8 @@
 
 #![allow(dead_code, unused_imports)]
 
+mod common;
+
 use logiciel_dessin::{brush, canvas, layer, project, selection, transform};
 
 use flate2::Compression;
@@ -549,56 +551,36 @@ fn test_file_io_save_and_load_from_path() {
 // =========================================================================
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_gpu_canvas_save_and_load_agd() {
-    let (device, queue) = match pollster::block_on(async {
-        let instance = wgpu::Instance::default();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .ok()
-    }) {
-        Some(pair) => pair,
-        None => {
-            eprintln!("Aucun adaptateur WGPU disponible en CI, test GPU passé");
-            return;
-        }
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let temp_dir = std::env::temp_dir();
     let test_file = temp_dir.join(format!("test_gpu_canvas_{}.agd", std::process::id()));
 
-    let mut canvas = canvas::Canvas::new(&device, &queue, 64, 64);
+    let mut canvas = canvas::Canvas::new(device, queue, 64, 64);
     assert_eq!(canvas.layers.len(), 2);
 
     // Modifier le calque 1
-    canvas.layers[1].set_opacity(&queue, 0.65);
-    canvas.layers[1].set_blend_mode(&queue, BlendMode::Multiply);
+    canvas.layers[1].set_opacity(queue, 0.65);
+    canvas.layers[1].set_blend_mode(queue, BlendMode::Multiply);
     let mask: Vec<u8> = (0..(64u32 * 64u32))
         .map(|i| if i % 2 == 0 { 255 } else { 0 })
         .collect();
     canvas
-        .set_layer_mask(&device, &queue, 1, mask.clone())
+        .set_layer_mask(device, queue, 1, mask.clone())
         .expect("set_layer_mask");
 
     // Sauvegarder via canvas.save_agd
     canvas
-        .save_agd(&device, &queue, &test_file)
+        .save_agd(device, queue, &test_file)
         .expect("canvas.save_agd réussi");
     assert!(test_file.exists());
 
     // Créer un nouveau canvas et charger le projet
-    let mut reloaded_canvas = canvas::Canvas::new(&device, &queue, 64, 64);
+    let mut reloaded_canvas = canvas::Canvas::new(device, queue, 64, 64);
     reloaded_canvas
-        .load_agd(&device, &queue, &test_file)
+        .load_agd(device, queue, &test_file)
         .expect("reloaded_canvas.load_agd réussi");
 
     assert_eq!(reloaded_canvas.layers.len(), 2);

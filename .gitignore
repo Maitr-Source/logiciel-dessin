@@ -4,9 +4,10 @@
 # Dossier des binaires et archives de distribution
 /dist/
 
-# Dépendances vendorisées et configuration locale optionnelle
+# Dépendances vendorisées et fichiers Cargo locaux
 /vendor/
-/.cargo/
+/.cargo/*
+!/.cargo/config.toml
 
 # Fichiers de débogage et symboles Windows
 *.pdb

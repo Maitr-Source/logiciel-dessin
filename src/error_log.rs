@@ -1,24 +1,68 @@
 //! Journal d'erreurs sur disque pour les builds sans console.
 //!
-//! Le fichier `atelier-dessin.log` est cree a cote de l'executable. Toutes les
-//! erreurs demarrent par une date et un niveau, afin de pouvoir diagnostiquer
-//! un crash sans fenetre de terminal.
+//! Le fichier `atelier-dessin.log` est cree a cote de l'executable. Si ce
+//! dossier refuse l'ecriture, par exemple dans une installation en lecture
+//! seule, le journal est cree dans le dossier du profil
+//! (`%APPDATA%\logiciel-dessin` sous Windows). Toutes les lignes demarrent
+//! par une date et un niveau, afin de pouvoir diagnostiquer un crash sans
+//! fenetre de terminal.
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Nom du fichier journal.
+pub const LOG_FILE_NAME: &str = "atelier-dessin.log";
+
 static LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-fn default_path() -> PathBuf {
-    let dir = std::env::current_exe()
+fn executable_directory() -> PathBuf {
+    std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
         .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-    dir.join("atelier-dessin.log")
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn profile_directory() -> Option<PathBuf> {
+    crate::storage::recent_projects::RecentProjectsStore::default_persistence_path()
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// Emplacements essayes dans l'ordre : dossier de l'executable, puis profil.
+pub fn candidate_paths() -> Vec<PathBuf> {
+    let mut paths = vec![executable_directory().join(LOG_FILE_NAME)];
+    if let Some(profile) = profile_directory() {
+        let path = profile.join(LOG_FILE_NAME);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Ouvre le premier emplacement accessible en ajout et y ecrit `first_line`.
+/// Le dossier parent est cree au besoin, sauf pour le premier candidat qui
+/// doit deja exister. Retourne le chemin retenu.
+pub fn open_first_writable(candidates: &[PathBuf], first_line: &str) -> Option<PathBuf> {
+    candidates.iter().enumerate().find_map(|(index, path)| {
+        if index > 0
+            && let Some(parent) = path.parent()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        writeln!(file, "{first_line}").ok()?;
+        Some(path.clone())
+    })
 }
 
 fn timestamp() -> String {
@@ -51,15 +95,13 @@ fn timestamp() -> String {
 /// Installe le journal et un gestionnaire de panique qui y ecrit.
 /// Sans appel a cette fonction, [log] reste silencieux.
 pub fn install() {
-    let path = default_path();
-    let installed = match OpenOptions::new().create(true).append(true).open(&path) {
-        Ok(mut file) => {
-            let _ = writeln!(file, "{} INFO demarrage", timestamp());
-            true
-        }
-        Err(_) => false,
-    };
-    let _ = LOG_PATH.set(if installed { Some(path) } else { None });
+    let first_line = format!(
+        "{} INFO demarrage version {} commit {}",
+        timestamp(),
+        crate::build_info::VERSION,
+        crate::build_info::COMMIT
+    );
+    let _ = LOG_PATH.set(open_first_writable(&candidate_paths(), &first_line));
 
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -120,5 +162,45 @@ mod tests {
         install();
         assert!(is_available());
         log("TEST", "message de verification");
+    }
+
+    #[test]
+    fn unwritable_first_candidate_falls_back_to_profile() {
+        let root = std::env::temp_dir().join(format!(
+            "atelier-journal-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        // Un fichier ordinaire a la place du dossier rend le premier chemin
+        // impossible a ouvrir, comme un dossier d'installation protege.
+        let blocked_directory = root.join("installation");
+        std::fs::write(&blocked_directory, b"").unwrap();
+        let blocked = blocked_directory.join(LOG_FILE_NAME);
+        let profile = root
+            .join("profil")
+            .join("logiciel-dessin")
+            .join(LOG_FILE_NAME);
+
+        let chosen = open_first_writable(&[blocked.clone(), profile.clone()], "ligne");
+
+        assert_eq!(chosen.as_deref(), Some(profile.as_path()));
+        assert_eq!(
+            std::fs::read_to_string(&profile).unwrap(),
+            "ligne
+"
+        );
+        assert!(!blocked.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn candidates_start_next_to_executable() {
+        let candidates = candidate_paths();
+        assert_eq!(candidates[0], executable_directory().join(LOG_FILE_NAME));
+        assert!(candidates.iter().all(|path| path.ends_with(LOG_FILE_NAME)));
     }
 }

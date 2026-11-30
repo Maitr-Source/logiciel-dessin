@@ -1,3 +1,8 @@
+ARCHIVE - passation de la branche perf-fork, revision du commit 9143cd6
+(30 novembre 2026). Ce document n'est plus tenu a jour : les consignes
+actuelles sont dans AGENTS.md, README.md et docs/. Voir docs/historique.md
+pour la correspondance des sections.
+
 PRISE EN MAIN - logiciel-dessin, branche perf-fork
 Date : 2026-11-27
 

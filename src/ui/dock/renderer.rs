@@ -7,10 +7,10 @@
 //! maison, et se termine par un [`DockEvent`] que l'application applique à la
 //! disposition.
 
-use crate::ui_layout::{DockZone, PanelId};
+use crate::ui::dock::layout::{DockZone, PanelId};
 use egui::{
-    Align, Color32, CornerRadius, Id, Layout, Order, Pos2, Rect, RichText, Sense, StrokeKind,
-    UiBuilder, Vec2,
+    Align, Color32, CornerRadius, Id, Layout, Order, Pos2, Rect, RichText, StrokeKind, UiBuilder,
+    Vec2,
 };
 
 /// Hauteur de la barre de titre maison, en points egui.
@@ -60,6 +60,8 @@ struct DragSession {
     id: PanelId,
     /// Décalage entre le coin haut-gauche du panneau et le pointeur.
     grab_offset: Vec2,
+    origin: Pos2,
+    moved: bool,
     pointer: Pos2,
     size: Vec2,
 }
@@ -68,10 +70,8 @@ struct DragSession {
 #[derive(Default)]
 pub struct DockRenderer {
     drag: Option<DragSession>,
-    /// Position du pointeur sur l'image du bouton enfoncé, avant que egui ne
-    /// décide qu'il s'agit d'un glisser.
-    pending_press: Option<(PanelId, Pos2)>,
     events: Vec<DockEvent>,
+    resize_origins: std::collections::HashMap<Id, Pos2>,
 }
 
 impl DockRenderer {
@@ -93,7 +93,7 @@ impl DockRenderer {
 
     /// Panneau en cours de glisser, avec la position fantôme correspondante.
     pub fn active_drag(&self) -> Option<(PanelId, Pos2, Rect)> {
-        self.drag.map(|session| {
+        self.drag.filter(|session| session.moved).map(|session| {
             let rect = Rect::from_min_size(session.pointer - session.grab_offset, session.size);
             (session.id, session.pointer, rect)
         })
@@ -108,9 +108,6 @@ impl DockRenderer {
     where
         F: FnOnce(&mut egui::Ui),
     {
-        // Avance le curseur du parent une seule fois, sans widget interactif :
-        // le rectangle est déjà calculé par `DockLayout`.
-        let _ = ui.advance_cursor_after_rect(spec.rect);
         let mut panel_ui = ui.new_child(
             UiBuilder::new()
                 .scope_id(Id::unique(("dock_panel", spec.id.as_str())))
@@ -121,6 +118,7 @@ impl DockRenderer {
         let content_rect = panel_content_rect(spec.rect);
         let mut content_ui =
             panel_ui.new_child(UiBuilder::new().id_salt("content").max_rect(content_rect));
+        content_ui.set_clip_rect(content_ui.clip_rect().intersect(content_rect));
         content(&mut content_ui);
     }
 
@@ -142,6 +140,7 @@ impl DockRenderer {
                 let content_rect = panel_content_rect(spec.rect);
                 let mut content_ui =
                     ui.new_child(UiBuilder::new().id_salt("content").max_rect(content_rect));
+                content_ui.set_clip_rect(content_ui.clip_rect().intersect(content_rect));
                 content(&mut content_ui);
                 self.paint_resize_handle(ui, spec);
             });
@@ -174,64 +173,69 @@ impl DockRenderer {
             ui.visuals().window_stroke,
         );
 
-        let response = ui.interact(
-            title_rect,
-            Id::unique(("dock_title", spec.id.as_str())),
-            Sense::click_and_drag(),
-        );
-        let pointer = ui
-            .ctx()
-            .input(|input| input.pointer.latest_pos())
-            .unwrap_or_else(|| title_rect.center());
-
-        if response.is_pointer_button_down_on() && self.drag.is_none() {
-            if self.pending_press.is_none() {
-                self.pending_press = Some((spec.id, pointer));
+        let mut drag_rect = title_rect;
+        drag_rect.max.x = (title_rect.right() - 24.0).max(title_rect.left());
+        let ctx = ui.ctx();
+        let events = ctx.input(|input| input.raw.events.clone());
+        for event in events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if self.drag.is_none()
+                    && drag_rect.contains(pos)
+                    && ctx.layer_id_at(pos) == Some(ui.layer_id()) =>
+                {
+                    self.drag = Some(DragSession {
+                        id: spec.id,
+                        origin: pos,
+                        grab_offset: pos - spec.rect.min,
+                        pointer: pos,
+                        size: spec.rect.size(),
+                        moved: false,
+                    });
+                }
+                egui::Event::PointerMoved(pos) => {
+                    if let Some(session) = self.drag.as_mut().filter(|drag| drag.id == spec.id) {
+                        session.pointer = pos;
+                        session.moved |= session.origin.distance_sq(pos) > 36.0;
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.drag.is_some_and(|drag| drag.id == spec.id) => {
+                    let session = self.drag.take().expect("drag du panneau");
+                    if session.moved || session.origin.distance_sq(pos) > 36.0 {
+                        self.events.push(DockEvent::Dropped {
+                            id: spec.id,
+                            pointer: pos,
+                            panel_pos: pos - session.grab_offset,
+                            size: session.size,
+                        });
+                    }
+                }
+                egui::Event::WindowFocused(false)
+                | egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
+                    self.drag = None;
+                }
+                _ => {}
             }
-        } else if !response.is_pointer_button_down_on() && self.drag.is_none() {
-            self.pending_press = None;
         }
-
-        if response.drag_started() {
-            // Le décalage de prise vient de l'image du bouton enfoncé, pas de
-            // la premiere image de deplacement : il doit rester stable.
-            let grab_pointer = self
-                .pending_press
-                .take()
-                .filter(|(id, _)| *id == spec.id)
-                .map(|(_, pos)| pos)
-                .or_else(|| response.interact_pointer_pos())
-                .unwrap_or(pointer);
-            self.drag = Some(DragSession {
-                id: spec.id,
-                grab_offset: grab_pointer - spec.rect.min,
-                pointer,
-                size: spec.rect.size(),
-            });
-        }
-        if response.dragged() {
-            let matches = self
-                .drag
-                .as_ref()
-                .is_some_and(|session| session.id == spec.id);
-            if matches && let Some(session) = self.drag.as_mut() {
-                session.pointer = pointer;
-                draw_ghost(ui.ctx(), session);
-            }
-        }
-        if response.drag_stopped() {
-            let matches = self
-                .drag
-                .as_ref()
-                .is_some_and(|session| session.id == spec.id);
-            if matches && let Some(session) = self.drag.take() {
-                self.events.push(DockEvent::Dropped {
-                    id: spec.id,
-                    pointer,
-                    panel_pos: pointer - session.grab_offset,
-                    size: session.size,
-                });
-            }
+        if let Some(session) = self
+            .drag
+            .as_ref()
+            .filter(|drag| drag.id == spec.id && drag.moved)
+        {
+            draw_ghost(ctx, session);
         }
 
         let close_rect = Rect::from_min_max(
@@ -287,16 +291,10 @@ impl DockRenderer {
             CornerRadius::same(2),
             Color32::from_rgba_premultiplied(90, 150, 235, 120),
         );
-        let response = ui.interact(
-            handle_rect,
-            Id::unique(("dock_resize", spec.id.as_str())),
-            Sense::drag(),
-        );
-        if response.dragged() || response.drag_stopped() {
-            let pointer = ui
-                .ctx()
-                .input(|input| input.pointer.latest_pos())
-                .unwrap_or_else(|| handle_rect.center());
+        let id = Id::unique(("dock_resize", spec.id.as_str()));
+        if let Some((pointer, commit)) =
+            self.resize_pointer(ui.ctx(), ui.layer_id(), id, handle_rect)
+        {
             let size = Vec2::new(
                 (pointer.x - spec.rect.min.x).max(MIN_FLOATING_WIDTH),
                 (pointer.y - spec.rect.min.y).max(MIN_FLOATING_HEIGHT),
@@ -304,9 +302,65 @@ impl DockRenderer {
             self.events.push(DockEvent::FloatingResized {
                 id: spec.id,
                 size,
-                commit: response.drag_stopped(),
+                commit,
             });
         }
+    }
+
+    /// Capture le point d'appui, même si le mouvement est déjà arrivé dans
+    /// la même trame. Les coordonnées restent en points egui.
+    pub(crate) fn resize_pointer(
+        &mut self,
+        ctx: &egui::Context,
+        layer: egui::LayerId,
+        id: Id,
+        rect: Rect,
+    ) -> Option<(Pos2, bool)> {
+        let mut origin = self.resize_origins.remove(&id);
+        let mut resize = None;
+        let events = ctx.input(|input| input.raw.events.clone());
+        for event in events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if rect.contains(pos) && ctx.layer_id_at(pos) == Some(layer) => {
+                    origin = Some(pos);
+                }
+                egui::Event::PointerMoved(pos)
+                    if origin.is_some_and(|start| start.distance_sq(pos) > 4.0) =>
+                {
+                    resize = Some((pos, false));
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    let moved = origin
+                        .take()
+                        .is_some_and(|start| start.distance_sq(pos) > 4.0);
+                    resize = (moved || resize.is_some()).then_some((pos, true));
+                }
+                egui::Event::WindowFocused(false)
+                | egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
+                    origin = None;
+                    resize = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(origin) = origin {
+            self.resize_origins.insert(id, origin);
+        }
+        resize
     }
 }
 
@@ -438,6 +492,69 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn fast_title_drag_emits_one_drop_event() {
+        let ctx = egui::Context::default();
+        let mut renderer = DockRenderer::default();
+        let spec = DockPanelSpec {
+            id: PanelId::Color,
+            rect: Rect::from_min_size(Pos2::new(60.0, 40.0), egui::vec2(220.0, 300.0)),
+            zone: DockZone::Left,
+        };
+        let start = Pos2::new(90.0, 52.0);
+        let end = Pos2::new(900.0, 100.0);
+        for events in [
+            vec![],
+            vec![press(start), egui::Event::PointerMoved(end), release(end)],
+        ] {
+            let mut output = ctx.run_ui(input(screen(), events), |ui| {
+                renderer.show_panel(ui, spec, true, |_| {});
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(
+            renderer.take_events(),
+            vec![DockEvent::Dropped {
+                id: spec.id,
+                pointer: end,
+                panel_pos: end - (start - spec.rect.min),
+                size: spec.rect.size(),
+            }]
+        );
+    }
+
+    #[test]
+    fn title_drag_captures_press_before_first_frame_ends() {
+        let ctx = egui::Context::default();
+        let mut renderer = DockRenderer::default();
+        let spec = DockPanelSpec {
+            id: PanelId::Color,
+            rect: Rect::from_min_size(Pos2::new(60.0, 40.0), egui::vec2(220.0, 300.0)),
+            zone: DockZone::Left,
+        };
+        let start = Pos2::new(90.0, 52.0);
+        let end = Pos2::new(900.0, 100.0);
+        for events in [
+            vec![],
+            vec![press(start), egui::Event::PointerMoved(end)],
+            vec![release(end)],
+        ] {
+            let mut output = ctx.run_ui(input(screen(), events), |ui| {
+                renderer.show_panel(ui, spec, true, |_| {});
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(
+            renderer.take_events(),
+            vec![DockEvent::Dropped {
+                id: spec.id,
+                pointer: end,
+                panel_pos: end - (start - spec.rect.min),
+                size: spec.rect.size(),
+            }]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 mod common;
 
 use egui::{Event, PointerButton, Rect};
-use logiciel_dessin::app::{ActiveTool, DrawingApp};
+use logiciel_dessin::app::{ActiveTool, InputModifiers};
 use logiciel_dessin::brush::SymmetryMode;
 use logiciel_dessin::canvas::UndoAction;
 use logiciel_dessin::ui_layout::{DockLayout, DockZone, PanelId};
@@ -52,11 +52,10 @@ fn layout_model_supports_docking_resizing_and_floating() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn app_initializes_with_usable_dock_layout() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, app) = common::app_with_temp_profile(device, queue, 64, 64);
 
     let total: usize = DockZone::ALL
         .iter()
@@ -69,11 +68,10 @@ fn app_initializes_with_usable_dock_layout() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn render_ui_places_canvas_between_docked_zones() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
     app.ui_layout = DockLayout::default();
     if let Some(panel) = app.ui_layout.panel_mut(PanelId::Brush) {
         panel.open = false;
@@ -109,11 +107,10 @@ fn frame(screen: Rect, events: Vec<Event>) -> egui::RawInput {
 /// La barre de titre d'une fenetre doit declencher le changement de zone :
 /// c'est le defaut non detecte par les tests purement modeles.
 #[test]
+#[ignore = "GPU headless requis"]
 fn dragging_a_panel_title_bar_docks_it_in_another_zone() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
     app.ui_layout = DockLayout::default();
     app.show_welcome_screen = false;
     app.recovery_candidate = None;
@@ -177,15 +174,22 @@ fn dragging_a_panel_title_bar_docks_it_in_another_zone() {
         Some(DockZone::Right),
         "un panneau glisse sur la zone droite doit y etre ancre"
     );
+
+    let saved_path = profile.path().join("layout.txt");
+    assert!(saved_path.is_file());
+    let saved_layout = DockLayout::load_from_path(&saved_path);
+    assert_eq!(
+        saved_layout.panel(PanelId::Color).map(|panel| panel.zone),
+        Some(DockZone::Right)
+    );
 }
 
 /// La poignée entre zone latérale et canevas doit redimensionner la zone.
 #[test]
+#[ignore = "GPU headless requis"]
 fn dragging_zone_handle_resizes_the_dock() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
     app.ui_layout = DockLayout::default();
     app.show_welcome_screen = false;
     app.recovery_candidate = None;
@@ -244,11 +248,10 @@ fn dragging_zone_handle_resizes_the_dock() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn shape_commit_uses_symmetry_masks() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
     app.active_tool = ActiveTool::Rectangle;
     app.shape_start = Some([12.0, 12.0]);
     app.shape_current = Some([24.0, 24.0]);
@@ -262,11 +265,77 @@ fn shape_commit_uses_symmetry_masks() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
+fn radial4_rectangle_drag_preserves_filled_and_outlined_squares() {
+    let (device, queue) = common::require_headless_gpu();
+    let size = 128;
+    let screen_size = [size as f32; 2];
+    let start = [28.0, 22.0];
+    let end = [40.0, 27.0];
+
+    for filled in [false, true] {
+        for centered_square in [false, true] {
+            let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
+            app.canvas.add_layer(device, queue, "Formes".to_string());
+            app.active_tool = ActiveTool::Rectangle;
+            app.shape_settings.filled = filled;
+            app.shape_settings.stroke_width = 4.0;
+            app.brush_settings.opacity = 1.0;
+            app.symmetry_settings.mode = SymmetryMode::Radial4;
+            app.zoom = 1.0;
+            app.pan = [0.0; 2];
+            app.set_modifiers(InputModifiers::new(centered_square, centered_square, false));
+
+            app.handle_pointer_down(start, screen_size, 1.0, false, device, queue);
+            app.handle_pointer_move(end, screen_size, 1.0);
+            app.handle_pointer_up(queue, device);
+
+            let pixels = app
+                .canvas
+                .read_texture_pixels(
+                    device,
+                    queue,
+                    &app.canvas.layers[app.canvas.active_layer].texture,
+                )
+                .expect("lecture du calque des formes");
+            let (left, top, right, bottom) = if centered_square {
+                (16, 10, 40, 34)
+            } else {
+                (28, 22, 40, 27)
+            };
+            for y in 0..size {
+                for x in 0..size {
+                    // Ramène les centres des pixels des quatre quarts vers l'original.
+                    let expected = [
+                        (x, y),
+                        (y, size - 1 - x),
+                        (size - 1 - x, size - 1 - y),
+                        (size - 1 - y, x),
+                    ]
+                    .into_iter()
+                    .any(|(u, v)| {
+                        let inside = (left..right).contains(&u) && (top..bottom).contains(&v);
+                        let interior = (left + 2..right - 2).contains(&u)
+                            && (top + 2..bottom - 2).contains(&v);
+                        inside && (filled || !interior)
+                    });
+                    let alpha = pixels[((y * size + x) * 4 + 3) as usize];
+                    assert_eq!(
+                        alpha,
+                        if expected { 255 } else { 0 },
+                        "pixel ({x}, {y}), plein={filled}, Maj+Alt={centered_square}",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "GPU headless requis"]
 fn multi_layer_edits_are_grouped_in_one_undo_entry() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
     app.canvas.add_layer(device, queue, "A".to_string());
     app.canvas.add_layer(device, queue, "B".to_string());
     app.canvas.select_layer_only(1);
@@ -294,11 +363,10 @@ fn multi_layer_edits_are_grouped_in_one_undo_entry() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn layer_selection_changes_are_undoable() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
     app.canvas.add_layer(device, queue, "A".to_string());
     app.canvas.add_layer(device, queue, "B".to_string());
 

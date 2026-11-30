@@ -10,7 +10,7 @@ use logiciel_dessin::{
 
 mod common;
 
-use app::{ActiveTool, DrawingApp};
+use app::ActiveTool;
 use canvas::Canvas;
 use color::*;
 
@@ -407,16 +407,9 @@ fn test_sample_pixel_adversarial_boundaries() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_canvas_sample_patch_gpu_headless() {
-    let (device, queue) = match common::get_headless_gpu() {
-        Some((d, q)) => (d, q),
-        None => {
-            eprintln!(
-                "Avertissement: Pas de GPU headless disponible pour test_canvas_sample_patch_gpu_headless, test ignoré."
-            );
-            return;
-        }
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let canvas = Canvas::new(device, queue, 64, 64);
 
@@ -467,13 +460,11 @@ fn test_canvas_sample_patch_gpu_headless() {
 // =========================================================================
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_tab_fullscreen_toggle_state() {
-    let (device, queue) = match common::get_headless_gpu() {
-        Some((d, q)) => (d, q),
-        None => return,
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let mut app = DrawingApp::new(device, queue, 200, 200);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 200, 200);
 
     // Default: ui_visible is true, is_fullscreen is false
     assert!(app.ui_visible);
@@ -497,13 +488,11 @@ fn test_tab_fullscreen_toggle_state() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_alt_pipette_state_workflow() {
-    let (device, queue) = match common::get_headless_gpu() {
-        Some((d, q)) => (d, q),
-        None => return,
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let mut app = DrawingApp::new(device, queue, 100, 100);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 100, 100);
     app.brush_settings.color = [0.1, 0.2, 0.3, 1.0];
     assert!(!app.is_alt_pressed);
 
@@ -538,13 +527,11 @@ fn test_alt_pipette_state_workflow() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_color_wheel_preview_does_not_touch_recent_colors() {
-    let (device, queue) = match common::get_headless_gpu() {
-        Some((d, q)) => (d, q),
-        None => return,
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
     let before = app.dynamic_palette.colors.clone();
 
     // Parcours de la roue : la couleur courante suit le curseur, le nuancier

@@ -3,7 +3,7 @@
 //! converti en dabs afin de réutiliser intégralement le pipeline de blit,
 //! les modes de fusion, les masques de calque et l'écrêtage existants.
 
-use crate::brush::{BrushType, DabInstance, SymmetryMode, rotate_2d, transform_point};
+use super::brush::{BrushType, DabInstance, SymmetryMode, rotate_2d, transform_point};
 
 /// Types de formes dessinables par clic-glisser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -24,24 +24,22 @@ fn click_bucket(
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn bucket_default_sample_all_layers_does_not_crash() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 256;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     assert!(app.flood_fill_settings.sample_all_layers);
     click_bucket(&mut app, 128.0, 128.0, size, device, queue);
     assert!(app.canvas.needs_composite);
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn bucket_after_stroke_with_composite_sample_does_not_crash() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 256;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     app.canvas
         .apply_rect_selection(queue, [32.0, 32.0, 96.0, 96.0], SelectionMode::Replace);
     click_bucket(&mut app, 64.0, 64.0, size, device, queue);
@@ -49,12 +47,11 @@ fn bucket_after_stroke_with_composite_sample_does_not_crash() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn bucket_corners_with_expansion_and_feather_do_not_crash() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 128;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     app.flood_fill_settings.expansion = 5;
     app.flood_fill_settings.feather = 0.5;
     app.flood_fill_settings.tolerance = 1.0;
@@ -70,24 +67,22 @@ fn bucket_corners_with_expansion_and_feather_do_not_crash() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn bucket_with_mask_editing_does_not_crash() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 128;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     assert!(app.canvas.set_mask_editing(device, queue, 1, true));
     click_bucket(&mut app, 64.0, 64.0, size, device, queue);
     assert!(app.canvas.is_mask_editing());
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn bucket_sample_layer_only_does_not_crash() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 128;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     app.flood_fill_settings = FloodFillSettings {
         sample_all_layers: false,
         ..Default::default()
@@ -98,24 +93,22 @@ fn bucket_sample_layer_only_does_not_crash() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn bucket_then_undo_redo_does_not_crash() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 128;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     click_bucket(&mut app, 64.0, 64.0, size, device, queue);
     assert!(app.canvas.undo(device, queue));
     assert!(app.canvas.redo(device, queue));
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn bucket_then_history_jump_does_not_crash() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 128;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     click_bucket(&mut app, 32.0, 32.0, size, device, queue);
     click_bucket(&mut app, 96.0, 96.0, size, device, queue);
     assert!(app.canvas.jump_to_history_state(device, queue, 0));
@@ -123,12 +116,11 @@ fn bucket_then_history_jump_does_not_crash() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn bucket_then_autosave_ticks_do_not_crash() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 128;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     click_bucket(&mut app, 64.0, 64.0, size, device, queue);
     for _ in 0..12 {
         app.tick_autosave(device, queue);
@@ -183,12 +175,11 @@ fn non_finite_settings_are_rejected() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn opacity_is_applied_once() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let size = 64;
-    let mut app = DrawingApp::new(device, queue, size, size);
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, size, size);
     app.flood_fill_settings.opacity = 0.5;
     click_bucket(&mut app, 32.0, 32.0, size, device, queue);
     let pixels = app

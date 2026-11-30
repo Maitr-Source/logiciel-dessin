@@ -5,7 +5,7 @@
 //! - Dilatation morphologique (Expansion) pour éliminer les halos blancs sous l'encrage
 //! - Prise en charge des masques de sélection active
 
-use crate::canvas::DirtyRect;
+use super::geometry::DirtyRect;
 
 /// Paramètres de configuration de l'outil Pot de peinture
 #[derive(Debug, Clone, Copy, PartialEq)]

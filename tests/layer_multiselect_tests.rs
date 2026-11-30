@@ -17,10 +17,9 @@ fn layer_ids(canvas: &Canvas, indices: &[usize]) -> Vec<usize> {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn select_layer_only_and_toggle_layer_selection() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let lower = canvas.add_layer(device, queue, "Bas".to_string());
     let upper = canvas.add_layer(device, queue, "Haut".to_string());
@@ -63,10 +62,9 @@ fn select_layer_only_and_toggle_layer_selection() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn reconcile_layer_selection_drops_ghost_ids_and_keeps_active() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let lower = canvas.add_layer(device, queue, "Bas".to_string());
     let upper = canvas.add_layer(device, queue, "Haut".to_string());
@@ -106,10 +104,9 @@ fn reconcile_layer_selection_drops_ghost_ids_and_keeps_active() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn layer_selection_change_is_one_undo_step() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let lower = canvas.add_layer(device, queue, "Bas".to_string());
     let upper = canvas.add_layer(device, queue, "Haut".to_string());
@@ -144,10 +141,9 @@ fn layer_selection_change_is_one_undo_step() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn batch_of_visibility_changes_is_one_undo_step() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let lower = canvas.add_layer(device, queue, "Bas".to_string());
     let upper = canvas.add_layer(device, queue, "Haut".to_string());
@@ -196,10 +192,9 @@ fn batch_of_visibility_changes_is_one_undo_step() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn composition_generation_tracks_structural_mutations() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let lower = canvas.add_layer(device, queue, "Bas".to_string());
     let upper = canvas.add_layer(device, queue, "Haut".to_string());

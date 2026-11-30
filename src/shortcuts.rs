@@ -3,7 +3,7 @@
 //! `main.rs` et ne sont pas représentés ici.
 
 use egui::Modifiers;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Actions assignables depuis la table de raccourcis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -593,6 +593,10 @@ impl ShortcutTable {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
+        Self::load_from_path(&path)
+    }
+
+    pub(crate) fn load_from_path(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -602,11 +606,15 @@ impl ShortcutTable {
     pub fn save(&self) -> Result<(), String> {
         let path =
             Self::config_path().ok_or_else(|| "répertoire utilisateur introuvable".to_string())?;
+        self.save_to_path(&path)
+    }
+
+    pub(crate) fn save_to_path(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("impossible de créer {:?} : {e}", parent))?;
         }
-        std::fs::write(&path, self.serialize())
+        std::fs::write(path, self.serialize())
             .map_err(|e| format!("impossible d'écrire {:?} : {e}", path))
     }
 }
