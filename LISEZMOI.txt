@@ -2,161 +2,65 @@
 ATELIER DESSIN RUST - GUIDE RAPIDE
 ========================================================================
 
-Application de dessin en Rust, interface egui 0.37 et rendu GPU wgpu 30.
-Le binaire release cible Windows sans console ; la bibliotheque
-logiciel_dessin (src/lib.rs) peut etre compillee ailleurs.
+Application de dessin matriciel à calques pour Windows x64. Ce fichier
+accompagne le binaire logiciel-dessin.exe. La version et le commit du
+binaire figurent dans build-info.txt et sur la ligne de démarrage du
+journal. Le détail des fonctions, des raccourcis et de la compilation est
+dans README.md ; les changements par version sont dans CHANGELOG.md.
 
-FONCTIONNALITES
-  - Rendu GPU : presentation Mailbox quand le pilote la prend en charge
-    (une seule image en attente, sans dechirure), repli sur AutoVsync.
-  - Fusion : 13 modes separables (12 modes W3C + Addition historique),
-    reference CPU src/blend.rs alignee sur le shader layer_blit.wgsl.
-  - Ecritage par l'alpha du calque inferieur direct, avec compensation des
-    bords 1-(1-c)^2 contre la frange sombre ; masques 8 bits edites au
-    pinceau/gomme, cumul opacite x masque x ecritage, undo dedie.
-  - Interface : barre de menu a categories non defilantes (Fichier, Edition,
-    Affichage) pour les actions projet et les utilitaires ; dock lateral en
-    grille 1 colonne x n lignes reserve aux outils de dessin et a la symetrie,
-    boutons icone uniquement (atlas proceduraire 8x6, aucun emoji), infobulle
-    et etat actif colore.
-  - Panneaux : Couleur, Reglages, Calques et Pinceau sont quatre fenetres
-    ancrables a gauche, a droite, en bas ou flottantes. Deplacement par la
-    barre de titre uniquement, depot dans une bande pour changer de zone,
-    redimensionnement par separateur ou par la poignee en bas a droite de la
-    fenetre flottante. Le contenu n'est pas une zone de drag : boutons et
-    curseurs repondent normalement. La disposition est sauvegardee au format
-    version=2 dans %APPDATA%\logiciel-dessin\layout.txt
-    ($HOME/.config/logiciel-dessin/layout.txt ailleurs) ; les fichiers
-    version=1 restent lisibles et un fichier absent ou invalide redonne le
-    defaut.
-    La fenetre "Reglages du pinceau" reste toujours accessible via le panneau
-    Pinceau, quel que soit l'outil actif. Le volet Taille/Type du clic droit
-    reste disponible en plus : il s'ancre au point du clic et se ferme au choix
-    d'un preset, avec Echap ou par un clic a l'exterieur (sans tracer).
-    Le logo procedural est le meme dans l'app, la barre de titre et la barre
-    des taches Windows (ICON_SMALL et ICON_BIG).
-    HUD : outil, coordonnees ou dimensions, zoom, pression si fournie,
-    calque en edition de masque, statut, et metriques (frame mediane, p95,
-    p95 par phase dabs/autosave/composite/ui/rendu/present/poll, dabs/frame,
-    profondeurs undo/redo). F3 bascule le HUD.
-  - Symetrie de tracé : Aucune, Horizontal, Vertical, Quadruple,
-    Radial 2/4/8, en liste deroulante ou parcourues avec S ; s'applique au
-    pinceau, a la gomme, aux masques et aux formes.
-  - Formes ligne/rectangle/ellipse en clic-glisser : contour 0,5 a 64 px
-    ou remplissage, masque 8 bits antialiased 4x4 converti en dabs ;
-    cotes continus meme pour les grandes figures.
-    Maj : carre/cercle, Alt : tracé centre sur le depart, Maj+Alt : les deux.
-    Ligne : clics successifs pour une polyligne, double-clic ou Entree pour
-    valider, Echap pour annuler ; extremites Plat/Rond/Carre et jonctions
-    Onglet/Rond/Biseau (defaut Rond/Rond, rendu du segment unique inchange).
-  - Couleur : roue HUE visible pour tous les outils, saisie HEX/RGB/HSV
-    validee et nuancier dynamique 16 couleurs. Une couleur n'y entre que
-    si elle est reellement utilisee : naviguer dans la roue ne la pollue pas.
-  - Raccourcis : 36 actions dans un fichier texte et modale de
-    reassignment (Ctrl+K), conflits detectes. Tab et Alt sont reserves.
-  - Calques : panneau droit compact avec vignettes en cache asynchrone,
-    badges A/C/M, reglages du calque actif et zones de defilement separees
-    pour la liste et l'historique. Double-clic sur le nom pour renommer (undo).
-    Fusion vers le calque inferieur : le rendu reste identique au composite,
-    meme a opacite < 100 %, et le resultat est normalise (100 %, mode Normal).
-    Aplatissement : une seule entree d'historique, un seul Ctrl+Z restaure
-    toute la pile de calques. Alt+clic gauche sur une ligne bascule l'ecretrate
-    du calque vise, sans loupe ni changement de selection.
-    Selection multiple : Maj+clic ajoute ou retire un calque de la selection,
-    un clic simple n'en garde qu'un. Le calque actif reste unique pour peindre.
-    Visibilite, opacite, ecritage, verrouillage alpha, mode de fusion, ordre et
-    suppression s'appliquent a la selection en une seule entree d'historique
-    (Batch) ; le changement de selection est annulable (SelectionChanged).
-    Redimensionnement du canevas annulable qui garde l'historique precedent,
-    verrouillage alpha par calque.
-    Presse-papiers interne : Ctrl+C/X/V copie/coupe/coller la selection dans
-    un nouveau calque annulable.
-  - Vue et guides : "Ajuster a la fenetre" (menu Affichage) cadre la toile ;
-    aimantation grille avec pas reglable ; guides des axes de symetrie.
-  - Projet .agd v2 (signature AGD1), compatible v1, compression zlib ;
-    masques 8 bits et ecritage en v2. 15 projets recents maximum,
-    ouverture par glisser-deposer, export PNG au chemin choisi.
-  - Historique annuler/retablir : tracés, masques, calques, fusion, aplatissement, renommage,
-    verrouillage alpha, copier/coller et redimensionnement ; 100 actions maximum,
-    budget estime 512 Mio.
-    Panneau "Historique" : 100 derniers etats dans une zone defilante qui
-    occupe la hauteur disponible, avec icone et libelle, clic pour sauter a
-    un etat. Autosave toutes les 2 s dans un .autosave.agd
-    adjacent au projet, une couche par frame, ecriture atomique, recuperation
-    proposee au demarrage si l'autosave est plus recent que le projet.
+PRÉREQUIS ET DÉMARRAGE
+  - Windows x64 et un adaptateur graphique compatible avec wgpu
+    (par exemple Vulkan ou DirectX 12).
+  - Lancer logiciel-dessin.exe. Aucune installation n'est nécessaire.
+  - Vérifier l'empreinte du binaire avec SHA256SUMS.txt :
+      Get-FileHash -Algorithm SHA256 .\logiciel-dessin.exe
 
-CORRECTIONS RECENTES
-  - Formes : ligne, rectangle, ellipse et polyligne suivent les sept modes de
-    symetrie avec la meme transformation des points que les dabs ; les modes
-    radiaux tournent reellement la geometrie, sans barres parasites. La
-    rasterisation sans symetrie reste identique au pixel pres.
-  - Cache de composition : les bind groups sont reconstruits des que la
-    structure des calques change (composition_generation), apres deplacement,
-    fusion, aplatissement ou redimensionnement.
+FICHIERS ET DONNÉES
+  - Projets : format .agd (v2, lit aussi la v1). Export du composite en PNG.
+  - Profil : %APPDATA%\logiciel-dessin
+      layout.txt      disposition des panneaux (version=2, lit la v1)
+      shortcuts.txt   raccourcis, format Action=Combinaison (Save=Ctrl+S)
+      recents.txt     15 projets récents au maximum
+      .agd-drafts\    sauvegardes de secours des dessins sans nom
+  - Sauvegarde de secours d'un projet nommé : dossier
+    .agd-autosaves\<nom du projet>\recovery.agd à côté du projet.
+    Un document modifié est sauvegardé après deux secondes sans action.
+    Au démarrage, l'application propose la sauvegarde valide la plus
+    récente. Un ancien fichier .autosave.agd s'ouvre comme brouillon.
+  - Journal : atelier-dessin.log à côté de l'exécutable. Si ce dossier est
+    en lecture seule, le journal est écrit dans le profil. Il consigne le
+    démarrage, l'arrêt, les erreurs de fichiers, la perte du GPU et les
+    paniques.
 
-RACCOURCIS PRINCIPAUX (identiques a ceux du README.md)
-  B pinceau, E gomme, F remplissage, I pipette, H deplacement,
-  M rectangle, L lasso, T transformation, U ligne, R rectangle, O ellipse.
-  S : symetrie suivante. F3 : afficher/masquer le HUD. Ctrl+K : raccourcis.
-  Alt maintenu sur le canevas : loupe pipette (sauf outils forme : tracé
-    depuis le centre). Hors canevas, Alt ne declenche pas la loupe ;
-    Alt+clic sur un calque bascule son ecretrate.
-  Maj+clic sur un calque : ajoute ou retire le calque de la selection multiple.
-  Clic droit sur le canevas : ouvre le volet Taille/Type au point du clic, en
-    plus de la fenetre "Reglages du pinceau" ; un second clic droit le referme,
-    Echap aussi, ou un clic a l'exterieur.
-  Tab : plein ecran, consomme avant egui sans selectionner un outil du dock.
+RACCOURCIS PRINCIPAUX (table complète dans README.md, Ctrl+K pour modifier)
+  B pinceau, E gomme, F remplissage, I pipette, H déplacement de la vue.
+  M / L : sélection rectangle / lasso. T : transformation.
+  U / R / O : ligne / rectangle / ellipse. Maj : carré ou cercle,
+    Alt : tracé depuis le centre. S : mode de symétrie suivant.
   Ctrl+N / Ctrl+O / Ctrl+S : nouveau / ouvrir / enregistrer un .agd.
-  Ctrl+Shift+S : exporter un PNG au chemin choisi.
-  Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z : annuler / retablir.
-  Ctrl+A / Ctrl+D / Ctrl+I : tout selectionner / deselelectionner / inverser.
-  Ctrl+C / Ctrl+X / Ctrl+V : copier / couper / coller la selection.
-  Ctrl+R / Ctrl+G : regles / grille de pixels.
-  Ctrl+Num0 / Ctrl+Num1 : vue recentree a 65 % / zoom 100 % (pave numerique).
-  Menu Affichage > Ajuster a la fenetre : cadrer toute la toile.
-  Suppr : effacer les pixels de la selection.
-  Entree / Echap : valider / annuler la transformation ou la polyligne
-                    (Echap deselecte aussi).
-  [ / ] : diametre du pinceau x0,8 / x1,25 (1 a 150).
-  Molette : zoom autour du curseur. Ctrl+molette : deplacement de la vue.
-  Clic molette : deplacement de la vue.
-  Les raccourcis sont ignores pendant la saisie de texte et les modales.
+  Ctrl+Shift+S : exporter un PNG.
+  Ctrl+Z / Ctrl+Y : annuler / rétablir.
+  Ctrl+C / Ctrl+X / Ctrl+V : copier / couper / coller la sélection.
+  [ / ] : diamètre du pinceau. Clic droit sur la toile : taille et type.
+  Molette : zoom. Ctrl+molette ou clic molette : déplacement de la vue.
+  Tab : masquer ou réafficher l'interface. F3 : afficher ou masquer le HUD.
 
-FICHIER DE RACCOURCIS
-  Windows   : %APPDATA%\logiciel-dessin\shortcuts.txt
-  Ailleurs  : $HOME/.logiciel-dessin/shortcuts.txt
-  Format    : Action=Combinaison, par exemple Save=Ctrl+S.
+PANNEAUX
+  Couleur, Réglages, Calques et Pinceau se déplacent par leur barre de
+  titre vers la gauche, la droite, le bas ou le centre (flottant). Les
+  séparateurs et la poignée en bas à droite d'un panneau flottant changent
+  leur taille. Le menu Affichage rouvre un panneau fermé et réinitialise
+  la disposition.
 
-BUILD ET VERIFICATIONS (hors ligne si vendor/ et .cargo/ sont presents)
-  cargo fmt --check
-  cargo clippy -j 1 --all-targets -- -D warnings
-  cargo test -j 1
-  cargo build --release -j 1
-  cargo run --release -j 1
-  cargo run --release --example benchmark -j 1 -- --scenario flood --size 512 --iterations 3 --out bench.csv
-
-BENCHMARK (examples/benchmark.rs)
-  cargo run --release --example benchmark -j 1 -- --scenario <frame|flood|stroke|blend|composite|composite74|selection|loupe|agd|shape100|shape1000|invalid> --size <N> --iterations <N> --out <CSV>
-  3 echauffements puis mediane, p95 et p99 en ms. Ligne SKIP sans adaptateur
-  wgpu headless. Options : --variant, --symmetry, --expansion, --tolerance,
-  --selection, --layers, --hovers.
-
-LIMITES A CONNAITRE
-  - Canevas de 64 a 8192 pixels par cote, non tuile (une texture par calque).
-  - Pas d'import ni d'export OpenRaster (.ora) : .agd et PNG seulement.
-  - Historique annulable : 100 actions maximum et budget memoire estime 512 Mio.
-  - Sources et docs : ASCII et accents francais uniquement ; le test
-    tests/text_sanity_tests.rs interdit tout autre symbole ou emoji.
-  - winit 0.30 n'expose pas la pression ni l'inclinaison du stylet sous Windows :
-    souris/stylet utilisent une pression de 1.0 et aucune inclinaison.
-  - Build release sans console : erreurs et paniques horodatees dans
-    atelier-dessin.log a cote de l'executable (silencieux si le fichier ne
-    peut pas etre ouvert).
-  - Le navigateur de fichiers est integre a egui (pas de rfd) et limite
-    l'affichage a 400 entrees par repertoire ; les projets recents ne
-    stockent pas d'apercu image.
+LIMITES CONNUES
+  - Toile de 64 à 8192 pixels par côté, non tuilée.
+  - Historique : 100 actions par pile et budget estimé de 512 Mio.
+  - Pas de pression ni d'inclinaison du stylet sous Windows : la souris et
+    le stylet utilisent une pression de 1.0.
+  - Fusion vers le bas : refusée avec un message quand un seul calque
+    Normal ne peut pas reproduire le rendu (voir README.md).
+  - Pas d'import ni d'export OpenRaster (.ora).
 
 LICENCE
-  MIT uniquement, Copyright (c) 2026 logiciel-dessin contributors.
-  Voir LICENSE et README.md pour le detail.
+  MIT, Copyright (c) 2026 logiciel-dessin contributors. Voir LICENSE.
 ========================================================================

@@ -1,18 +1,48 @@
 # Changelog
 
-## 2026-11-30
+Les changements visibles pour l'utilisateur sont regroupés par version. Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et la version applicative celle de `Cargo.toml`. Les formats AGD et `layout.txt` ont leur propre numérotation. Les règles de version et la procédure de livraison sont décrites dans [docs/livraison.md](docs/livraison.md).
+
+## [Non publié]
+
+Version de travail `2.1.0-dev`, après la fusion `56262ae` du 30 novembre 2026. Le détail des vérifications est dans [docs/validation.md](docs/validation.md).
 
 ### Ajouté
 
-- `src/dock.rs` : rendu des panneaux ancrables sans `egui::Window`. Une seule session de glisser (`DockRenderer`), des événements explicites (`Dropped`, `FloatingResized`, `OpenChanged`) et une barre de titre maison remplacent la resynchronisation avec l'état interne d'egui. Le rectangle fourni par `DockLayout` est la seule source de vérité, y compris pendant le glisser.
-- Persistance : `layout.txt` est écrit en `version=2` ; les fichiers `version=1` restent lus sans conversion.
+- Sauvegardes de secours distinctes par projet, dans `.agd-autosaves/<nom du projet>/recovery.agd` à côté du projet, et par brouillon dans `.agd-drafts` du profil. Un ancien `.autosave.agd` partagé se récupère comme brouillon.
+- La fusion vers le bas accepte les masques et l'écrêtage au sein de la paire et refuse, avec un message, les cas qu'un seul calque Normal ne peut pas représenter. Voir la [règle de fusion](docs/validation.md#historique-et-fusion).
+- Le journal indique la version et le commit compilés à chaque démarrage. Si le dossier de l'exécutable est en lecture seule, il est écrit dans `%APPDATA%\logiciel-dessin`.
+- La CI Windows publie le binaire release avec son empreinte SHA-256 et un fichier `build-info.txt` qui le relie à son commit.
+
+### Modifié
+
+- La compression et l'écriture de l'autosauvegarde se font hors du fil de la fenêtre. Au repos, l'application attend l'échéance de deux secondes sans redessiner en continu.
+- L'écriture des projets et de `layout.txt` remplace la cible en une seule opération après synchronisation du fichier temporaire. Un échec laisse la version précédente en place.
+- Rust 1.95.0 est fixé par `rust-toolchain.toml` et les commandes de référence utilisent `--locked`. Les scénarios GPU sont exécutés séparément et échouent si aucun adaptateur ne démarre.
+- Le code est réparti entre `src/desktop`, `src/application`, `src/ui`, `src/engine`, `src/drawing` et `src/storage`. Les chemins de la bibliothèque utilisés par les tests restent disponibles.
 
 ### Corrigé
 
-- Fenêtres ancrables : suppression des contournements liés à `WindowDrag::Anywhere`, à `current_pos`, à `fixed_size` ignoré par egui 0.37 et au retard d'une image. Le décalage de prise vient maintenant de l'image du bouton enfoncé, les panneaux ancrés remplissent exactement leur zone et l'aperçu de dépôt utilise les rectangles de l'image courante. Le corps d'un panneau n'est plus une zone de déplacement : les widgets du contenu restent cliquables. Les fenêtres flottantes se redimensionnent par une poignée en bas à droite.
-- Tests : les trois tests de fenêtre déplacés dans `src/dock.rs` couvrent l'événement de dépôt unique, le suivi sans accélération d'une fenêtre flottante et l'absence d'interception des clics du contenu. Les tests de bout en bout de `tests/ui_integration_tests.rs` et les tests de modèle restent verts.
+- Nouveau projet réinitialise le chemin et l'état enregistré. Enregistrer sous ne change le chemin qu'après une écriture réussie.
+- Une récupération impossible affiche son erreur et conserve le document ouvert. La sauvegarde de secours n'est plus ajoutée aux projets récents.
+- Les modifications sont détectées par une révision du document, même lorsque l'historique a atteint sa limite. Le retour à l'état enregistré par annulation est reconnu.
+- Fusionner et aplatir abandonnent la branche de rétablissement. Le budget d'historique compte l'action entrante et toutes les textures conservées.
+- Les tests n'écrivent plus dans le profil habituel.
+- Un glisser rapide des titres de panneaux et des séparateurs est pris en compte. Les clics sur la toile lui parviennent quand les panneaux sont affichés.
+- Les rectangles tracés en symétrie radiale apparaissaient sous forme de traits.
 
-## 2026-11-27
+#### Ajouté (refonte du rendu des panneaux, commit `9143cd6`)
+
+- Rendu des panneaux ancrables sans `egui::Window`. Une seule session de glisser (`DockRenderer`), des événements explicites (`Dropped`, `FloatingResized`, `OpenChanged`) et une barre de titre maison remplacent la resynchronisation avec l'état interne d'egui. Le rectangle fourni par `DockLayout` est la seule source de vérité, y compris pendant le glisser.
+- Persistance : `layout.txt` est écrit en `version=2` ; les fichiers `version=1` restent lus sans conversion.
+
+#### Corrigé (refonte du rendu des panneaux, commit `9143cd6`)
+
+- Fenêtres ancrables : suppression des contournements liés à `WindowDrag::Anywhere`, à `current_pos`, à `fixed_size` ignoré par egui 0.37 et au retard d'une image. Le décalage de prise vient maintenant de l'image du bouton enfoncé, les panneaux ancrés remplissent exactement leur zone et l'aperçu de dépôt utilise les rectangles de l'image courante. Le corps d'un panneau n'est plus une zone de déplacement : les widgets du contenu restent cliquables. Les fenêtres flottantes se redimensionnent par une poignée en bas à droite.
+- Tests : les trois tests de fenêtre du rendu des panneaux couvrent l'événement de dépôt unique, le suivi sans accélération d'une fenêtre flottante et l'absence d'interception des clics du contenu. Les tests de bout en bout de `tests/ui_integration_tests.rs` et les tests de modèle restent verts.
+
+## [2.0.2] - 2026-11-27
+
+Commit `655ece4` ("v2.0.2 refonte du systeme de fenetre"), fusionné par `5c2c481`. Aucun tag ni binaire publié n'est associé.
 
 ### Ajouté
 
@@ -30,7 +60,9 @@
 - Tests : `src/app.rs` ajoute trois tests de fenetre (signalement du drag, suivi sans acceleration d'une fenetre flottante, clic d'un bouton du contenu) et `tests/ui_integration_tests.rs` ajoute deux tests de bout en bout (depot d'un panneau de gauche vers la droite via `render_ui`, redimensionnement d'une zone par sa poignee).
 - Documentation : `README.md`, `LISEZMOI.txt` et `CHANGELOG.md` decrivent les panneaux ancrables, la persistance de `layout.txt`, la fenetre de reglages du pinceau, la selection multiple et les corrections ci-dessus.
 
-## 2026-11-26
+## [2.0.1] - 2026-11-26
+
+Commit `816ac72` ("v2.0.1"). Cette section regroupe aussi les changements du commit `c346325` ("V2") du même jour, que le journal d'origine ne distinguait pas. Aucun tag ni binaire publié n'est associé.
 
 ### Corrigé
 
@@ -71,7 +103,9 @@
 - Composition ping-pong : la cible initiale est choisie selon la parité du nombre de calques visibles pour éviter une copie finale systématique ; la copie de garde n'est conservée que comme filet de sécurité. Mesure `composite74` à 512 px, 20 itérations : médiane 5,22 ms / p95 6,13 ms contre 5,48 ms / 6,28 ms avec la copie finale, soit environ 5 % de gain.
 - L'historique d'un redimensionnement n'est plus vidé : les actions avant et après l'opération restent accessibles dans l'ordre chronologique, et l'undo/redo restaure la sélection CPU et ses textures GPU.
 
-## 2026-11-25
+## Historique sans version - 2026-11-25
+
+Commit `c324d20` ("Corrections B0-B7"). La publication initiale `03dd671` du 24 novembre 2026 n'a pas de notes.
 
 ### Corrigé
 
@@ -94,13 +128,3 @@
 - Navigation : `Ctrl` + molette déplace la vue sans modifier le zoom, en complément de la molette et du clic molette.
 - Symétrie : les sept modes sont sélectionnables depuis une liste déroulante commune à tous les outils ; la touche `S` continue de faire défiler les modes.
 - Couleur : la roue HUE/HSV et le nuancier restent visibles pour tous les outils ; saisie validée HEX (`#RGB`/`#RRGGBB`), RGB (0..255 ou %) et HSV (0..1 ou %), avec messages d'erreur.
-
-### Documentation finale (par phase)
-
-- **Phase interface** : dock latéral en grille 1 colonne x n lignes (boutons icône uniquement, atlas procédural 8 x 6, infobulles, état actif) et HUD avec métriques de performance, bascule `F3`.
-- **Phase composition** : 13 modes de fusion exposés (12 opérations W3C + `Addition` historique), format `.agd` v2 rétrocompatible v1 (signature `AGD1`) et écrêtage par l'alpha du calque inférieur direct.
-- **Phase calques** : masques 8 bits éditables au pinceau/gomme, cumul avec l'écrêtage et historique d'annulation dédié.
-- **Phase 3 (dessin)** : symétrie `None`/`Horizontal`/`Vertical`/`Quad`/`Radial2`/`Radial4`/`Radial8` via `S`, formes ligne/rectangle/ellipse avec contour ou remplissage, et raccourcis personnalisables (`shortcuts.txt`, modale `Ctrl + K`).
-- **Phase 4 (persistance)** : autosave étalé `.autosave.agd` avec récupération au démarrage, panneau d'historique des 25 états avec saut d'état et libellés d'actions ; correction de l'élagage de la pile d'annulation.
-- **Phase 0 (outillage)** : benchmark `examples/benchmark.rs` (`cargo run --release --example benchmark -j 1 -- --scenario ... --size ... --iterations ... --out ...`), 3 échauffements, médiane/p95/p99 et scénarios `flood`, `stroke`, `blend`, `composite`, `selection`, `loupe`, `agd`, `shape100`, `shape1000`, `invalid`.
-- **Documentation et limites** : `README.md` et `LISEZMOI.txt` alignés sur ces fonctionnalités et sur les mêmes raccourcis, licence MIT seule, build hors ligne via `vendor/` et `-j 1`, absence de canevas tuilé et d'import/export OpenRaster.

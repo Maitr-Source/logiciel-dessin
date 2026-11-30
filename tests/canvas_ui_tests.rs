@@ -18,13 +18,9 @@ use canvas::Canvas;
 use viewport::SelectionOverlayRenderer;
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_canvas_to_egui_point_projection_identity() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!(
-            "[SKIP] test_canvas_to_egui_point_projection_identity: No headless WGPU context."
-        );
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let canvas = Canvas::new(device, queue, 1920, 1080);
     assert_eq!(canvas.width, 1920);
@@ -234,11 +230,9 @@ fn test_canvas_size_dialog_open_modes() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_gpu_canvas_reallocate_and_resize() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] test_gpu_canvas_reallocate_and_resize: No headless WGPU context.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 100, 100);
     assert_eq!(canvas.width, 100);
@@ -283,13 +277,9 @@ fn test_gpu_canvas_reallocate_and_resize() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_transform_session_invalidation_on_resize_and_reallocate() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!(
-            "[SKIP] test_transform_session_invalidation_on_resize_and_reallocate: No headless WGPU context."
-        );
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 200, 200);
 
@@ -344,11 +334,9 @@ fn test_transform_session_invalidation_on_resize_and_reallocate() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_selection_overlay_gpu_render() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] test_selection_overlay_gpu_render: No headless WGPU context.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let target_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Test Target Texture"),
@@ -424,11 +412,9 @@ fn test_selection_overlay_gpu_render() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_draw_and_delete_with_active_selection() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] test_draw_and_delete_with_active_selection: No headless WGPU context.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 200, 200);
 
@@ -478,6 +464,7 @@ fn test_draw_and_delete_with_active_selection() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_app_logo_generation_and_view_toggles() {
     // 1. Validation de la génération du logo
     let logo_64 = logo::generate_app_logo(64);
@@ -494,12 +481,9 @@ fn test_app_logo_generation_and_view_toggles() {
     );
 
     // 2. Vérification des états par défaut des options d'affichage
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] test_app_logo_generation_and_view_toggles: No headless WGPU context.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let app = app::DrawingApp::new(device, queue, 100, 100);
+    let (_profile, app) = common::app_with_temp_profile(device, queue, 100, 100);
     assert!(
         app.show_rulers,
         "Les règles doivent être activées par défaut"
@@ -532,11 +516,10 @@ fn test_multi_res_ico_generation() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_ctrl_wheel_pan_moves_view_without_changing_zoom() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = app::DrawingApp::new(device, queue, 128, 128);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 128, 128);
     let zoom = app.zoom;
     app.handle_pan(1.0, -2.0);
     assert_eq!(app.pan, [-32.0, 64.0]);

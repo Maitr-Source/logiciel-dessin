@@ -1,6 +1,6 @@
 [package]
 name = "logiciel-dessin"
-version = "0.1.0"
+version = "2.1.0-dev"
 edition = "2024"
 license = "MIT"
 description = "Atelier de dessin numérique en Rust avec interface egui et rendu GPU wgpu"

@@ -5,10 +5,9 @@ mod common;
 use logiciel_dessin::canvas::{Canvas, UndoAction};
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn copy_then_paste_creates_an_undoable_layer() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 32, 32);
     canvas.select_all(queue);
 
@@ -33,10 +32,9 @@ fn copy_then_paste_creates_an_undoable_layer() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn canvas_resize_is_undoable_and_redoable() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 64, 48);
     let added = canvas.add_layer(device, queue, "Avant redimensionnement".to_string());
     canvas.push_undo_action(UndoAction::LayerAdded { layer_idx: added });

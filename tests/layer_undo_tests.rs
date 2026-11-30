@@ -3,6 +3,8 @@
 
 #![allow(dead_code, unused_imports)]
 
+mod common;
+
 use logiciel_dessin::{blend, brush, canvas, layer, project, selection, transform};
 
 use brush::DabInstance;
@@ -1053,44 +1055,22 @@ fn test_undo_redo_layer_blend_mode_symmetry() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_gpu_canvas_undo_redo_if_supported() {
-    // Si un Device WGPU est disponible (ex: fallback software Vulkan/DX12),
-    // vérifier le pipeline réel de Canvas::undo et Canvas::redo
-    let (device, queue) = match pollster::block_on(async {
-        let instance = wgpu::Instance::default();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .ok()
-    }) {
-        Some(pair) => pair,
-        None => {
-            eprintln!("Aucun adaptateur WGPU disponible en environnement CI, test GPU passé");
-            return;
-        }
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let mut canvas = canvas::Canvas::new(&device, &queue, 200, 200);
+    let mut canvas = canvas::Canvas::new(device, queue, 200, 200);
     assert_eq!(canvas.layers.len(), 2);
 
     // 1. Action LayerAdded
-    let new_idx = canvas.add_layer(&device, &queue, "Calque Test".to_string());
+    let new_idx = canvas.add_layer(device, queue, "Calque Test".to_string());
     canvas.push_undo_action(canvas::UndoAction::LayerAdded { layer_idx: new_idx });
     assert_eq!(canvas.layers.len(), 3);
     assert_eq!(canvas.undo_stack.len(), 1);
 
     // 2. Action LayerOpacityChanged
     let old_op = canvas.layers[2].opacity;
-    canvas.layers[2].set_opacity(&queue, 0.42);
+    canvas.layers[2].set_opacity(queue, 0.42);
     canvas.push_undo_action(canvas::UndoAction::LayerOpacityChanged {
         layer_idx: 2,
         old_opacity: old_op,
@@ -1099,7 +1079,7 @@ fn test_gpu_canvas_undo_redo_if_supported() {
 
     // 3. Action LayerBlendModeChanged
     let old_mode = canvas.layers[2].blend_mode;
-    canvas.layers[2].set_blend_mode(&queue, BlendMode::Multiply);
+    canvas.layers[2].set_blend_mode(queue, BlendMode::Multiply);
     canvas.push_undo_action(canvas::UndoAction::LayerBlendModeChanged {
         layer_idx: 2,
         old_mode,
@@ -1109,62 +1089,42 @@ fn test_gpu_canvas_undo_redo_if_supported() {
     assert_eq!(canvas.undo_stack.len(), 3);
 
     // Undo BlendMode
-    assert!(canvas.undo(&device, &queue));
+    assert!(canvas.undo(device, queue));
     assert_eq!(canvas.layers[2].blend_mode, BlendMode::Normal);
     assert_eq!(canvas.redo_stack.len(), 1);
 
     // Undo Opacity
-    assert!(canvas.undo(&device, &queue));
+    assert!(canvas.undo(device, queue));
     assert_eq!(canvas.layers[2].opacity, 1.0);
     assert_eq!(canvas.redo_stack.len(), 2);
 
     // Undo LayerAdded -> retire le calque
-    assert!(canvas.undo(&device, &queue));
+    assert!(canvas.undo(device, queue));
     assert_eq!(canvas.layers.len(), 2);
     assert_eq!(canvas.redo_stack.len(), 3);
 
     // Redo LayerAdded -> réinsère le calque
-    assert!(canvas.redo(&device, &queue));
+    assert!(canvas.redo(device, queue));
     assert_eq!(canvas.layers.len(), 3);
 
     // Redo Opacity -> remet 0.42
-    assert!(canvas.redo(&device, &queue));
+    assert!(canvas.redo(device, queue));
     assert_eq!(canvas.layers[2].opacity, 0.42);
 
     // Redo BlendMode -> remet Multiply
-    assert!(canvas.redo(&device, &queue));
+    assert!(canvas.redo(device, queue));
     assert_eq!(canvas.layers[2].blend_mode, BlendMode::Multiply);
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_undo_redo_layer_clipping_symmetry() {
-    let (device, queue) = match pollster::block_on(async {
-        let instance = wgpu::Instance::default();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .ok()
-    }) {
-        Some(pair) => pair,
-        None => {
-            eprintln!("[SKIP] pas de contexte WGPU headless pour l'annulation d'écrêtage");
-            return;
-        }
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let mut canvas = canvas::Canvas::new(&device, &queue, 64, 64);
+    let mut canvas = canvas::Canvas::new(device, queue, 64, 64);
     assert!(!canvas.layers[1].clipping);
 
-    canvas.set_layer_clipping(&queue, 1, true);
+    canvas.set_layer_clipping(queue, 1, true);
     canvas.push_undo_action(UndoAction::LayerClippingChanged {
         layer_idx: 1,
         old_clipping: false,
@@ -1172,10 +1132,10 @@ fn test_undo_redo_layer_clipping_symmetry() {
     });
     assert!(canvas.layers[1].clipping);
 
-    assert!(canvas.undo(&device, &queue));
+    assert!(canvas.undo(device, queue));
     assert!(!canvas.layers[1].clipping);
 
-    assert!(canvas.redo(&device, &queue));
+    assert!(canvas.redo(device, queue));
     assert!(canvas.layers[1].clipping);
 }
 
@@ -1201,29 +1161,12 @@ fn test_mask_dirty_rect_extract_and_restore() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_gpu_mask_stroke_undo_redo_if_supported() {
-    let Some((device, queue)) = pollster::block_on(async {
-        let instance = wgpu::Instance::default();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .ok()
-    }) else {
-        eprintln!("Aucun adaptateur WGPU disponible en environnement CI, test GPU passé");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
-    let mut canvas = canvas::Canvas::new(&device, &queue, 64, 64);
-    assert!(canvas.set_mask_editing(&device, &queue, 1, true));
+    let mut canvas = canvas::Canvas::new(device, queue, 64, 64);
+    assert!(canvas.set_mask_editing(device, queue, 1, true));
     let neutral = vec![255u8; 64 * 64];
     assert_eq!(canvas.layer_mask(1), Some(neutral.as_slice()));
 
@@ -1238,8 +1181,8 @@ fn test_gpu_mask_stroke_undo_redo_if_supported() {
         erase: 0,
         _pad: [0, 0, 0],
     };
-    canvas.draw_dabs(&queue, &device, &[dab], false);
-    canvas.commit_stroke(&queue, &device);
+    canvas.draw_dabs(queue, device, &[dab], false);
+    canvas.commit_stroke(queue, device);
 
     let painted = canvas
         .layer_mask(1)
@@ -1249,12 +1192,12 @@ fn test_gpu_mask_stroke_undo_redo_if_supported() {
         painted.iter().any(|&v| v < 255),
         "le masque doit être modifié"
     );
-    assert_eq!(canvas.undo_stack.len(), 1);
+    assert_eq!(canvas.undo_stack.len(), 2);
 
-    assert!(canvas.undo(&device, &queue));
+    assert!(canvas.undo(device, queue));
     assert_eq!(canvas.layer_mask(1), Some(neutral.as_slice()));
 
-    assert!(canvas.redo(&device, &queue));
+    assert!(canvas.redo(device, queue));
     assert_eq!(canvas.layer_mask(1), Some(painted.as_slice()));
 
     // La gomme restaure l'opacité du masque (255), elle ne le vide pas.
@@ -1269,10 +1212,10 @@ fn test_gpu_mask_stroke_undo_redo_if_supported() {
         erase: 1,
         _pad: [0, 0, 0],
     };
-    canvas.draw_dabs(&queue, &device, &[eraser], true);
+    canvas.draw_dabs(queue, device, &[eraser], true);
     let erased = canvas.layer_mask(1).expect("masque après gomme").to_vec();
     assert_eq!(erased[32 * 64 + 32], 255);
-    assert_eq!(canvas.undo_stack.len(), 2);
-    assert!(canvas.undo(&device, &queue));
+    assert_eq!(canvas.undo_stack.len(), 3);
+    assert!(canvas.undo(device, queue));
     assert_eq!(canvas.layer_mask(1), Some(painted.as_slice()));
 }

@@ -420,7 +420,7 @@ impl DockLayout {
     /// Sauvegarde atomique : fichier temporaire puis renommage (avec copie de
     /// secours si la cible existe déjà, notamment sous Windows).
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        write_atomic(path, &self.serialize())
+        crate::storage::replace::replace_file(path, self.serialize().as_bytes())
     }
 
     fn ensure_panel(&mut self, id: PanelId) {
@@ -636,60 +636,4 @@ fn format_optional_pair(pair: Option<[f32; 2]>) -> String {
         Some([x, y]) => format!("{x},{y}"),
         None => "none".to_string(),
     }
-}
-
-fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| {
-        format!(
-            "Impossible de créer le répertoire de disposition {:?} : {}",
-            parent, e
-        )
-    })?;
-
-    let name = path
-        .file_name()
-        .ok_or_else(|| "Chemin de disposition invalide".to_string())?
-        .to_string_lossy();
-    let unique = format!(
-        "{}.{}",
-        std::process::id(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    );
-    let temp = parent.join(format!(".{name}.{unique}.tmp"));
-    let backup = parent.join(format!(".{name}.{unique}.bak"));
-
-    std::fs::write(&temp, content)
-        .map_err(|e| format!("Impossible d'écrire la disposition : {}", e))?;
-
-    if path.exists() {
-        let _ = std::fs::remove_file(&backup);
-        if let Err(error) = std::fs::rename(path, &backup) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(format!(
-                "Impossible de sauvegarder la disposition existante : {}",
-                error
-            ));
-        }
-    }
-
-    if let Err(error) = std::fs::rename(&temp, path) {
-        if backup.exists() {
-            let _ = std::fs::rename(&backup, path);
-        }
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!(
-            "Impossible de remplacer le fichier de disposition : {}",
-            error
-        ));
-    }
-
-    let _ = std::fs::remove_file(&backup);
-    Ok(())
 }

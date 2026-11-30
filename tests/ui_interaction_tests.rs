@@ -2,9 +2,7 @@
 
 mod common;
 
-use logiciel_dessin::app::{
-    DrawingApp, clear_keyboard_focus, should_activate_loupe, should_consume_tab,
-};
+use logiciel_dessin::app::{clear_keyboard_focus, should_activate_loupe, should_consume_tab};
 
 #[test]
 fn tab_is_consumed_only_on_a_fresh_press_outside_text_input() {
@@ -36,11 +34,10 @@ fn clearing_keyboard_focus_prevents_tool_selection_after_tab() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn brush_popup_anchor_is_fixed_once_opened() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
 
     app.open_brush_popup_at([240.0, 160.0], 2.0);
     assert!(app.brush_popup_open);
@@ -60,11 +57,10 @@ fn brush_popup_anchor_is_fixed_once_opened() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn right_click_toggle_reanchors_the_popup_only_on_opening() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
 
     app.toggle_brush_popup_at([100.0, 100.0], 1.0);
     assert!(app.brush_popup_open);
@@ -79,11 +75,10 @@ fn right_click_toggle_reanchors_the_popup_only_on_opening() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn canvas_hit_test_uses_the_cached_content_rect() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
-    let mut app = DrawingApp::new(device, queue, 64, 64);
+    let (device, queue) = common::require_headless_gpu();
+    let (_profile, mut app) = common::app_with_temp_profile(device, queue, 64, 64);
 
     assert!(!app.is_pointer_over_canvas([120.0, 120.0], 1.0));
     app.canvas_content_rect = Some(egui::Rect::from_min_size(

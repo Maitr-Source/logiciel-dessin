@@ -512,11 +512,9 @@ fn test_buffer_length_mismatch_protection() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn test_gpu_lasso_transform_masked_cutout() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        eprintln!("[SKIP] test_gpu_lasso_transform_masked_cutout: No headless WGPU context.");
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
 
     let mut canvas = Canvas::new(device, queue, 100, 100);
 

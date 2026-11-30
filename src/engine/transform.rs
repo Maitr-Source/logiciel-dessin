@@ -1,3 +1,5 @@
+use super::*;
+
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 
@@ -26,16 +28,8 @@ pub struct CutoutUniform {
 
 const _: () = assert!(std::mem::size_of::<CutoutUniform>() == 32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GizmoHandle {
-    None,
-    Translate,
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-    Rotate,
-}
+use crate::drawing::transform as geometry;
+pub use crate::drawing::transform::GizmoHandle;
 
 pub struct TransformRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -449,84 +443,239 @@ impl TransformSession {
         }
     }
 
-    /// Calcule les 4 coins du gizmo orienté en coordonnées canevas
     pub fn get_corners(&self) -> [[f32; 2]; 4] {
-        let hw = self.size[0] * 0.5;
-        let hh = self.size[1] * 0.5;
-        let cos_a = self.angle.cos();
-        let sin_a = self.angle.sin();
-
-        let local_corners = [
-            [-hw, -hh], // Top-Left
-            [hw, -hh],  // Top-Right
-            [hw, hh],   // Bottom-Right
-            [-hw, hh],  // Bottom-Left
-        ];
-
-        let mut res = [[0.0, 0.0]; 4];
-        for (i, lc) in local_corners.iter().enumerate() {
-            let rx = lc[0] * cos_a - lc[1] * sin_a;
-            let ry = lc[0] * sin_a + lc[1] * cos_a;
-            res[i] = [self.center[0] + rx, self.center[1] + ry];
-        }
-        res
+        geometry::corners(self.center, self.size, self.angle)
     }
 
-    /// Calcule la position de la poignée de rotation
     pub fn get_rotate_handle_pos(&self) -> [f32; 2] {
-        let hh = self.size[1] * 0.5 + 24.0;
-        let cos_a = self.angle.cos();
-        let sin_a = self.angle.sin();
-        let rx = -sin_a * -hh;
-        let ry = cos_a * -hh;
-        [self.center[0] + rx, self.center[1] + ry]
+        geometry::rotate_handle_pos(self.center, self.size, self.angle)
     }
 
-    /// Détecte la poignée survolée ou cliquée
     pub fn hit_test(&self, canvas_pt: [f32; 2], hit_radius: f32) -> GizmoHandle {
         if !self.is_active {
             return GizmoHandle::None;
         }
+        geometry::hit_test(self.center, self.size, self.angle, canvas_pt, hit_radius)
+    }
+}
 
-        // Test poignée de rotation
-        let rot_pos = self.get_rotate_handle_pos();
-        let rdx = canvas_pt[0] - rot_pos[0];
-        let rdy = canvas_pt[1] - rot_pos[1];
-        if (rdx * rdx + rdy * rdy).sqrt() <= hit_radius * 1.5 {
-            return GizmoHandle::Rotate;
+impl Canvas {
+    pub fn start_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.active_layer >= self.layers.len() {
+            return false;
         }
 
-        // Test des 4 coins
-        let corners = self.get_corners();
-        let corner_handles = [
-            GizmoHandle::TopLeft,
-            GizmoHandle::TopRight,
-            GizmoHandle::BottomRight,
-            GizmoHandle::BottomLeft,
-        ];
+        let bounds = if self.has_selection {
+            crate::drawing::selection::compute_selection_bounds(
+                &self.selection_cpu_mask,
+                self.width,
+                self.height,
+            )
+        } else {
+            Some([0, 0, self.width, self.height])
+        };
 
-        for (i, c) in corners.iter().enumerate() {
-            let dx = canvas_pt[0] - c[0];
-            let dy = canvas_pt[1] - c[1];
-            if (dx * dx + dy * dy).sqrt() <= hit_radius {
-                return corner_handles[i];
-            }
+        let [x, y, w, h] = match bounds {
+            Some(b) => b,
+            None => return false,
+        };
+
+        if w == 0 || h == 0 {
+            return false;
         }
 
-        // Test intérieur de la boîte (translation)
-        let cos_a = self.angle.cos();
-        let sin_a = self.angle.sin();
-        let dx = canvas_pt[0] - self.center[0];
-        let dy = canvas_pt[1] - self.center[1];
-        let local_x = dx * cos_a + dy * sin_a;
-        let local_y = -dx * sin_a + dy * cos_a;
+        let floating_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Floating Transform Texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let floating_view = floating_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let hw = self.size[0] * 0.5;
-        let hh = self.size[1] * 0.5;
-        if local_x.abs() <= hw && local_y.abs() <= hh {
-            return GizmoHandle::Translate;
+        let snapshot_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Transform Layer Snapshot"),
+            size: wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Extract Floating & Snapshot Encoder"),
+        });
+
+        // Copie du snapshot complet du calque
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.layers[self.active_layer].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &snapshot_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // Extraction de la zone sélectionnée avec application stricte du masque (Lasso / Rectangle)
+        // Les pixels hors de la sélection restent strictement transparents dans floating_texture
+        self.transform_renderer.cutout(
+            &mut encoder,
+            &floating_view,
+            &self.layers[self.active_layer].view,
+            &self.selection_mask_view,
+            device,
+            queue,
+            [x, y],
+            [w, h],
+            self.has_selection,
+        );
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        // Effacer la région d'origine du calque actif sans polluer la pile undo
+        let max_dim = (self.width.max(self.height) as f32) * 2.0;
+        let erase_dab = DabInstance {
+            position: [self.width as f32 * 0.5, self.height as f32 * 0.5],
+            radius: max_dim,
+            hardness: 1.0,
+            color: [0.0, 0.0, 0.0, 1.0],
+            angle: 0.0,
+            brush_type: 0,
+            tilt: [0.0, 0.0],
+            erase: 1,
+            _pad: [0; 3],
+        };
+        self.draw_dabs(queue, device, &[erase_dab], true);
+
+        self.transform_session.is_active = true;
+        self.transform_session.source_layer_idx = self.active_layer;
+        self.transform_session.origin_rect = [x, y, w, h];
+        self.transform_session.center = [x as f32 + w as f32 * 0.5, y as f32 + h as f32 * 0.5];
+        self.transform_session.size = [w as f32, h as f32];
+        self.transform_session.angle = 0.0;
+        self.transform_session.flip_h = false;
+        self.transform_session.flip_v = false;
+        self.transform_session.floating_texture = Some(floating_texture);
+        self.transform_session.floating_view = Some(floating_view);
+        self.transform_session.snapshot_texture = Some(snapshot_texture);
+        self.needs_composite = true;
+        true
+    }
+
+    pub fn commit_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.transform_session.is_active || self.active_layer >= self.layers.len() {
+            return;
         }
 
-        GizmoHandle::None
+        let tf_uniform = crate::engine::transform::TransformUniform {
+            canvas_size: [self.width as f32, self.height as f32],
+            dest_pos: self.transform_session.center,
+            dest_size: self.transform_session.size,
+            src_size: [
+                self.transform_session.origin_rect[2] as f32,
+                self.transform_session.origin_rect[3] as f32,
+            ],
+            angle: self.transform_session.angle,
+            flip_h: if self.transform_session.flip_h { 1 } else { 0 },
+            flip_v: if self.transform_session.flip_v { 1 } else { 0 },
+            opacity: 1.0,
+        };
+
+        if let Some(ref float_view) = self.transform_session.floating_view {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Commit Transform Encoder"),
+            });
+
+            self.transform_renderer.render(
+                &mut encoder,
+                &self.layers[self.active_layer].view,
+                float_view,
+                device,
+                queue,
+                tf_uniform,
+            );
+
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+
+        if let Some(snapshot) = self.transform_session.snapshot_texture.take() {
+            self.push_undo_action(UndoAction::PaintStroke {
+                layer_idx: self.active_layer,
+                dirty_rect: DirtyRect::new(0, 0, self.width, self.height),
+                sub_texture: snapshot,
+            });
+        }
+
+        self.transform_session.is_active = false;
+        self.transform_session.floating_texture = None;
+        self.transform_session.floating_view = None;
+        self.clear_selection(queue);
+        self.needs_composite = true;
+    }
+
+    pub fn cancel_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.transform_session.is_active || self.active_layer >= self.layers.len() {
+            return;
+        }
+
+        if let Some(snapshot) = self.transform_session.snapshot_texture.take() {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Restore Snapshot Encoder"),
+            });
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &snapshot,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.layers[self.active_layer].texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+
+        self.transform_session.is_active = false;
+        self.transform_session.floating_texture = None;
+        self.transform_session.floating_view = None;
+        self.needs_composite = true;
     }
 }

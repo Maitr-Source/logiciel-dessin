@@ -7,9 +7,8 @@
 //! Les fonctions de perception (`delta_e_cie76`) effectuent, elles, une conversion
 //! sRGB -> linéaire car la norme CIE Lab l'exige ; ce n'est pas le cas de la fusion.
 
-/// Mode de fusion. Les identifiants 0..=4 conservent la compatibilité avec
-/// `crate::layer::BlendMode` (`Add` est le mode historique 4). Les modes W3C
-/// supplémentaires sont ajoutés à la suite.
+/// Modes de fusion partagés par le shader WGSL et le format AGD.
+/// Addition conserve l'identifiant historique 4.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlendMode {
@@ -31,6 +30,40 @@ pub enum BlendMode {
 }
 
 impl BlendMode {
+    pub const ALL: [BlendMode; 13] = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Add,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+        BlendMode::ColorDodge,
+        BlendMode::ColorBurn,
+        BlendMode::HardLight,
+        BlendMode::SoftLight,
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BlendMode::Normal => "Normal",
+            BlendMode::Multiply => "Produit (Multiply)",
+            BlendMode::Screen => "Écran (Screen)",
+            BlendMode::Overlay => "Incrustation (Overlay)",
+            BlendMode::Add => "Addition (Add)",
+            BlendMode::Darken => "Assombrir (Darken)",
+            BlendMode::Lighten => "Éclaircir (Lighten)",
+            BlendMode::ColorDodge => "Dodge de couleur (Color Dodge)",
+            BlendMode::ColorBurn => "Brûler la couleur (Color Burn)",
+            BlendMode::HardLight => "Lumière dure (Hard Light)",
+            BlendMode::SoftLight => "Lumière douce (Soft Light)",
+            BlendMode::Difference => "Différence (Difference)",
+            BlendMode::Exclusion => "Exclusion (Exclusion)",
+        }
+    }
+
     pub const fn as_u32(self) -> u32 {
         self as u32
     }
@@ -51,6 +84,12 @@ impl BlendMode {
             12 => Self::Exclusion,
             _ => Self::Normal,
         }
+    }
+}
+
+impl std::fmt::Display for BlendMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
     }
 }
 

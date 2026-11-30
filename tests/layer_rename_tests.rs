@@ -5,10 +5,9 @@ mod common;
 use logiciel_dessin::canvas::{Canvas, UndoAction};
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn layer_rename_is_undoable_and_redoable() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 64, 64);
     let layer_idx = canvas.add_layer(device, queue, "Avant".to_string());
 
@@ -27,10 +26,9 @@ fn layer_rename_is_undoable_and_redoable() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn merge_down_is_undoable_and_redoable() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 64, 64);
     let upper_idx = canvas.add_layer(device, queue, "Haut".to_string());
     assert_eq!(canvas.layers.len(), 3);
@@ -50,10 +48,9 @@ fn merge_down_is_undoable_and_redoable() {
 }
 
 #[test]
+#[ignore = "GPU headless requis"]
 fn alpha_lock_toggle_is_undoable() {
-    let Some((device, queue)) = common::get_headless_gpu() else {
-        return;
-    };
+    let (device, queue) = common::require_headless_gpu();
     let mut canvas = Canvas::new(device, queue, 32, 32);
     let idx = canvas.add_layer(device, queue, "Test".to_string());
 
