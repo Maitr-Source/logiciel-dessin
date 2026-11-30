@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-11-30
+
+### Ajouté
+
+- `src/dock.rs` : rendu des panneaux ancrables sans `egui::Window`. Une seule session de glisser (`DockRenderer`), des événements explicites (`Dropped`, `FloatingResized`, `OpenChanged`) et une barre de titre maison remplacent la resynchronisation avec l'état interne d'egui. Le rectangle fourni par `DockLayout` est la seule source de vérité, y compris pendant le glisser.
+- Persistance : `layout.txt` est écrit en `version=2` ; les fichiers `version=1` restent lus sans conversion.
+
+### Corrigé
+
+- Fenêtres ancrables : suppression des contournements liés à `WindowDrag::Anywhere`, à `current_pos`, à `fixed_size` ignoré par egui 0.37 et au retard d'une image. Le décalage de prise vient maintenant de l'image du bouton enfoncé, les panneaux ancrés remplissent exactement leur zone et l'aperçu de dépôt utilise les rectangles de l'image courante. Le corps d'un panneau n'est plus une zone de déplacement : les widgets du contenu restent cliquables. Les fenêtres flottantes se redimensionnent par une poignée en bas à droite.
+- Tests : les trois tests de fenêtre déplacés dans `src/dock.rs` couvrent l'événement de dépôt unique, le suivi sans accélération d'une fenêtre flottante et l'absence d'interception des clics du contenu. Les tests de bout en bout de `tests/ui_integration_tests.rs` et les tests de modèle restent verts.
+
 ## 2026-11-27
 
 ### Ajouté

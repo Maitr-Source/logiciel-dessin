@@ -551,7 +551,7 @@ impl DockLayout {
     }
 
     fn serialize(&self) -> String {
-        let mut out = String::from("# disposition logiciel-dessin\nversion=1\n");
+        let mut out = String::from("# disposition logiciel-dessin\nversion=2\n");
         out.push_str(&format!("left_width={}\n", self.left_width));
         out.push_str(&format!("right_width={}\n", self.right_width));
         out.push_str(&format!("bottom_height={}\n", self.bottom_height));
