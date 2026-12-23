@@ -4,10 +4,14 @@ mod canvas_overlay;
 mod commands;
 #[path = "ui/dialogs.rs"]
 mod dialogs;
+#[path = "ui/hud.rs"]
+mod hud;
 #[path = "ui/menus.rs"]
 mod menus;
 #[path = "ui/panels.rs"]
 mod panels;
+#[path = "ui/tool_dock.rs"]
+mod tool_dock;
 #[path = "application/view.rs"]
 mod view;
 
@@ -32,11 +36,14 @@ use crate::shortcuts::{ShortcutAction, ShortcutKey, ShortcutTable};
 use crate::ui::color_picker::hsv_color_picker;
 use crate::ui::dock::layout::{DockLayout, DockZone, MIN_BOTTOM_HEIGHT, PanelId};
 use crate::ui::dock::renderer::{DockEvent, DockPanelSpec, DockRenderer};
+use crate::ui::theme;
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::Instant;
 
-const TOOL_DOCK_WIDTH: f32 = 52.0;
+/// Le Dock d'outils flotte en bas de la fenetre : aucune largeur laterale
+/// n'est reservee a gauche du canevas.
+const TOOL_DOCK_WIDTH: f32 = 0.0;
 
 /// Échantillon de loupe : couleur centrale et patch RGBA 9x9.
 type LoupeSample = ([f32; 3], Vec<[u8; 4]>);
@@ -113,21 +120,24 @@ fn is_committed(resp: &egui::Response, ui: &egui::Ui) -> bool {
     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
-/// Dessine une vignette sur un fond en damier representant la transparence.
-fn paint_thumbnail(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>) {
-    let size = egui::vec2(THUMBNAIL_SIZE as f32, THUMBNAIL_SIZE as f32);
+/// Dessine une vignette arrondie sur un damier de transparence.
+fn paint_thumbnail_sized(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>, side: f32) {
+    let size = egui::vec2(side, side);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let rounding = egui::CornerRadius::same(7);
     let painter = ui.painter();
+    painter.rect_filled(rect, rounding, egui::Color32::from_rgb(40, 43, 50));
     let light = egui::Color32::from_rgb(58, 62, 72);
     let dark = egui::Color32::from_rgb(40, 43, 50);
+    let cell = 6.0_f32;
     let mut row = 0u32;
     let mut y = rect.top();
     while y < rect.bottom() {
-        let height = 8.0_f32.min(rect.bottom() - y);
+        let height = cell.min(rect.bottom() - y);
         let mut column = 0u32;
         let mut x = rect.left();
         while x < rect.right() {
-            let width = 8.0_f32.min(rect.right() - x);
+            let width = cell.min(rect.right() - x);
             let color = if (row + column).is_multiple_of(2) {
                 light
             } else {
@@ -138,15 +148,25 @@ fn paint_thumbnail(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>) {
                 0.0,
                 color,
             );
-            x += 8.0;
+            x += cell;
             column += 1;
         }
-        y += 8.0;
+        y += cell;
         row += 1;
     }
     if let Some(texture) = texture {
-        ui.put(rect, egui::Image::new(texture).fit_to_exact_size(size));
+        let inner = rect.shrink(1.0);
+        egui::Image::new(texture)
+            .fit_to_exact_size(inner.size())
+            .corner_radius(egui::CornerRadius::same(6))
+            .paint_at(ui, inner);
     }
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        egui::Stroke::new(1.0, theme::white_alpha(28)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// Tab est réservé au niveau fenêtre : il ne doit jamais atteindre egui quand
@@ -510,33 +530,6 @@ impl PerfStats {
     }
 }
 
-/// Variante statique du bouton icône, utilisable lorsque `DrawingApp` est déjà
-/// emprunté mutuellement (liste des calques).
-fn icon_button_from_atlas(
-    ui: &mut egui::Ui,
-    atlas: &egui::TextureHandle,
-    icon: Icon,
-    tooltip: &str,
-    active: bool,
-    enabled: bool,
-) -> bool {
-    let color = if active {
-        egui::Color32::from_rgb(95, 190, 255)
-    } else {
-        egui::Color32::from_rgb(176, 184, 200)
-    };
-    let image = egui::Image::new(atlas)
-        .uv(icon.uv())
-        .fit_to_exact_size(egui::vec2(20.0, 20.0))
-        .tint(color);
-    let button = egui::Button::image(image)
-        .selected(active)
-        .min_size(egui::vec2(34.0, 28.0));
-    ui.add_enabled(enabled, button)
-        .on_hover_text(tooltip)
-        .clicked()
-}
-
 pub struct DrawingApp {
     profile: ProfilePaths,
     pub canvas: Canvas,
@@ -672,6 +665,9 @@ pub struct DrawingApp {
 
     // Thème visuel personnalisé initialisé
     pub visuals_configured: bool,
+    // Animation du Dock d'outils inférieur et popover de performance
+    pub tool_dock_anim: tool_dock::DockAnimation,
+    pub perf_popover_open: bool,
 
     // Navigateur de fichiers intégré et protections du document
     pub file_dialog: FileDialogState,
@@ -865,6 +861,8 @@ impl DrawingApp {
             perf: PerfStats::default(),
             flood_fill_settings: crate::drawing::flood_fill::FloodFillSettings::default(),
             visuals_configured: false,
+            tool_dock_anim: tool_dock::DockAnimation::default(),
+            perf_popover_open: false,
             file_dialog: FileDialogState::default(),
             dirty_confirm_open: false,
             pending_action: None,
@@ -1048,21 +1046,6 @@ impl DrawingApp {
         }
     }
 
-    /// Bouton de dock icône uniquement, avec infobulle et état actif coloré.
-    fn icon_button(
-        &self,
-        ui: &mut egui::Ui,
-        icon: Icon,
-        tooltip: &str,
-        active: bool,
-        enabled: bool,
-    ) -> bool {
-        let Some(atlas) = &self.icon_texture else {
-            return false;
-        };
-        icon_button_from_atlas(ui, atlas, icon, tooltip, active, enabled)
-    }
-
     /// Sauvegarde la disposition, en ignorant silencieusement un disque
     /// inaccessible (l'interface reste utilisable dans ce cas).
     fn save_shortcuts(&self) -> Result<(), String> {
@@ -1087,16 +1070,16 @@ impl DrawingApp {
     /// Poids relatif d'un panneau dans sa zone (hauteur ou largeur).
     fn panel_weight(id: PanelId) -> f32 {
         match id {
-            PanelId::Color => 0.38,
-            PanelId::Settings => 0.62,
+            PanelId::Color => 0.56,
+            PanelId::Settings => 0.44,
             PanelId::Layers | PanelId::Brush => 1.0,
         }
     }
 
     /// Rectangles des panneaux ancrés dans leurs zones respectives.
     fn docked_panel_rects(&self, zones: [egui::Rect; 3]) -> HashMap<PanelId, egui::Rect> {
-        const MARGIN: f32 = 6.0;
-        const GAP: f32 = 6.0;
+        const MARGIN: f32 = 8.0;
+        const GAP: f32 = 8.0;
         let mut result = HashMap::new();
         for zone in [DockZone::Left, DockZone::Right, DockZone::Bottom] {
             let base = match zone {
@@ -2328,107 +2311,131 @@ impl DrawingApp {
         self.pan[1] -= delta_y * PIXELS_PER_LINE;
     }
 
-    /// Sélecteur de couleur commun à tous les outils : roue HUE, saisie
-    /// HEX/RGB/HSV et nuancier dynamique.
+    /// Sélecteur de couleur : roue HSV centrée, saisies HEX/RGB/HSV sur
+    /// toute la largeur du panneau et nuancier dynamique.
     fn color_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(14.0);
-        ui.heading("Couleur");
-        ui.separator();
-
-        let hsv_resp = hsv_color_picker(ui, &mut self.current_hsv, 180.0);
-        if hsv_resp.changed() {
-            self.preview_color_from_hsv();
-        }
-
-        ui.add_space(8.0);
-        // Saisie en cours : aperçu sans toucher au nuancier. Validation par
-        // Entrée : la couleur est alors considérée comme utilisée.
-        let mut preview = None;
-        let mut committed = None;
-        ui.horizontal(|ui| {
-            ui.label("HEX :");
-            let resp = ui.text_edit_singleline(&mut self.color_hex_input);
-            if resp.changed() {
-                match parse_hex_color(&self.color_hex_input) {
-                    Ok(rgb) => preview = Some(rgb),
-                    Err(err) => {
-                        self.color_input_error =
-                            (!self.color_hex_input.trim().is_empty()).then_some(err);
-                    }
+        egui::ScrollArea::vertical()
+            .id_salt("color_panel_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                // Roue chromatique centree dans la largeur disponible.
+                let wheel = ui.available_width().min(150.0);
+                let offset = ((ui.available_width() - wheel) * 0.5).max(0.0);
+                let hsv_resp = ui
+                    .horizontal(|ui| {
+                        ui.add_space(offset);
+                        hsv_color_picker(ui, &mut self.current_hsv, wheel)
+                    })
+                    .inner;
+                if hsv_resp.changed() {
+                    self.preview_color_from_hsv();
                 }
-            }
-            if is_committed(&resp, ui) {
-                committed = parse_hex_color(&self.color_hex_input).ok();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("RGB :");
-            let resp = ui.text_edit_singleline(&mut self.color_rgb_input);
-            if resp.changed() {
-                match parse_rgb_color(&self.color_rgb_input) {
-                    Ok(rgb) => preview = Some(rgb),
-                    Err(err) => {
-                        self.color_input_error =
-                            (!self.color_rgb_input.trim().is_empty()).then_some(err);
-                    }
-                }
-            }
-            if is_committed(&resp, ui) {
-                committed = parse_rgb_color(&self.color_rgb_input).ok();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("HSV :");
-            let resp = ui.text_edit_singleline(&mut self.color_hsv_input);
-            if resp.changed() {
-                match parse_hsv_color(&self.color_hsv_input) {
-                    Ok(rgb) => preview = Some(rgb),
-                    Err(err) => {
-                        self.color_input_error =
-                            (!self.color_hsv_input.trim().is_empty()).then_some(err);
-                    }
-                }
-            }
-            if is_committed(&resp, ui) {
-                committed = parse_hsv_color(&self.color_hsv_input).ok();
-            }
-        });
-        if let Some(rgb) = committed {
-            self.set_brush_color(rgb, true);
-        } else if let Some(rgb) = preview {
-            self.set_brush_color(rgb, false);
-        }
-        if let Some(error) = &self.color_input_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
-        }
 
-        ui.add_space(8.0);
-        ui.label("Nuancier dynamique (16 couleurs) :");
-        ui.horizontal_wrapped(|ui| {
-            let mut clicked_color = None;
-            for col in &self.dynamic_palette.colors {
-                let c32 = egui::Color32::from_rgb(
-                    (col[0] * 255.0).round() as u8,
-                    (col[1] * 255.0).round() as u8,
-                    (col[2] * 255.0).round() as u8,
+                ui.add_space(6.0);
+                // Saisie en cours : apercu sans toucher au nuancier. Validation
+                // par Entree : la couleur est alors consideree comme utilisee.
+                let mut preview = None;
+                let mut committed = None;
+                for (label, which) in [("HEX", 0usize), ("RGB", 1usize), ("HSV", 2usize)] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(label)
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        let right_limit = ui.max_rect().right().min(ui.clip_rect().right());
+                        let field_width =
+                            (right_limit - ui.next_widget_position().x - 2.0).max(80.0);
+                        let input = match which {
+                            0 => &mut self.color_hex_input,
+                            1 => &mut self.color_rgb_input,
+                            _ => &mut self.color_hsv_input,
+                        };
+                        let resp = ui.add_sized(
+                            [field_width, 26.0],
+                            egui::TextEdit::singleline(input)
+                                .font(egui::FontId::monospace(12.0))
+                                .margin(egui::Margin::symmetric(8, 5)),
+                        );
+                        if resp.changed() {
+                            let parsed = match which {
+                                0 => parse_hex_color(&self.color_hex_input),
+                                1 => parse_rgb_color(&self.color_rgb_input),
+                                _ => parse_hsv_color(&self.color_hsv_input),
+                            };
+                            match parsed {
+                                Ok(rgb) => preview = Some(rgb),
+                                Err(err) => {
+                                    let text = match which {
+                                        0 => &self.color_hex_input,
+                                        1 => &self.color_rgb_input,
+                                        _ => &self.color_hsv_input,
+                                    };
+                                    self.color_input_error =
+                                        (!text.trim().is_empty()).then_some(err);
+                                }
+                            }
+                        }
+                        if is_committed(&resp, ui) {
+                            committed = match which {
+                                0 => parse_hex_color(&self.color_hex_input).ok(),
+                                1 => parse_rgb_color(&self.color_rgb_input).ok(),
+                                _ => parse_hsv_color(&self.color_hsv_input).ok(),
+                            };
+                        }
+                    });
+                }
+                if let Some(rgb) = committed {
+                    self.set_brush_color(rgb, true);
+                } else if let Some(rgb) = preview {
+                    self.set_brush_color(rgb, false);
+                }
+                if let Some(error) = &self.color_input_error {
+                    ui.label(
+                        egui::RichText::new(error.as_str())
+                            .size(11.0)
+                            .color(theme::RED),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                theme::header_row(
+                    ui,
+                    "NUANCIER",
+                    &format!("{} / 16", self.dynamic_palette.colors.len()),
                 );
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
-                ui.painter().rect_filled(rect, 4.0, c32);
-                ui.painter().rect_stroke(
-                    rect,
-                    4.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
-                    egui::StrokeKind::Inside,
-                );
-                if resp.clicked() {
-                    clicked_color = Some(*col);
-                }
-            }
-            if let Some(col) = clicked_color {
-                self.set_brush_color(col, true);
-            }
-        });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    let mut clicked_color = None;
+                    for col in &self.dynamic_palette.colors {
+                        let c32 = egui::Color32::from_rgb(
+                            (col[0] * 255.0).round() as u8,
+                            (col[1] * 255.0).round() as u8,
+                            (col[2] * 255.0).round() as u8,
+                        );
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                        let rounding = egui::CornerRadius::same(7);
+                        ui.painter().rect_filled(rect, rounding, c32);
+                        let stroke = if resp.hovered() {
+                            egui::Stroke::new(1.5, egui::Color32::WHITE)
+                        } else {
+                            egui::Stroke::new(1.0, theme::white_alpha(36))
+                        };
+                        ui.painter()
+                            .rect_stroke(rect, rounding, stroke, egui::StrokeKind::Inside);
+                        if resp.clicked() {
+                            clicked_color = Some(*col);
+                        }
+                    }
+                    if let Some(col) = clicked_color {
+                        self.set_brush_color(col, true);
+                    }
+                });
+            });
     }
 
     /// Volet flottant Taille/Type de pinceau, ancré au point du clic droit et
@@ -2447,55 +2454,87 @@ impl DrawingApp {
         let screen_rect = ctx.input(|i| i.raw.screen_rect).unwrap_or_else(|| {
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))
         });
+        let content_width = 252.0_f32;
+        let outer_width = content_width + 28.0;
+        let estimated_height = 286.0_f32;
         let pos = egui::pos2(
             (anchor.x + 14.0)
-                .min((screen_rect.right() - 250.0).max(screen_rect.left() + 4.0))
+                .min((screen_rect.right() - outer_width - 8.0).max(screen_rect.left() + 4.0))
                 .max(screen_rect.left() + 4.0),
             (anchor.y + 14.0)
-                .min((screen_rect.bottom() - 210.0).max(screen_rect.top() + 4.0))
+                .min((screen_rect.bottom() - estimated_height - 8.0).max(screen_rect.top() + 4.0))
                 .max(screen_rect.top() + 4.0),
         );
         let mut open = self.brush_popup_open;
         let mut preset_selected = false;
-        let response = egui::Window::new("Pinceau")
-            .id(egui::Id::unique("brush_quick_popup"))
+        let shown = egui::Area::new(egui::Id::unique("brush_quick_popup"))
+            .order(egui::Order::Foreground)
             .fixed_pos(pos)
-            .resizable(false)
-            .collapsible(false)
-            .movable(false)
-            .open(&mut open)
             .show(ctx, |ui| {
-                ui.label("Type de pinceau :");
-                ui.horizontal_wrapped(|ui| {
-                    let presets = [
-                        BrushType::Standard,
-                        BrushType::Pencil,
-                        BrushType::InkPen,
-                        BrushType::Airbrush,
-                        BrushType::Marker,
-                    ];
-                    for preset in presets {
-                        let selected = self.brush_settings.brush_type == preset;
-                        if ui.selectable_label(selected, preset.name()).clicked() {
-                            preset.apply_preset(&mut self.brush_settings);
-                            self.status_message = Some((
-                                format!("Pinceau sélectionné : {}", preset.name()),
-                                Instant::now(),
-                            ));
-                            preset_selected = true;
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label("Taille (diamètre) :");
-                ui.add(
-                    egui::Slider::new(&mut self.brush_settings.size, 1.0..=150.0)
-                        .logarithmic(true)
-                        .suffix(" px"),
-                );
-                ui.label("Raccourcis : [ reduit, ] agrandit.");
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(31, 32, 38))
+                    .stroke(egui::Stroke::new(1.0, theme::white_alpha(30)))
+                    .corner_radius(egui::CornerRadius::same(16))
+                    .inner_margin(egui::Margin::same(14))
+                    .shadow(theme::floating_shadow())
+                    .show(ui, |ui| {
+                        ui.set_width(content_width);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Pinceau")
+                                    .size(13.5)
+                                    .color(theme::TEXT_PRIMARY)
+                                    .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::close_circle(ui, "Fermer").clicked() {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        theme::section_label(ui, "TYPE DE PINCEAU");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                            let presets = [
+                                BrushType::Standard,
+                                BrushType::Pencil,
+                                BrushType::InkPen,
+                                BrushType::Airbrush,
+                                BrushType::Marker,
+                            ];
+                            for preset in presets {
+                                let selected = self.brush_settings.brush_type == preset;
+                                if theme::pill_button(ui, preset.name(), selected, true).clicked() {
+                                    preset.apply_preset(&mut self.brush_settings);
+                                    self.status_message = Some((
+                                        format!("Pinceau sélectionné : {}", preset.name()),
+                                        Instant::now(),
+                                    ));
+                                    preset_selected = true;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        theme::section_label(ui, "TAILLE");
+                        ui.spacing_mut().slider_width = (content_width - 66.0).max(90.0);
+                        ui.add(
+                            egui::Slider::new(&mut self.brush_settings.size, 1.0..=150.0)
+                                .logarithmic(true)
+                                .suffix(" px")
+                                .trailing_fill(true),
+                        );
+                        ui.label(
+                            egui::RichText::new("Raccourcis : [ réduit, ] agrandit.")
+                                .size(11.0)
+                                .color(theme::TEXT_TERTIARY),
+                        );
+                    });
             });
-        self.brush_popup_rect = response.map(|shown| shown.response.rect);
+        self.brush_popup_rect = Some(shown.response.rect);
         if preset_selected {
             open = false;
         }
@@ -2517,25 +2556,10 @@ impl DrawingApp {
             self.poll_layer_thumbnails(root_ui.ctx(), device, queue);
         }
 
-        // Initialisation du thème sombre moderne et raffiné (Studio Réactif)
+        // Theme "Atelier" inspire de macOS : palette graphite, cartes arrondies,
+        // typographie systeme et controles facon Apple.
         if !self.visuals_configured {
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = egui::Color32::from_rgb(22, 24, 28);
-            visuals.window_fill = egui::Color32::from_rgb(26, 28, 34);
-            visuals.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(50, 54, 64));
-            visuals.window_corner_radius = egui::CornerRadius::same(8);
-            visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(30, 32, 38);
-            visuals.widgets.noninteractive.bg_stroke =
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(46, 50, 60));
-            visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
-            visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(34, 37, 45);
-            visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-            visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(46, 52, 66);
-            visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-            visuals.widgets.active.bg_fill = egui::Color32::from_rgb(54, 64, 84);
-            visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
-            visuals.selection.bg_fill = egui::Color32::from_rgb(45, 115, 235);
-            root_ui.ctx().set_visuals(visuals);
+            theme::apply(root_ui.ctx());
             self.visuals_configured = true;
         }
 
@@ -2650,8 +2674,10 @@ impl DrawingApp {
                 self.render_panels(root_ui, device, queue, zone_rects, nav_height, screen_rect);
         }
 
-        // Calcul précis du viewport central délimité par les zones ancrées.
-        let viewport_rect = if self.ui_visible {
+        // Calcul précis du viewport central délimité par les zones ancrées,
+        // SANS la bande du Dock : c'est la zone ou le Dock s'attache et ou
+        // sont dessinees les bandes d'aimantation pendant un glisser.
+        let base_viewport = if self.ui_visible {
             let center = egui::Rect::from_min_max(
                 egui::pos2(zone_rects[0].right(), screen_rect.top() + nav_height),
                 egui::pos2(zone_rects[1].left(), zone_rects[2].top()),
@@ -2671,6 +2697,36 @@ impl DrawingApp {
                     vr
                 }
             }
+        } else {
+            screen_rect
+        };
+        // La bande libre de 96 px est retiree du cote du bord d'attache actif.
+        let viewport_rect = if self.ui_visible {
+            let clearance = tool_dock::DOCK_CLEARANCE;
+            let mut rect = base_viewport;
+            match self.ui_layout.tool_dock_edge {
+                crate::ui::dock::layout::DockEdge::Bottom => {
+                    if rect.height() > clearance + 90.0 {
+                        rect.max.y -= clearance;
+                    }
+                }
+                crate::ui::dock::layout::DockEdge::Top => {
+                    if rect.height() > clearance + 90.0 {
+                        rect.min.y += clearance;
+                    }
+                }
+                crate::ui::dock::layout::DockEdge::Left => {
+                    if rect.width() > clearance + 90.0 {
+                        rect.min.x += clearance;
+                    }
+                }
+                crate::ui::dock::layout::DockEdge::Right => {
+                    if rect.width() > clearance + 90.0 {
+                        rect.max.x -= clearance;
+                    }
+                }
+            }
+            rect
         } else {
             screen_rect
         };
@@ -2732,6 +2788,15 @@ impl DrawingApp {
             canvas_content_rect,
             viewport_rect,
         );
+
+        // Calques flottants de l'interface : HUD compact, popover de
+        // performance, Dock d'outils (au-dessus du HUD pour ses infobulles)
+        // puis notifications, tous sous les modales.
+        if self.ui_visible {
+            self.render_perf_popover(&ctx, screen_rect);
+            self.render_tool_dock(&ctx, screen_rect, base_viewport, device, queue);
+            self.render_toast(&ctx, viewport_rect);
+        }
 
         self.render_dialogs(root_ui, device, queue);
 

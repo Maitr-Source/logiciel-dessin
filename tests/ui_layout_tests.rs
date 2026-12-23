@@ -1,7 +1,7 @@
 //! Tests du modèle de disposition des panneaux et de sa persistance.
 //! Commande : cargo test --test ui_layout_tests
 
-use logiciel_dessin::ui_layout::{DockLayout, DockZone, PanelId};
+use logiciel_dessin::ui_layout::{DockEdge, DockLayout, DockZone, PanelId};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,9 +39,10 @@ fn enums_serialisation_aller_retour() {
 fn disposition_par_defaut() {
     let layout = DockLayout::default();
 
-    assert_eq!(layout.left_width, 240.0);
-    assert_eq!(layout.right_width, 240.0);
+    assert_eq!(layout.left_width, 264.0);
+    assert_eq!(layout.right_width, 272.0);
     assert_eq!(layout.bottom_height, 0.0);
+    assert_eq!(layout.tool_dock_edge, DockEdge::Bottom);
     assert_eq!(layout.panels.len(), 4);
 
     assert_eq!(
@@ -70,12 +71,12 @@ fn disposition_par_defaut() {
 
     let brush = layout.panel(PanelId::Brush).unwrap();
     assert_eq!((brush.zone, brush.order), (DockZone::Floating, 0));
-    assert_eq!(brush.floating_pos, Some([340.0, 160.0]));
-    assert_eq!(brush.floating_size, Some([380.0, 300.0]));
+    assert_eq!(brush.floating_pos, Some([332.0, 100.0]));
+    assert_eq!(brush.floating_size, Some([372.0, 500.0]));
 
     let rect = layout.floating_rect(PanelId::Brush, screen()).unwrap();
-    assert_eq!(rect.min, egui::pos2(340.0, 160.0));
-    assert_eq!(rect.size(), egui::vec2(380.0, 300.0));
+    assert_eq!(rect.min, egui::pos2(332.0, 100.0));
+    assert_eq!(rect.size(), egui::vec2(372.0, 500.0));
     assert!(layout.floating_rect(PanelId::Layers, screen()).is_none());
 }
 
@@ -283,6 +284,7 @@ fn sauvegarde_chargement_aller_retour() {
     layout.resize_zone(DockZone::Left, 333.0);
     layout.resize_zone(DockZone::Right, 410.0);
     layout.resize_zone(DockZone::Bottom, 220.0);
+    layout.tool_dock_edge = DockEdge::Left;
     layout.set_zone(PanelId::Settings, DockZone::Bottom, Some(0));
     layout.set_zone(PanelId::Layers, DockZone::Left, None);
     layout.set_zone(PanelId::Brush, DockZone::Right, Some(0));
@@ -306,6 +308,7 @@ fn sauvegarde_chargement_aller_retour() {
     assert_eq!(loaded.left_width, 400.0);
     assert_eq!(loaded.right_width, 410.0);
     assert_eq!(loaded.bottom_height, 220.0);
+    assert_eq!(loaded.tool_dock_edge, DockEdge::Left);
     assert!(!loaded.panel(PanelId::Brush).unwrap().open);
     assert_eq!(
         loaded.panel(PanelId::Brush).unwrap().floating_pos,
@@ -341,7 +344,7 @@ panel.Brush.extra.champ=ignore
     std::fs::write(&path, content).expect("écriture du fichier corrompu");
 
     let layout = DockLayout::load_from_path(&path);
-    assert_eq!(layout.left_width, 240.0);
+    assert_eq!(layout.left_width, 264.0);
     assert_eq!(layout.right_width, 300.0);
     assert_eq!(layout.bottom_height, 0.0);
     assert_eq!(layout.panels_in_zone(DockZone::Left), vec![PanelId::Color]);
@@ -360,12 +363,35 @@ panel.Brush.extra.champ=ignore
     );
     assert_eq!(
         layout.panel(PanelId::Brush).unwrap().floating_size,
-        Some([380.0, 300.0])
+        Some([372.0, 500.0])
     );
 
     std::fs::write(&path, [0xFFu8, 0xFE, 0x00]).expect("écriture binaire invalide");
     assert_eq!(DockLayout::load_from_path(&path), DockLayout::default());
 
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn bord_du_dock_serialisation_aller_retour() {
+    for edge in DockEdge::ALL {
+        assert_eq!(DockEdge::parse(edge.as_str()), Some(edge));
+        assert_eq!(
+            edge.is_horizontal(),
+            matches!(edge, DockEdge::Top | DockEdge::Bottom)
+        );
+    }
+    assert_eq!(DockEdge::parse(" haut "), Some(DockEdge::Top));
+    assert_eq!(DockEdge::parse("gauche"), Some(DockEdge::Left));
+    assert_eq!(DockEdge::parse("inconnu"), None);
+
+    // Un ancien fichier sans cle tool_dock reste au bord bas par defaut.
+    let path = unique_temp_path("dock-edge");
+    std::fs::write(&path, "version=2\nleft_width=300\ntool_dock=inconnu\n")
+        .expect("écriture du fichier");
+    let layout = DockLayout::load_from_path(&path);
+    assert_eq!(layout.left_width, 300.0);
+    assert_eq!(layout.tool_dock_edge, DockEdge::Bottom);
     let _ = std::fs::remove_file(&path);
 }
 
