@@ -13,12 +13,28 @@ Version de travail `2.1.0-dev`, après la fusion `56262ae` du 30 novembre 2026. 
 - Le journal indique la version et le commit compilés à chaque démarrage. Si le dossier de l'exécutable est en lecture seule, il est écrit dans `%APPDATA%\logiciel-dessin`.
 - La CI Windows publie le binaire release avec son empreinte SHA-256 et un fichier `build-info.txt` qui le relie à son commit.
 
+#### Refonte UI Atelier (thème macOS)
+
+- Thème sombre " Atelier " inspiré de macOS : palette graphite, accent bleu `#0A84FF`, cartes et panneaux arrondis (rayon 14) avec ombre douce, contrôles arrondis (pilules, segments, interrupteurs, bouton de fermeture circulaire) et police système Segoe UI / SF Pro chargée si disponible, avec repli sur les polices egui.
+- Dock d'outils flottant en forme de capsule de verre : 12 entrées en 4 groupes (Pinceau B, Gomme E, Remplir F, Pipette I | Sélection rectangle M, Lasso L, Transformation T | Ligne U, Rectangle R, Ellipse O | Déplacement H, Symétrie S). Il s'attache au bord de son choix (haut, bas, gauche, droite) en glissant sa poignée : bande lumineuse sur le bord visé, aimantation élastique avec brève lueur d'accrochage, bord mémorisé (`tool_dock=` dans `layout.txt`) et bande de 96 px réservée du côté actif. Au survol, effet de loupe (l'icône pointée grossit jusqu'à x1,55, ses voisines décroissent selon la distance) et la silhouette de la barre elle-même se déforme : une bosse unique (enveloppe lisse de cercles tangents à la capsule) suit le pointeur le long du grand axe et s'estompe quand la souris la quitte, sans ovale rapporté ni cadre carré autour des icônes ; infobulle dans un calque dédié avec nom et raccourci et petit point bleu sous l'outil actif. L'ancien dock latéral gauche de 52 px est supprimé.
+- HUD de statut compact (outil, coordonnées ou dimensions, zoom, pression, calque en édition de masque) intégré en pied du panneau Réglages, sous la forme d'une ligne qui se replie dans la largeur du panneau : il ne flotte plus au-dessus de la toile. Le bouton `Perf` de la barre supérieure ouvre un popover de performance détaillé ancré sous celle-ci (frame médiane et p95, poll GPU, dabs/frame, profondeurs annuler/rétablir, p95 des phases). Les messages de statut s'affichent en notifications toast en bas de la zone de toile, au-dessus du Dock. `F3` bascule le HUD et `Tab` masque toute l'interface, Dock et HUD compris.
+
 ### Modifié
 
 - La compression et l'écriture de l'autosauvegarde se font hors du fil de la fenêtre. Au repos, l'application attend l'échéance de deux secondes sans redessiner en continu.
 - L'écriture des projets et de `layout.txt` remplace la cible en une seule opération après synchronisation du fichier temporaire. Un échec laisse la version précédente en place.
 - Rust 1.95.0 est fixé par `rust-toolchain.toml` et les commandes de référence utilisent `--locked`. Les scénarios GPU sont exécutés séparément et échouent si aucun adaptateur ne démarre.
 - Le code est réparti entre `src/desktop`, `src/application`, `src/ui`, `src/engine`, `src/drawing` et `src/storage`. Les chemins de la bibliothèque utilisés par les tests restent disponibles.
+
+#### Refonte UI Atelier (interface)
+
+- Barre supérieure unifiée de 36 px : logo, menus discrets Fichier, Édition et Affichage, titre du document centré lorsque la fenêtre est assez large, puces d'information à droite (outil actif, dimensions de la toile, zoom, bouton `Perf`). La barre contextuelle Sélection / Transformation devient une rangée de pilules.
+- Panneaux ancrables en cartes arrondies (rayon 14) avec ombre douce, en-tête unique, bouton de fermeture circulaire façon macOS, marge intérieure de 12 px et poignée de redimensionnement flottante discrète (deux traits de coin accentués au survol). Les poignées de redimensionnement des zones deviennent des pilules fines accentuées au survol, sans barres bleues permanentes.
+- Contenu des panneaux repris pour ne plus déborder : roue chromatique centrée, champs HEX/RGB/HSV sur toute la largeur, sections en petits titres, interrupteurs, contrôles segments Contour/Plein et mode de sélection, listes Historique et Calques en lignes arrondies tronquées proprement, sans titres dupliqués " Couleur " ou " Calques ". Le popup Pinceau du clic droit est une carte arrondie. Les barres de défilement fines restent visibles dès que le contenu dépasse.
+- Les panneaux attachés (gauche, droite, bas) reposent sur une carte de zone arrondie peinte derrière eux ; les fenêtres flottantes gardent leur propre carte avec ombre.
+- Le pied de statut du panneau Réglages remplace l'ancienne pastille HUD flottante sur la toile ; le panneau Pinceau flottant reste ouvert par défaut.
+- La loupe pipette (Alt maintenu) est centrée sur le curseur : le pixel sous le pointeur est la cellule centrale encadrée et sa couleur s'affiche en HEX, sans décalage trompeur.
+- Disposition par défaut : largeur gauche 264 px (Couleur et Réglages) et largeur droite 272 px (Calques), Pinceau en fenêtre flottante 372 x 500 px. `layout.txt` reste en `version=2` (lecture v1 conservée, aucune migration requise, clé optionnelle `tool_dock=` pour le bord du Dock) et les largeurs demeurent réglables de 160 à 520 px.
 
 ### Corrigé
 

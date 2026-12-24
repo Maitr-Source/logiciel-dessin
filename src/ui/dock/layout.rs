@@ -17,11 +17,50 @@ pub const MIN_BOTTOM_HEIGHT: f32 = 100.0;
 /// Hauteur maximale d'une zone basse.
 pub const MAX_BOTTOM_HEIGHT: f32 = 520.0;
 /// Position par défaut d'une fenêtre flottante nouvellement créée.
-pub const DEFAULT_FLOATING_POS: [f32; 2] = [340.0, 160.0];
+pub const DEFAULT_FLOATING_POS: [f32; 2] = [332.0, 100.0];
 /// Taille par défaut d'une fenêtre flottante nouvellement créée.
-pub const DEFAULT_FLOATING_SIZE: [f32; 2] = [380.0, 300.0];
+pub const DEFAULT_FLOATING_SIZE: [f32; 2] = [372.0, 500.0];
 /// Épaisseur minimale d'une bande d'accroche lors d'un dépôt.
 const DROP_EDGE: f32 = 72.0;
+
+/// Bord de la fenêtre auquel le Dock d'outils flottant s'attache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DockEdge {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl DockEdge {
+    pub const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
+
+    /// Nom canonique utilisé par la persistance.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Right => "Right",
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+        }
+    }
+
+    /// Analyse insensible à la casse. Les alias français sont acceptés.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "top" | "haut" => Some(Self::Top),
+            "right" | "droite" => Some(Self::Right),
+            "bottom" | "bas" => Some(Self::Bottom),
+            "left" | "gauche" => Some(Self::Left),
+            _ => None,
+        }
+    }
+
+    /// Le Dock est-il horizontal sur ce bord ?
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
 
 /// Zone d'ancrage d'un panneau.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,6 +162,8 @@ pub struct DockLayout {
     pub right_width: f32,
     /// Hauteur de la zone basse ; 0 signifie zone fermée.
     pub bottom_height: f32,
+    /// Bord auquel le Dock d'outils est attaché.
+    pub tool_dock_edge: DockEdge,
 }
 
 fn new_panel(id: PanelId, zone: DockZone, order: usize) -> PanelWindow {
@@ -150,9 +191,10 @@ impl Default for DockLayout {
                 new_panel(PanelId::Layers, DockZone::Right, 0),
                 new_panel(PanelId::Brush, DockZone::Floating, 0),
             ],
-            left_width: 240.0,
-            right_width: 240.0,
+            left_width: 264.0,
+            right_width: 272.0,
             bottom_height: 0.0,
+            tool_dock_edge: DockEdge::Bottom,
         }
     }
 }
@@ -492,6 +534,12 @@ impl DockLayout {
                     }
                     continue;
                 }
+                "tool_dock" => {
+                    if let Some(edge) = DockEdge::parse(value) {
+                        layout.tool_dock_edge = edge;
+                    }
+                    continue;
+                }
                 _ => {}
             }
 
@@ -555,6 +603,7 @@ impl DockLayout {
         out.push_str(&format!("left_width={}\n", self.left_width));
         out.push_str(&format!("right_width={}\n", self.right_width));
         out.push_str(&format!("bottom_height={}\n", self.bottom_height));
+        out.push_str(&format!("tool_dock={}\n", self.tool_dock_edge.as_str()));
 
         for id in PanelId::ALL {
             let Some(panel) = self.panel(id) else {

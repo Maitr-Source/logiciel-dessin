@@ -17,7 +17,7 @@ impl App {
         let app_icon = winit::window::Icon::from_rgba(logo_bytes, 64, 64).ok();
 
         let mut win_attr = Window::default_attributes()
-            .with_title("Atelier Dessin Rust - Studio Réactif")
+            .with_title("Atelier Dessin Rust")
             .with_inner_size(PhysicalSize::new(1280, 800));
 
         if let Some(ref icon) = app_icon {

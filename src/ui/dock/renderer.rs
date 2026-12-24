@@ -8,13 +8,17 @@
 //! disposition.
 
 use crate::ui::dock::layout::{DockZone, PanelId};
-use egui::{
-    Align, Color32, CornerRadius, Id, Layout, Order, Pos2, Rect, RichText, StrokeKind, UiBuilder,
-    Vec2,
-};
+use crate::ui::theme;
+use egui::{Align, Color32, Id, Layout, Order, Pos2, Rect, RichText, StrokeKind, UiBuilder, Vec2};
 
 /// Hauteur de la barre de titre maison, en points egui.
-const TITLE_HEIGHT: f32 = 24.0;
+const TITLE_HEIGHT: f32 = 30.0;
+/// Marge interieure horizontale du contenu d'un panneau.
+const CONTENT_PADDING_X: f32 = 12.0;
+/// Marge interieure inferieure du contenu d'un panneau.
+const CONTENT_PADDING_BOTTOM: f32 = 10.0;
+/// Espace entre la barre de titre et le contenu.
+const CONTENT_PADDING_TOP: f32 = 6.0;
 /// Taille minimale d'un panneau flottant redimensionnable.
 const MIN_FLOATING_WIDTH: f32 = 180.0;
 const MIN_FLOATING_HEIGHT: f32 = 120.0;
@@ -113,7 +117,7 @@ impl DockRenderer {
                 .scope_id(Id::unique(("dock_panel", spec.id.as_str())))
                 .max_rect(spec.rect),
         );
-        paint_frame(&panel_ui, spec.rect);
+        paint_frame(&panel_ui, spec.rect, false);
         self.paint_title(&mut panel_ui, spec);
         let content_rect = panel_content_rect(spec.rect);
         let mut content_ui =
@@ -135,7 +139,7 @@ impl DockRenderer {
             .show(ctx, |ui| {
                 ui.set_min_size(spec.rect.size());
                 ui.set_max_size(spec.rect.size());
-                paint_frame(ui, spec.rect);
+                paint_frame(ui, spec.rect, true);
                 self.paint_title(ui, spec);
                 let content_rect = panel_content_rect(spec.rect);
                 let mut content_ui =
@@ -160,21 +164,21 @@ impl DockRenderer {
             return;
         }
 
-        ui.painter().rect_filled(
-            title_rect,
-            CornerRadius::same(8),
-            Color32::from_rgb(32, 35, 42),
-        );
-        ui.painter().line_segment(
-            [
-                Pos2::new(title_rect.left(), title_rect.bottom()),
-                Pos2::new(title_rect.right(), title_rect.bottom()),
-            ],
-            ui.visuals().window_stroke,
-        );
+        // Filet separant l'en-tete du contenu, discret facon macOS.
+        let separator_left = title_rect.left() + CONTENT_PADDING_X;
+        let separator_right = title_rect.right() - CONTENT_PADDING_X;
+        if separator_right > separator_left {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(separator_left, title_rect.bottom()),
+                    Pos2::new(separator_right, title_rect.bottom()),
+                ],
+                egui::Stroke::new(1.0, theme::white_alpha(16)),
+            );
+        }
 
         let mut drag_rect = title_rect;
-        drag_rect.max.x = (title_rect.right() - 24.0).max(title_rect.left());
+        drag_rect.max.x = (title_rect.right() - 38.0).max(title_rect.left());
         let ctx = ui.ctx();
         let events = ctx.input(|input| input.raw.events.clone());
         for event in events {
@@ -238,9 +242,9 @@ impl DockRenderer {
             draw_ghost(ctx, session);
         }
 
-        let close_rect = Rect::from_min_max(
-            Pos2::new(title_rect.right() - 22.0, title_rect.top() + 3.0),
-            Pos2::new(title_rect.right() - 4.0, title_rect.bottom() - 3.0),
+        let close_rect = Rect::from_min_size(
+            Pos2::new(title_rect.right() - 32.0, title_rect.top() + 4.0),
+            Vec2::splat(24.0),
         );
         if close_rect.is_positive() {
             let label_rect = Rect::from_min_max(
@@ -253,19 +257,21 @@ impl DockRenderer {
                     .max_rect(label_rect)
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            label_ui.add_space(6.0);
-            label_ui.label(RichText::new(spec.id.title()).strong());
+            label_ui.add_space(CONTENT_PADDING_X);
+            label_ui.label(
+                RichText::new(spec.id.title())
+                    .size(12.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
 
             let mut close_ui = ui.new_child(
                 UiBuilder::new()
                     .id_salt("title_close")
                     .max_rect(close_rect)
-                    .layout(Layout::right_to_left(Align::Center)),
+                    .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
             );
-            if close_ui
-                .add_sized(close_rect.size(), egui::Button::new("X").small())
-                .clicked()
-            {
+            if theme::close_circle(&mut close_ui, "Fermer le panneau").clicked() {
                 self.events.push(DockEvent::OpenChanged {
                     id: spec.id,
                     open: false,
@@ -280,17 +286,28 @@ impl DockRenderer {
     /// est, lui aussi, une session explicite.
     fn paint_resize_handle(&mut self, ui: &mut egui::Ui, spec: DockPanelSpec) {
         let handle_rect = Rect::from_min_max(
-            Pos2::new(spec.rect.right() - 16.0, spec.rect.bottom() - 16.0),
+            Pos2::new(spec.rect.right() - 18.0, spec.rect.bottom() - 18.0),
             spec.rect.max,
         );
         if !handle_rect.is_positive() {
             return;
         }
-        ui.painter().rect_filled(
-            handle_rect,
-            CornerRadius::same(2),
-            Color32::from_rgba_premultiplied(90, 150, 235, 120),
-        );
+        // Poignee discrete : deux traits de coin, accentues au survol.
+        let hovered = ui
+            .ctx()
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|pos| handle_rect.contains(pos));
+        let grip = if hovered {
+            theme::ACCENT_HOVER
+        } else {
+            theme::white_alpha(46)
+        };
+        let stroke = egui::Stroke::new(1.6, grip);
+        let corner = Pos2::new(spec.rect.right() - 6.0, spec.rect.bottom() - 6.0);
+        ui.painter()
+            .line_segment([Pos2::new(corner.x - 8.0, corner.y), corner], stroke);
+        ui.painter()
+            .line_segment([Pos2::new(corner.x, corner.y - 8.0), corner], stroke);
         let id = Id::unique(("dock_resize", spec.id.as_str()));
         if let Some((pointer, commit)) =
             self.resize_pointer(ui.ctx(), ui.layer_id(), id, handle_rect)
@@ -365,19 +382,36 @@ impl DockRenderer {
 }
 
 fn panel_content_rect(rect: Rect) -> Rect {
-    Rect::from_min_max(
-        Pos2::new(rect.min.x, (rect.min.y + TITLE_HEIGHT).min(rect.bottom())),
-        rect.max,
-    )
+    let top = (rect.min.y + TITLE_HEIGHT + CONTENT_PADDING_TOP).min(rect.bottom());
+    let left = rect.min.x + CONTENT_PADDING_X;
+    let right = (rect.right() - CONTENT_PADDING_X).max(left);
+    let bottom = (rect.bottom() - CONTENT_PADDING_BOTTOM).max(top);
+    Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
 }
 
-fn paint_frame(ui: &egui::Ui, rect: Rect) {
-    let visuals = ui.visuals();
-    let fill = visuals.window_fill;
-    let stroke = visuals.window_stroke;
-    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-    ui.painter()
-        .rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+fn paint_frame(ui: &egui::Ui, rect: Rect, floating: bool) {
+    // Remplissage opaque : le contraste des textes ne depend pas de la toile
+    // blanche ou coloree qui passe derriere le panneau. Un panneau attache
+    // repose sur la carte de zone (peinte par `render_panels`) : il garde sa
+    // propre carte, plus sobre, sans ombre portee.
+    if floating {
+        theme::paint_card(
+            ui.painter(),
+            rect,
+            theme::RADIUS_CARD,
+            Color32::from_rgb(31, 32, 38),
+        );
+    } else {
+        let rounding = egui::CornerRadius::same(12);
+        ui.painter()
+            .rect_filled(rect, rounding, Color32::from_rgb(31, 32, 38));
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0, theme::white_alpha(22)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 fn draw_ghost(ctx: &egui::Context, session: &DragSession) {
@@ -386,15 +420,11 @@ fn draw_ghost(ctx: &egui::Context, session: &DragSession) {
         Order::Foreground,
         Id::unique("dock_drag_ghost"),
     ));
-    painter.rect_filled(
-        rect,
-        6.0,
-        Color32::from_rgba_premultiplied(70, 130, 230, 45),
-    );
+    painter.rect_filled(rect, 12.0, theme::accent_alpha(34));
     painter.rect_stroke(
         rect,
-        6.0,
-        egui::Stroke::new(2.0, Color32::from_rgb(90, 160, 255)),
+        12.0,
+        egui::Stroke::new(1.5, theme::ACCENT_HOVER),
         StrokeKind::Inside,
     );
 }

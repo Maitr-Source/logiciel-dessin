@@ -279,14 +279,16 @@ impl DrawingApp {
             );
         }
 
-        // 5. Pilule HUD d'informations, de statut et de performance en bas du canevas
-        if self.ui_visible && self.hud_visible && canvas_content_rect.width() > 320.0 {
-            render_canvas_hud_pill(root_ui, canvas_content_rect, self);
-        }
+        // Le HUD compact, le popover de performance et les notifications sont
+        // dessines par `ui/hud.rs` apres les surcouches du canevas.
     }
 }
 
-/// Rendu de la loupe circulaire grossissante avec grille de pixels 9x9, réticule et badge hexadécimal
+/// Rendu de la loupe circulaire grossissante avec grille de pixels 9x9.
+///
+/// La lentille est centree sur le curseur : le pixel sous le pointeur est
+/// exactement la cellule centrale encadree, celle dont le code hexadecimal est
+/// affiche dans le badge. Aucun decalage ne vient brouiller la selection.
 pub(super) fn render_circular_loupe(
     ui: &mut egui::Ui,
     cursor_pos: [f32; 2],
@@ -297,48 +299,30 @@ pub(super) fn render_circular_loupe(
         .ctx()
         .input(|i| i.raw.screen_rect)
         .unwrap_or(ui.clip_rect());
-    let r_lens = 46.0;
-
-    // Décalage de la loupe par rapport au curseur pour ne pas masquer la zone sous la pointe
-    let mut loupe_center = egui::pos2(cursor_pos[0] + 55.0, cursor_pos[1] - 55.0);
-
-    // Maintien dans les limites de l'écran
-    if loupe_center.x + r_lens + 10.0 > screen_rect.max.x {
-        loupe_center.x = cursor_pos[0] - 55.0;
-    }
-    if loupe_center.y - r_lens - 10.0 < screen_rect.min.y {
-        loupe_center.y = cursor_pos[1] + 55.0;
-    }
-    if loupe_center.y + r_lens + 40.0 > screen_rect.max.y {
-        loupe_center.y = cursor_pos[1] - 55.0;
-    }
-
+    let r_lens = 50.0;
+    let center = egui::pos2(cursor_pos[0], cursor_pos[1]);
     let painter = ui.painter();
 
-    // 1. Ombre circulaire
-    painter.circle_stroke(
-        loupe_center,
-        r_lens + 2.0,
-        egui::Stroke::new(6.0, egui::Color32::from_black_alpha(100)),
-    );
+    // 1. Ombre douce autour de la lentille.
+    painter.circle_filled(center, r_lens + 6.0, egui::Color32::from_black_alpha(70));
 
-    // 2. Grille de pixels grossis (9x9)
+    // 2. Fond de la lentille et grille de pixels grossis (9x9, cellule de 10 px).
+    painter.circle_filled(center, r_lens, egui::Color32::from_rgb(24, 25, 31));
     let cell_size = 10.0;
-    let grid_half = 45.0;
-
+    let half_diag = cell_size * std::f32::consts::SQRT_2 * 0.5;
     if patch.len() >= 81 {
         for row in 0..9 {
             for col in 0..9 {
                 let idx = row * 9 + col;
-                let p_min = egui::pos2(
-                    loupe_center.x - grid_half + col as f32 * cell_size,
-                    loupe_center.y - grid_half + row as f32 * cell_size,
+                let cell_center = egui::pos2(
+                    center.x + (col as f32 - 4.0) * cell_size,
+                    center.y + (row as f32 - 4.0) * cell_size,
                 );
-                let cell_rect = egui::Rect::from_min_size(p_min, egui::vec2(cell_size, cell_size));
-                let cell_center = cell_rect.center();
-
-                // N'affiche que les cellules dont le centre se situe dans le disque de la lentille
-                if (cell_center - loupe_center).length() <= r_lens + 2.0 {
+                // Seules les cellules entierement contenues dans le disque
+                // sont peintes : la grille suit proprement le cercle.
+                if (cell_center - center).length() + half_diag <= r_lens - 1.0 {
+                    let cell_rect =
+                        egui::Rect::from_center_size(cell_center, egui::vec2(cell_size, cell_size));
                     let rgba = patch[idx];
                     let col32 =
                         egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
@@ -347,116 +331,68 @@ pub(super) fn render_circular_loupe(
                         cell_rect,
                         0.0,
                         egui::Stroke::new(0.5, egui::Color32::from_black_alpha(40)),
-                        egui::StrokeKind::Middle,
+                        egui::StrokeKind::Inside,
                     );
                 }
             }
         }
     }
 
-    // 3. Réticule central à fort contraste autour du pixel central (row=4, col=4)
-    let center_min = egui::pos2(loupe_center.x - 5.0, loupe_center.y - 5.0);
-    let center_rect = egui::Rect::from_min_size(center_min, egui::vec2(cell_size, cell_size));
+    // 3. Cellule centrale (pixel sous le curseur) : cadre blanc double d'un
+    //    liseré noir pour rester lisible sur toutes les couleurs.
+    let center_rect = egui::Rect::from_center_size(center, egui::vec2(cell_size, cell_size));
     painter.rect_stroke(
-        center_rect,
+        center_rect.expand(0.5),
         0.0,
         egui::Stroke::new(2.0, egui::Color32::WHITE),
-        egui::StrokeKind::Inside,
+        egui::StrokeKind::Outside,
     );
     painter.rect_stroke(
-        center_rect.expand(1.0),
+        center_rect.expand(2.0),
         0.0,
         egui::Stroke::new(1.0, egui::Color32::BLACK),
         egui::StrokeKind::Outside,
     );
 
-    // Repères en croix
-    let tick_stroke_white = egui::Stroke::new(1.5, egui::Color32::WHITE);
-    let tick_stroke_black = egui::Stroke::new(1.5, egui::Color32::BLACK);
-    painter.line_segment(
-        [
-            egui::pos2(loupe_center.x - 16.0, loupe_center.y),
-            egui::pos2(loupe_center.x - 6.0, loupe_center.y),
-        ],
-        tick_stroke_black,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(loupe_center.x - 15.0, loupe_center.y),
-            egui::pos2(loupe_center.x - 6.0, loupe_center.y),
-        ],
-        tick_stroke_white,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(loupe_center.x + 6.0, loupe_center.y),
-            egui::pos2(loupe_center.x + 16.0, loupe_center.y),
-        ],
-        tick_stroke_black,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(loupe_center.x + 6.0, loupe_center.y),
-            egui::pos2(loupe_center.x + 15.0, loupe_center.y),
-        ],
-        tick_stroke_white,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(loupe_center.x, loupe_center.y - 16.0),
-            egui::pos2(loupe_center.x, loupe_center.y - 6.0),
-        ],
-        tick_stroke_black,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(loupe_center.x, loupe_center.y - 15.0),
-            egui::pos2(loupe_center.x, loupe_center.y - 6.0),
-        ],
-        tick_stroke_white,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(loupe_center.x, loupe_center.y + 6.0),
-            egui::pos2(loupe_center.x, loupe_center.y + 16.0),
-        ],
-        tick_stroke_black,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(loupe_center.x, loupe_center.y + 6.0),
-            egui::pos2(loupe_center.x, loupe_center.y + 15.0),
-        ],
-        tick_stroke_white,
-    );
-
-    // 4. Monture circulaire de la lentille (multi-anneaux blanc/gris)
+    // 4. Monture circulaire de la lentille (anneaux blanc et gris).
+    painter.circle_stroke(center, r_lens, egui::Stroke::new(3.0, egui::Color32::WHITE));
     painter.circle_stroke(
-        loupe_center,
-        r_lens,
-        egui::Stroke::new(3.0, egui::Color32::WHITE),
-    );
-    painter.circle_stroke(
-        loupe_center,
-        r_lens - 1.5,
+        center,
+        r_lens - 1.75,
         egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
     );
     painter.circle_stroke(
-        loupe_center,
-        r_lens + 1.5,
+        center,
+        r_lens + 1.75,
         egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
     );
 
-    // 5. Badge sous la lentille affichant le code hexadécimal et l'échantillon de couleur
+    // 5. Badge sous la lentille (au-dessus s'il manque de place) : pastille de
+    //    couleur et code hexadecimal du pixel central.
+    let badge_size = egui::vec2(110.0, 24.0);
+    let gap = 20.0;
+    let place_below = center.y + r_lens + gap + badge_size.y * 0.5
+        <= screen_rect.bottom() - badge_size.y * 0.5 - 2.0;
+    let badge_y = if place_below {
+        center.y + r_lens + gap
+    } else {
+        (center.y - r_lens - gap).max(screen_rect.top() + badge_size.y * 0.5 + 2.0)
+    };
+    let min_x = screen_rect.left() + badge_size.x * 0.5 + 2.0;
+    let max_x = (screen_rect.right() - badge_size.x * 0.5 - 2.0).max(min_x);
     let badge_rect = egui::Rect::from_center_size(
-        egui::pos2(loupe_center.x, loupe_center.y + r_lens + 18.0),
-        egui::vec2(110.0, 24.0),
+        egui::pos2(center.x.clamp(min_x, max_x), badge_y),
+        badge_size,
     );
-    painter.rect_filled(badge_rect, 6.0, egui::Color32::from_black_alpha(225));
+    painter.rect_filled(
+        badge_rect,
+        8.0,
+        egui::Color32::from_rgba_unmultiplied(28, 29, 36, 244),
+    );
     painter.rect_stroke(
         badge_rect,
-        6.0,
-        egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+        8.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(110)),
         egui::StrokeKind::Inside,
     );
 
@@ -465,7 +401,7 @@ pub(super) fn render_circular_loupe(
     let b_u8 = (center_rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
 
     let swatch_rect = egui::Rect::from_center_size(
-        egui::pos2(badge_rect.min.x + 14.0, badge_rect.center().y),
+        egui::pos2(badge_rect.min.x + 15.0, badge_rect.center().y),
         egui::vec2(14.0, 14.0),
     );
     let center_color32 = egui::Color32::from_rgb(r_u8, g_u8, b_u8);
@@ -479,7 +415,7 @@ pub(super) fn render_circular_loupe(
 
     let hex_text = format!("#{:02X}{:02X}{:02X}", r_u8, g_u8, b_u8);
     painter.text(
-        egui::pos2(badge_rect.min.x + 28.0, badge_rect.center().y),
+        egui::pos2(badge_rect.min.x + 29.0, badge_rect.center().y),
         egui::Align2::LEFT_CENTER,
         hex_text,
         egui::FontId::monospace(13.0),
@@ -776,146 +712,4 @@ fn render_pixel_grid(
             grid_painter.line_segment([p_left, p_right], grid_stroke);
         }
     }
-}
-
-/// Rendu d'une pilule HUD moderne et semi-transparente en bas du canevas.
-///
-/// Tous les pictogrammes proviennent de l'atlas procédural : aucune emoji,
-/// aucun glyphe texte. Les métriques sont lues dans le ring buffer `PerfStats`.
-fn render_canvas_hud_pill(
-    root_ui: &mut egui::Ui,
-    canvas_content_rect: egui::Rect,
-    app: &DrawingApp,
-) {
-    let cur_canvas = app.canvas.screen_to_canvas(
-        app.cursor_screen_pos,
-        app.physical_screen_size,
-        app.pan,
-        app.zoom,
-    );
-    let is_inside_canvas = cur_canvas[0] >= 0.0
-        && cur_canvas[0] < app.canvas.width as f32
-        && cur_canvas[1] >= 0.0
-        && cur_canvas[1] < app.canvas.height as f32;
-
-    let (tool_icon, tool_name) = match app.active_tool {
-        ActiveTool::Brush => (Icon::Brush, "Pinceau"),
-        ActiveTool::Eraser => (Icon::Eraser, "Gomme"),
-        ActiveTool::BucketFill => (Icon::PaintBucket, "Remplir"),
-        ActiveTool::Pipette => (Icon::Pipette, "Pipette"),
-        ActiveTool::Pan => (Icon::Pan, "Vue"),
-        ActiveTool::RectSelection => (Icon::SelectRect, "Rectangle"),
-        ActiveTool::LassoSelection => (Icon::Lasso, "Lasso"),
-        ActiveTool::Transform => (Icon::Transform, "Transf."),
-        ActiveTool::Line => (Icon::Line, "Ligne"),
-        ActiveTool::Rectangle => (Icon::Rectangle, "Rectangle"),
-        ActiveTool::Ellipse => (Icon::Ellipse, "Ellipse"),
-    };
-
-    let accent = egui::Color32::from_rgb(95, 175, 255);
-    let muted = egui::Color32::from_rgb(176, 184, 200);
-    let separator = egui::Color32::from_rgb(60, 65, 75);
-    let icon_color = egui::Color32::from_rgb(120, 210, 255);
-
-    let hud_pos = egui::pos2(
-        canvas_content_rect.center().x,
-        canvas_content_rect.bottom() - 16.0,
-    );
-
-    let hud_frame = egui::Frame::new()
-        .fill(egui::Color32::from_rgba_unmultiplied(22, 24, 29, 215))
-        .stroke(egui::Stroke::new(
-            1.0,
-            egui::Color32::from_rgba_unmultiplied(75, 80, 95, 170),
-        ))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 6));
-
-    let paint_icon = |ui: &mut egui::Ui, icon: Icon, color: egui::Color32| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-        app.draw_icon(ui, icon, rect, color);
-    };
-
-    egui::Area::new(egui::Id::unique("canvas_hud_pill"))
-        .pivot(egui::Align2::CENTER_BOTTOM)
-        .fixed_pos(hud_pos)
-        .show(root_ui.ctx(), |ui| {
-            hud_frame.show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                        paint_icon(ui, tool_icon, accent);
-                        ui.colored_label(accent, tool_name);
-                        ui.colored_label(separator, "|");
-
-                        if is_inside_canvas {
-                            ui.monospace(format!(
-                                "X:{:<4.0} Y:{:<4.0}",
-                                cur_canvas[0], cur_canvas[1]
-                            ));
-                        } else {
-                            ui.label(format!("{} x {} px", app.canvas.width, app.canvas.height));
-                        }
-                        ui.colored_label(separator, "|");
-                        ui.monospace(format!("{:.0}%", app.zoom * 100.0));
-
-                        if app.last_pressure > 0.01 {
-                            ui.colored_label(separator, "|");
-                            ui.monospace(format!("Pen: {:.0}%", app.last_pressure * 100.0));
-                        }
-                        if let Some(idx) = app.canvas.mask_edit_target() {
-                            ui.colored_label(separator, "|");
-                            ui.colored_label(
-                                egui::Color32::from_rgb(120, 210, 160),
-                                format!("Masque C{idx}"),
-                            );
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                        paint_icon(ui, Icon::Performance, icon_color);
-                        ui.monospace(format!(
-                            "frame méd {:.1} ms | p95 {:.1} ms | poll GPU {:.2} ms",
-                            app.perf.median_ms(),
-                            app.perf.p95_ms(),
-                            app.perf.gpu_poll_ms(),
-                        ));
-                        ui.colored_label(separator, "|");
-                        paint_icon(ui, Icon::Brush, muted);
-                        ui.monospace(format!("{} dabs/frame", app.perf.dabs_last_frame()));
-                        ui.colored_label(separator, "|");
-                        paint_icon(ui, Icon::Undo, muted);
-                        ui.monospace(app.canvas.undo_stack.len().to_string());
-                        paint_icon(ui, Icon::Redo, muted);
-                        ui.monospace(app.canvas.redo_stack.len().to_string());
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                        ui.monospace(format!(
-                            "p95 phases : dabs {:.2} | autosave {:.2} | composite {:.2} | ui {:.2} | rendu {:.2} | present {:.2} | poll {:.2} ms",
-                            app.perf.dabs_p95_ms(),
-                            app.perf.autosave_p95_ms(),
-                            app.perf.composite_p95_ms(),
-                            app.perf.ui_p95_ms(),
-                            app.perf.render_p95_ms(),
-                            app.perf.present_p95_ms(),
-                            app.perf.poll_p95_ms(),
-                        ));
-                    });
-
-                    if let Some((msg, time)) = &app.status_message
-                        && time.elapsed().as_secs() < 4
-                    {
-                        ui.horizontal(|ui| {
-                            paint_icon(ui, Icon::Validate, egui::Color32::from_rgb(80, 200, 120));
-                            ui.colored_label(egui::Color32::from_rgb(80, 200, 120), msg);
-                        });
-                    }
-                });
-            });
-        });
 }
